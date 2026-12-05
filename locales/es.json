@@ -274,6 +274,7 @@
     "status.dlss_answers": "DLSS responde.",
     "status.exposure_active": "Activa: {0} EV ({1}× de brillo lineal).",
     "status.fg_dlss_active": "DLSS genera {0} por cada frame ({1}×).",
+    "status.fg_mvfg_active": "MVFG genera {0} por cada frame ({1}×).",
     "status.fg_fsr_active": "FSR genera {0} por cada frame ({1}×), mediante {2}.",
     "status.fg_most": "Su máximo es {0}×.",
     "status.fg_needs_upscaler": "Necesita el upscaler de la capa (DLSS o FSR) activado.",
