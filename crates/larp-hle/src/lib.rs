@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 mod host;
+pub mod mousehook;
 pub mod modules;
 mod registry;
 pub mod rainrange;

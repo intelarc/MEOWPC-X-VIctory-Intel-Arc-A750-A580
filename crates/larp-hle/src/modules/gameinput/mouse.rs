@@ -329,6 +329,19 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// The look sensitivity (`controls.ini` `sensitivity`, `LARP_MOUSE_SENS`; 1.0 by default),
+/// also the direct camera's multiplier (`mousehook`).
+pub fn look_sensitivity() -> f32 {
+    let _ = load_config();
+    f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+/// Whether the mouse's vertical look is inverted (`invert_y`).
+pub fn look_invert_y() -> bool {
+    let _ = load_config();
+    INVERT_Y.load(Ordering::Relaxed)
+}
+
 #[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
@@ -378,6 +391,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
+            crate::mousehook::clear_motion();
             if let Ok(mut f) = LOOK_FILTER.lock() {
                 f.vx = 0.0;
                 f.vy = 0.0;
@@ -510,6 +524,8 @@ pub fn handle_window_message(
                         // Relative motion
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
+                        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+                        crate::mousehook::add_motion(m.lLastX, m.lLastY);
                     }
                 }
             }
@@ -624,7 +640,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01);
-    let (mut rx, mut ry) = smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed));
+    // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
+    // itself (`mousehook`), not the stick; in menus, the map and the weapon wheel it stays here.
+    let (mut rx, mut ry) = if crate::mousehook::camera_live() {
+        (0.0, 0.0)
+    } else {
+        smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))
+    };
 
     // If vehicle auto-center is disabled, keep tiny deadzone-breaking nudge only when moving
     if !VEHICLE_AUTO_CENTER.load(Ordering::Relaxed) && rx.abs() < 0.02 && ry.abs() < 0.02 {
