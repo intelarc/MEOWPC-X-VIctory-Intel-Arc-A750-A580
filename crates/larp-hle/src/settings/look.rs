@@ -29,6 +29,9 @@ pub(super) struct Place {
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
+    /// Choosing a value of the row from its list (Enter opened it): the
+    /// value the cursor is on.
+    pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
 }
@@ -204,6 +207,60 @@ fn t(key: &str) -> &str {
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
+/// How many values a row has and the index of the one it has, in the order
+/// the help lists them; none for a row whose value is not chosen here.
+fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+    match *item {
+        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Style => Some((2, usize::from(menu::classic(s)))),
+        Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
+        Item::Heap => {
+            let now = super::extra::asked().or(super::extra::heap().flatten());
+            Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
+        }
+        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
+        Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        _ => None,
+    }
+}
+
+/// The row given its value `to`, an index as [`values_of`] counts.
+fn set_to(s: &mut State, item: Item, to: usize) {
+    match item {
+        Item::Opt(o) => {
+            if menu::index(s.opts[o].wanted) != to {
+                menu::change(s, o, menu::pick(to));
+            }
+        }
+        Item::Style => {
+            if (to == 1) != menu::classic(s) {
+                menu::switch_style(s);
+            }
+        }
+        Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
+        Item::Heap => {
+            let mb = super::extra::HEAPS[to];
+            let now = super::extra::asked().or(super::extra::heap().flatten());
+            if Some(mb) != now && !super::extra::set_heap(mb) {
+                s.menu.note = Some(t("look.heap.refused").to_owned());
+            }
+        }
+        Item::Start(i) => {
+            if super::extra::current(s, i) != to {
+                super::extra::set(s, i, to);
+            }
+        }
+        Item::See => menu::set_see(s, menu::SEES[to]),
+        Item::Console => {
+            if (to == 1) != menu::series_s(s) {
+                menu::switch_console(s);
+            }
+        }
+        Item::Restart => {}
+    }
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
     let tabs = tabs(s);
@@ -231,6 +288,24 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
+    // Choosing from the row's list: up and down move, Enter takes, back leaves.
+    if let Some(k) = s.menu.look.choosing {
+        let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
+            s.menu.look.choosing = None;
+            return;
+        };
+        if act & UP != 0 {
+            s.menu.look.choosing = Some((k + n - 1) % n);
+        } else if act & DOWN != 0 {
+            s.menu.look.choosing = Some((k + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.look.choosing = None;
+            set_to(s, list[at], k);
+        } else if act & BACK != 0 {
+            s.menu.look.choosing = None;
+        }
+        return;
+    }
     if act & UP != 0 {
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
     } else if act & DOWN != 0 {
@@ -241,6 +316,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         s.menu.look.tab = (tab + 1) % n;
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
+    } else if act & CONFIRM != 0
+        && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
+        && n > 2
+    {
+        s.menu.look.choosing = Some(now);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
@@ -351,6 +431,8 @@ struct View {
     help_title: String,
     help_text: String,
     options: Vec<(String, bool)>,
+    /// The option the cursor is on while a value is chosen from the list.
+    pub(super) choosing: Option<usize>,
     notes: Vec<String>,
     foot_note: Option<String>,
     pad: bool,
@@ -644,6 +726,7 @@ fn view(s: &State) -> View {
         help_title: upper(&help_title, chinese),
         help_text,
         options,
+        choosing: s.menu.look.choosing,
         notes,
         foot_note,
         pad: s.menu.look.pad,
@@ -1441,9 +1524,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         hy += 18.0;
         c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
         hy += 40.0;
-        for (o, current) in &v.options {
+        for (n, (o, current)) in v.options.iter().enumerate() {
             if hy > 960.0 {
                 break;
+            }
+            if v.choosing == Some(n) {
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
             }
             c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
             hy += 38.0;
@@ -1538,6 +1625,7 @@ mod tests {
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
             options: vec![("a".into(), true), ("b".into(), false)],
+            choosing: None,
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),
             pad: false,

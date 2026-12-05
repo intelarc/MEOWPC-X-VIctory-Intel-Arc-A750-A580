@@ -242,6 +242,7 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.look.choosing = None;
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
