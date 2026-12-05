@@ -35,6 +35,24 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
+/// any of the four slots right now. Asked once at start for the prompt style:
+/// an empty slot can take up to ~67 ms to answer.
+#[cfg(windows)]
+pub fn xinput_pad_present() -> bool {
+    use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+    (0..4u32).any(|slot| {
+        let mut state = XINPUT_STATE::default();
+        // SAFETY: room for the state.
+        unsafe { XInputGetState(slot, &mut state) == 0 }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn xinput_pad_present() -> bool {
+    false
+}
+
 /// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
