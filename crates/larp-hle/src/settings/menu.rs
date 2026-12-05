@@ -24,8 +24,6 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
-/// Between the new look and the classic panel (`super::look`).
-pub const STYLE: u32 = 0x1000;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
@@ -134,10 +132,16 @@ const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page])
-        .collect()
+    let mut list: Vec<usize> = (0..s.opts.len()).filter(|&i| s.opts[i].def.page == PAGES[page]).collect();
+    // The first page ends with the menu's style: the way to the new look.
+    if page == 0 {
+        list.push(STYLE_ROW);
+    }
+    list
 }
+
+/// The menu's style as a row of the classic panel (not one of the options).
+const STYLE_ROW: usize = usize::MAX;
 
 /// Where `pick` stands in an option's picks: the default first.
 pub(super) fn index(pick: Pick) -> usize {
@@ -180,11 +184,6 @@ pub fn input(held: u32, anything: bool) -> bool {
             s.menu.swallow = false;
             show(s);
         }
-        return true;
-    }
-    if s.menu.open && pressed & STYLE != 0 {
-        switch_style(s);
-        show(s);
         return true;
     }
     if !s.menu.open {
@@ -236,7 +235,11 @@ fn act_on(s: &mut State, act: u32) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
-    if let Some(e) = s.menu.edit {
+    if o == STYLE_ROW && act & CONFIRM != 0 {
+        switch_style(s);
+        return;
+    }
+    if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -258,7 +261,7 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGES.len();
-    } else if act & CONFIRM != 0 {
+    } else if act & CONFIRM != 0 && o != STYLE_ROW {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -418,16 +421,7 @@ fn show_classic(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let menu_title = larp_core::i18n::text("menu.title");
-    let mut title = vec![
-        span(1, menu_title, Tone::Heading),
-        // The way back to the new look, where it is always seen.
-        span(
-            larp_core::i18n::display_width(menu_title) as u16 + 4,
-            format!("[M] {}", larp_core::i18n::text("look.foot.new")),
-            Tone::Value,
-        ),
-    ];
+    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::text("menu.page.untested"),
@@ -466,8 +460,20 @@ fn show_classic(s: &State) {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let opt = &s.opts[o];
         let selected = top + slot == at;
+        if o == STYLE_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, larp_core::i18n::text("look.menu_style.label"), tone),
+                    span(VALUE_AT, larp_core::i18n::text("look.menu_style.classic"), Tone::Value),
+                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
+                ],
+            ));
+            continue;
+        }
+        let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
@@ -500,8 +506,13 @@ fn show_classic(s: &State) {
         ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (COLUMNS - 2) as usize));
+    let style_row = list.get(at) == Some(&STYLE_ROW);
+    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
+    let mut about = match selected {
+        Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        None => Vec::new(),
+    };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));

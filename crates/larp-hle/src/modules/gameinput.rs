@@ -365,9 +365,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     use crate::settings as menu;
     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), M (the menu's style), Space and F
-    // (back to the default: the row, the tab).
-    const KEYS: [(u8, u32); 16] = [
+    // Q and E (the tabs of the new look), Space and F (back to the default:
+    // the row, the tab).
+    const KEYS: [(u8, u32); 15] = [
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
@@ -381,7 +381,6 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         (0x22, menu::NEXT_PAGE),
         (0x51, menu::PREV_PAGE),
         (0x45, menu::NEXT_PAGE),
-        (0x4D, menu::STYLE),
         (0x20, menu::RESET),
         (0x46, menu::RESET_ALL),
     ];
