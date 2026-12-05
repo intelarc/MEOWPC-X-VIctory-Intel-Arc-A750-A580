@@ -8,7 +8,8 @@
 //
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
-// 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size.
+// 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
+// 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
 
 cbuffer Constants : register(b0)
 {
@@ -478,5 +479,24 @@ bool near_edge(bool inA_, int2 q, float zP)
             o = a0 * (1.0 - t) + b0 * t;
     }
     outImg[p] = out_of(o.rgb, b0.a);
+}
+#elif PASS == 7 // ---------------- interface: the title's interface over a generated frame ----------------
+// (crate::mvfg::interface) frameA the title's picture, frameB the same without its interface (crate::hudless): the
+// generated frame was made from pictures without it, so where the two differ the interface is put back from the
+// picture, unmoved, in proportion to the difference (its edges and translucent parts partly).
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(id.xy);
+    if (p.x >= int(osz.x) || p.y >= int(osz.y))
+        return;
+    const float4 shown = frameA.Load(int3(p, 0));
+    const float3 bare = frameB.Load(int3(p, 0)).rgb;
+    const float3 d = abs(shown.rgb - bare);
+    float w = max(d.r, max(d.g, d.b));
+    if ((flags & F_HDR) != 0u)
+        w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
+    w = saturate(w * 64.0);
+    if (w > 0.0)
+        outImg[p] = lerp(outImg[p], shown, w);
 }
 #endif
