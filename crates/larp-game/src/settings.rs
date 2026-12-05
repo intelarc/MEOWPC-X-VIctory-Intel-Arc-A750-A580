@@ -52,6 +52,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// The title's first-person view (`larp_hle::firstperson`): 0 off,
+    /// 1 on.
+    FirstPerson,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -78,6 +81,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
+            Target::FirstPerson => Some("off"),
         }
     }
 
@@ -95,6 +99,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::FirstPerson
             | Target::Language => false,
         }
     }
@@ -380,6 +385,14 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
         key: "scaling_mode",
