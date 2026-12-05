@@ -274,6 +274,7 @@
     "status.dlss_answers": "DLSS actif.",
     "status.exposure_active": "Actif : {0} EV ({1}x luminosité linéaire).",
     "status.fg_dlss_active": "DLSS génère {0} image(s) par frame ({1}x).",
+    "status.fg_mvfg_active": "MVFG génère {0} image(s) par frame ({1}x).",
     "status.fg_fsr_active": "FSR génère {0} image(s) par frame ({1}x), via {2}.",
     "status.fg_most": "Maximum {0}x.",
     "status.fg_needs_upscaler": "Nécessite l'upscaler de la couche (DLSS ou FSR).",
