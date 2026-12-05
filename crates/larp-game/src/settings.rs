@@ -385,6 +385,8 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
