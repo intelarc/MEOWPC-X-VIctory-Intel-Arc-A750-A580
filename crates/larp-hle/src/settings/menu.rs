@@ -418,7 +418,16 @@ fn show_classic(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let menu_title = larp_core::i18n::text("menu.title");
+    let mut title = vec![
+        span(1, menu_title, Tone::Heading),
+        // The way back to the new look, where it is always seen.
+        span(
+            larp_core::i18n::display_width(menu_title) as u16 + 4,
+            format!("[M] {}", larp_core::i18n::text("look.foot.new")),
+            Tone::Value,
+        ),
+    ];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::text("menu.page.untested"),
@@ -545,7 +554,6 @@ fn show_classic(s: &State) {
     } else {
         larp_core::i18n::text("menu.hints.browse")
     };
-    let hints = format!("{hints}   M {}", larp_core::i18n::text("look.foot.new"));
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
