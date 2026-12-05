@@ -7,6 +7,8 @@
 //! - Natural PC GTA keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
 //!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
+//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -55,6 +57,8 @@ static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 static VEHICLE_AUTO_CENTER: AtomicBool = AtomicBool::new(true);
+/// The capture was let go because the world map opened; taken back when it closes.
+static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 
 const MB_LEFT: u32 = 1 << 0;
 const MB_RIGHT: u32 = 1 << 1;
@@ -422,13 +426,49 @@ pub fn handle_window_message(
         register_raw_mouse(hwnd);
     }
 
+    // The world map (`crate::mapmouse`, build 1.0.2.1): while it is open the
+    // mouse is let go and its messages drive the map; the capture comes back
+    // with the first mouse move after the map closes.
+    let on_map = crate::mapmouse::is_map_active();
+    if on_map {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+            MAP_RELEASED.store(true, Ordering::Relaxed);
+        }
+        if matches!(
+            message,
+            wm::WM_MOUSEMOVE
+                | wm::WM_LBUTTONDOWN
+                | wm::WM_LBUTTONUP
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_RBUTTONUP
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_MBUTTONUP
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        ) {
+            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            return false;
+        }
+    } else if MAP_RELEASED.load(Ordering::Relaxed)
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        && !crate::settings::is_open()
+    {
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        set_capture(hwnd, true);
+    }
+
     match message {
         wm::WM_KILLFOCUS => {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            crate::mapmouse::on_focus_lost();
             set_capture(hwnd, false);
             false
         }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                MAP_RELEASED.store(false, Ordering::Relaxed);
+                crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
             false
@@ -634,8 +674,29 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT;
     }
 
-    let left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
-    let right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
+    let mut left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
+    let mut right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
+
+    // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
+    // LB, RB and the triggers.
+    let map = crate::mapmouse::pad();
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            buttons |= bit;
+        }
+    }
+    if map.left_trigger {
+        left_trigger = 1.0;
+    }
+    if map.right_trigger {
+        right_trigger = 1.0;
+    }
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
