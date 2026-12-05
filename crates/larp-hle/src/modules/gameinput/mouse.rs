@@ -57,6 +57,8 @@ static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 static VEHICLE_AUTO_CENTER: AtomicBool = AtomicBool::new(true);
+/// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (off by default; `crate::vehicle`).
+static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 
@@ -200,6 +202,7 @@ fn load_config() -> &'static Bindings {
         let mut auto_center = std::env::var("LARP_VEHICLE_AUTO_CENTER")
             .or_else(|_| std::env::var("DARNER_VEHICLE_AUTO_CENTER"))
             .map_or(true, |v| v.trim() != "0");
+        let mut keyboard_driving = std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -251,11 +254,15 @@ fn load_config() -> &'static Bindings {
         if let Some(v) = custom.get("vehicle_auto_center") {
             auto_center = !(v == "0" || v.eq_ignore_ascii_case("false"));
         }
+        if let Some(v) = custom.get("keyboard_driving") {
+            keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true");
+        }
 
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
         VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
+        KEYBOARD_DRIVING.store(keyboard_driving, Ordering::Relaxed);
 
         let key_for = |names: &[&str], default: u8| -> Vec<u8> {
             for &name in names {
@@ -411,6 +418,22 @@ pub(super) fn discard_motion() {
 pub fn look_sensitivity() -> f32 {
     let _ = load_config();
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(0.01)
+}
+
+/// Whether the title's vehicle camera auto-center stays (`vehicle_auto_center`,
+/// `LARP_VEHICLE_AUTO_CENTER`; on by default). Off, `crate::vehicle` holds
+/// the camera where the player left it.
+pub fn vehicle_auto_center() -> bool {
+    let _ = load_config();
+    VEHICLE_AUTO_CENTER.load(Ordering::Relaxed)
+}
+
+/// Whether keyboard driving is asked for (`keyboard_driving`,
+/// `LARP_KEYBOARD_DRIVING`; off by default). `crate::vehicle::keyboard_driving`
+/// says whether it is on.
+pub fn keyboard_driving_wanted() -> bool {
+    let _ = load_config();
+    KEYBOARD_DRIVING.load(Ordering::Relaxed)
 }
 
 /// Whether the mouse's vertical look is inverted (`invert_y`).
@@ -708,10 +731,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
+    // Keyboard driving (`crate::vehicle`, opt-in): at the wheel Shift / Ctrl
+    // lean (below) instead of pressing what they are bound to.
+    let driving = crate::vehicle::keyboard_driving() && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
     let mut buttons = cfg
         .buttons
         .iter()
-        .filter(|(vk, _)| on(*vk) != 0.0)
+        .filter(|(vk, _)| !(driving && lean_key(*vk)) && on(*vk) != 0.0)
         .fold(0u32, |all, (_, bit)| all | bit);
 
     let mb = if CAPTURED.load(Ordering::Relaxed) {
@@ -738,6 +765,23 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let mut left_trigger = if mb & MB_RIGHT != 0 { 1.0 } else { on(cfg.left_trigger_vk) };
     let mut right_trigger = if mb & MB_LEFT != 0 { 1.0 } else { on(cfg.right_trigger_vk) };
+    let mut left_y = on(cfg.move_up) - on(cfg.move_down);
+    if driving {
+        // Move up / down are gas / brake, Shift / Ctrl lean; the mouse's
+        // right / left buttons are the left / right shoulders (none while
+        // the weapon wheel is open).
+        left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
+        right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
+        left_y = on(0x10) - on(0x11);
+        if !crate::mousehook::is_radial_wheel_active() {
+            if mb & MB_RIGHT != 0 {
+                buttons |= LEFT_SHOULDER;
+            }
+            if mb & MB_LEFT != 0 {
+                buttons |= RIGHT_SHOULDER;
+            }
+        }
+    }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
@@ -771,11 +815,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, INVERT_Y.load(Ordering::Relaxed))
     };
 
-    // If vehicle auto-center is disabled, keep tiny deadzone-breaking nudge only when moving
-    if !VEHICLE_AUTO_CENTER.load(Ordering::Relaxed) && rx.abs() < 0.02 && ry.abs() < 0.02 {
-        // Leave stick neutral
-    }
-
     // Keyboard arrow-style fallback for right stick (I/J/K/L) if mouse isn't moving
     if rx == 0.0 {
         rx = on(b'L') - on(b'J');
@@ -789,7 +828,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_trigger,
         right_trigger,
         left_x: on(cfg.move_right) - on(cfg.move_left),
-        left_y: on(cfg.move_up) - on(cfg.move_down),
+        left_y,
         right_x: rx,
         right_y: ry,
     }
