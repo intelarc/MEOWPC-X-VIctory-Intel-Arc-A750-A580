@@ -24,6 +24,8 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// Not the menu's: F7 switches the `first_person` option, menu open or not.
 pub const FIRST_PERSON: u32 = 0x200;
+/// Between the new look and the classic panel (`super::look`).
+pub const STYLE: u32 = 0x1000;
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -58,7 +60,36 @@ pub(super) struct Menu {
     /// Closed, and the title gets nothing until all is let go.
     swallow: bool,
     /// A line for the next panel (a refused change).
-    note: Option<String>,
+    pub(super) note: Option<String>,
+    /// The classic panel in place of the new look; `None` until read from
+    /// its file beside the settings.
+    classic: Option<bool>,
+    /// Where the cursor is in the new look.
+    pub(super) look: super::look::Place,
+}
+
+/// The file the menu's style is kept in, beside the settings file.
+fn style_path(s: &State) -> std::path::PathBuf {
+    s.path.with_file_name("menu_style.ini")
+}
+
+/// Whether the classic panel is shown: the file's choice, else the new look.
+pub(super) fn classic(s: &State) -> bool {
+    s.menu.classic.unwrap_or_else(|| {
+        std::fs::read_to_string(style_path(s))
+            .is_ok_and(|t| t.lines().any(|l| l.split('=').nth(1).is_some_and(|v| v.trim() == "classic")))
+    })
+}
+
+/// The other style, kept in its file.
+pub(super) fn switch_style(s: &mut State) {
+    let to = !classic(s);
+    s.menu.classic = Some(to);
+    let text = format!("style = {}
+", if to { "classic" } else { "new" });
+    if let Err(e) = save(&style_path(s), &text) {
+        println!("settings       menu: style not written ({e})");
+    }
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
@@ -71,11 +102,11 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
 }
 
 /// Where `pick` stands in an option's picks: the default first.
-fn index(pick: Pick) -> usize {
+pub(super) fn index(pick: Pick) -> usize {
     pick.map_or(0, |i| i + 1)
 }
 
-fn pick(index: usize) -> Pick {
+pub(super) fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
@@ -113,6 +144,11 @@ pub fn input(held: u32, anything: bool) -> bool {
         }
         return true;
     }
+    if s.menu.open && pressed & STYLE != 0 {
+        switch_style(s);
+        show(s);
+        return true;
+    }
     if !s.menu.open {
         if s.menu.swallow && anything {
             return true;
@@ -143,7 +179,7 @@ pub fn input(held: u32, anything: bool) -> bool {
     true
 }
 
-fn close(s: &mut State) {
+pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.edit = None;
     s.menu.repeat = None;
@@ -153,6 +189,10 @@ fn close(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if !classic(s) {
+        super::look::act_on(s, act);
+        return;
+    }
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
@@ -204,7 +244,7 @@ fn act_on(s: &mut State, act: u32) {
 
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -314,18 +354,27 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-fn setting_label(def: &larp_game::settings::Setting) -> &str {
+pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
     let key = format!("setting.{}.label", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
-fn setting_about(def: &larp_game::settings::Setting) -> &str {
+pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-/// The panel for the menu as it stands, shown from the next present.
+/// The menu as it stands, shown from the next present: the new look, or
+/// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
+    if !classic(s) && super::look::show(s) {
+        return;
+    }
+    show_classic(s);
+}
+
+/// The classic panel for the menu as it stands.
+fn show_classic(s: &State) {
     let page = s.menu.page;
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
@@ -458,6 +507,7 @@ fn show(s: &State) {
     } else {
         larp_core::i18n::text("menu.hints.browse")
     };
+    let hints = format!("{hints}   M {}", larp_core::i18n::text("look.foot.new"));
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
         columns: COLUMNS,
