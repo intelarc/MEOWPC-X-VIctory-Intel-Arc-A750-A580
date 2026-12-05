@@ -56,6 +56,12 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
+    Start {
+        key: "display_mode",
+        store: Store::Menu,
+        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        first: Some("LARP_DISPLAY_MODE"),
+    },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
     Start {
         key: "stream_budget",
