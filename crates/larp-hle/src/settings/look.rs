@@ -46,6 +46,8 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Starts the game again (two presses).
+    Restart,
 }
 
 struct Section {
@@ -68,7 +70,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
         ],
     ),
     (
@@ -153,6 +155,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*heap" {
                                 return Some(Item::Heap);
                             }
+                            if k == "*restart" {
+                                return Some(Item::Restart);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -208,6 +213,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
+    let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -238,6 +244,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Restart) => {
+                if act & CONFIRM != 0 {
+                    if !armed {
+                        s.menu.note = Some(t("look.restart.again").to_owned());
+                    } else if !super::extra::restart() {
+                        s.menu.note = Some(t("look.restart.failed").to_owned());
+                    }
+                }
+            }
             Some(Item::Style) => {
                 if act & RESET == 0 || menu::classic(s) {
                     menu::switch_style(s);
@@ -409,6 +424,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Restart => Line::Row {
+                    label: t("look.restart.label").to_owned(),
+                    value: t("look.restart.value").to_owned(),
+                    values: vec![t("look.restart.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -491,7 +514,9 @@ fn view(s: &State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
-                            Line::Row { label, value: opt.display_text(opt.wanted), values, control, dim: false, pending }
+                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
+                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
                         }
                     }
                 }
@@ -503,6 +528,12 @@ fn view(s: &State) -> View {
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
+            Vec::new(),
+        ),
+        Some(Item::Restart) => (
+            t("look.restart.label").to_owned(),
+            t("look.restart.about").to_owned(),
+            Vec::new(),
             Vec::new(),
         ),
         Some(Item::Text) => (
@@ -564,9 +595,16 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Opt(o)) => {
             let opt = &s.opts[o];
-            let mut options = vec![(opt.display_text(None), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (opt.display_text(Some(i)), opt.wanted == Some(i))));
+            let mut options = vec![(with_size(s, opt, None, opt.display_text(None)), opt.wanted.is_none())];
+            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
+            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
+                let (w, h) = output_size(s);
+                notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
+                if unused(s, opt) {
+                    notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
+                }
+            }
             match (&opt.env, opt.def.env) {
                 (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
                 _ => {
@@ -626,6 +664,73 @@ fn view(s: &State) -> View {
             yes: upper(t("look.reset.yes"), chinese),
             no: upper(t("look.reset.no"), chinese),
         },
+    }
+}
+
+fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
+    s.opts.iter().find(|o| o.def.key == key)
+}
+
+/// The value an option has in the file (the environment's first), if any.
+fn value_of(opt: &super::Opt) -> Option<f64> {
+    match &opt.env {
+        Some((_, v)) => Some(*v),
+        None => opt.wanted.map(|i| opt.def.choices[i].value),
+    }
+}
+
+/// The output size chosen (at the next start), else the console's default.
+fn output_size(s: &State) -> (u32, u32) {
+    match opt_of(s, "resolution").and_then(value_of) {
+        Some(v) => larp_game::settings::size_of(v),
+        None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
+        None => (3840, 2160),
+    }
+}
+
+/// Whether DLSS or FSR upscales (the default is the layer's DLSS or FSR).
+fn upscaler_on(s: &State) -> bool {
+    opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
+}
+
+/// Whether the option does nothing as the others stand.
+fn unused(s: &State, opt: &super::Opt) -> bool {
+    match opt.def.key {
+        "scaling_mode" => upscaler_on(s),
+        "upscaler_mode" => !upscaler_on(s),
+        _ => false,
+    }
+}
+
+/// The render size of a value of the render scale or of the upscaler's mode,
+/// after its name: "2/3 · 1280 × 720".
+fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+    let (w, h) = output_size(s);
+    let size = match opt.def.key {
+        "scaling_mode" => {
+            let i = match pick {
+                Some(i) => Some(i),
+                None => opt.title.map(|v| v as usize),
+            };
+            i.and_then(|i| opt.def.choices.get(i)).and_then(|c| {
+                let (a, b) = c.text.split_once('/')?;
+                let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
+                Some(((w as f64 * a / b).round() as u32, (h as f64 * a / b).round() as u32))
+            })
+        }
+        "upscaler_mode" => {
+            let r = match &opt.env {
+                Some((_, v)) => *v,
+                None => pick.map_or(0.5, |i| opt.def.choices[i].value),
+            };
+            let side = |x: u32| (((x as f64 * r) / 16.0).round() as u32 * 16).max(16);
+            Some((side(w), side(h)))
+        }
+        _ => None,
+    };
+    match size {
+        Some((a, b)) => format!("{text} · {a} × {b}"),
+        None => text,
     }
 }
 

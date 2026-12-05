@@ -176,6 +176,30 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
+// ---------------------------------------------------------------- restart
+
+/// Starts larp again with the same command line and ends this run. The
+/// variables `larp run` set from the menu's file are left out, so the new
+/// run reads that file again. False if the new run could not be started.
+pub(super) fn restart() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(std::env::args_os().skip(1));
+    for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        cmd.env_remove(var);
+    }
+    match cmd.spawn() {
+        Ok(_) => {
+            println!("settings       menu: restarting");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            println!("settings       menu: restart not started ({e})");
+            false
+        }
+    }
+}
+
 // ------------------------------------------------------------ shader heap
 
 /// NVIDIA's shader heap for larp.exe as read at the start: none if it
