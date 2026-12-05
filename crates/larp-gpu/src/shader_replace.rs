@@ -190,7 +190,26 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            if switched_off() {
+                tracing::info!(
+                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
+                );
+                return Ok(HashMap::new());
+            }
+            folder().and_then(|dir| read(&dir))
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
+}
+
+/// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
+/// shader is the translation's, to tell a fault that goes with a
+/// replacement from one that does not without moving the folder.
+fn switched_off() -> bool {
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -198,7 +217,8 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
+/// [`switched_off`]), else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
