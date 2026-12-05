@@ -77,7 +77,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.controls",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["+vehicle_auto_center"]),
+            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.pad", &["+prompts", "+ds_triggers"]),
         ],
     ),
@@ -87,7 +87,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
     ),
     (
         "look.tab.upscaling",
