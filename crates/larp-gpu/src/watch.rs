@@ -413,6 +413,39 @@ struct Guards {
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
     views: BTreeSet<usize>,
+    /// When each guarded block was last made read-only, kept only with
+    /// [`hot`] on: a write fault soon after makes the block hot.
+    guarded_at: BTreeMap<usize, std::time::Instant>,
+    /// Hot blocks → until when they rest unguarded ([`hot`]).
+    hot: BTreeMap<usize, std::time::Instant>,
+}
+
+/// How long a block the title writes again soon after it was guarded is
+/// left open (`LARP_GUARD_HOT=<ms>`; 20 under Wine unless set, off
+/// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
+/// commit de5c6f678): a write fault that opens a block within that time of
+/// its guarding makes it rest that long unguarded. Meanwhile every
+/// guarding of a range holding it reports it written (it is not clean), so
+/// its copy takes it at every refresh: no write is missed, with no fault and
+/// no change of protection. Under Wine both cost far more than on Windows
+/// (a fault is a signal, and each protection change waits for Wine's one
+/// lock over the address space); the prologue's streaming makes thousands a
+/// second. Measured there (RTX 5070 Ti, Proton): frames over 70 ms 331 ->
+/// 286 with 20 ms, the frame rate after it unchanged; 50 ms cut as many
+/// but cost 1.4 fps.
+fn hot() -> Option<std::time::Duration> {
+    static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *HOT.get_or_init(|| {
+        let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
+        let ms = match given {
+            Some(ms) => ms,
+            None if crate::host::on_wine() => 20.0,
+            None => 0.0,
+        };
+        let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
+        tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
+        keep
+    })
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -422,6 +455,8 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
     views: BTreeSet::new(),
+    guarded_at: BTreeMap::new(),
+    hot: BTreeMap::new(),
 });
 
 // The other addresses of a guarded block's bytes. The title shows some
@@ -607,6 +642,9 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
                 // A view of its bytes mapped since ([`views_mapped`]) is
                 // guarded now (none changes if all are read-only already).
                 protect_aliases(&mut g, block, block + 1);
+            } else if !g.hot.is_empty() && still_hot(&mut g, block) {
+                // Resting unguarded ([`hot`]): reported written above, not
+                // made read-only.
             } else {
                 run.get_or_insert(block);
                 continue;
@@ -618,6 +656,31 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
     }
     drop(g);
     written
+}
+
+/// Whether `block` rests unguarded ([`hot`]) now; a rest that ended is
+/// forgotten.
+fn still_hot(g: &mut Guards, block: usize) -> bool {
+    match g.hot.get(&block) {
+        Some(&until) if std::time::Instant::now() < until => true,
+        Some(_) => {
+            g.hot.remove(&block);
+            false
+        }
+        None => false,
+    }
+}
+
+/// A title write fault opened `block` ([`install`]'s handler): if it was
+/// guarded less than [`hot`]'s time ago, it rests unguarded that long.
+fn faulted(g: &mut Guards, block: usize) {
+    let Some(keep) = hot() else { return };
+    if let Some(at) = g.guarded_at.remove(&block) {
+        let now = std::time::Instant::now();
+        if now.duration_since(at) < keep {
+            g.hot.insert(block, now + keep);
+        }
+    }
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -679,9 +742,13 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             |_| crate::vmcalls::Vm::Protect,
         ) != 0
     };
+    let now = hot().map(|_| std::time::Instant::now());
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
+        if let Some(now) = now {
+            g.guarded_at.extend((from..to).map(|b| (b, now)));
+        }
     };
     if set(from, to) {
         note(g, from, to);
@@ -1405,6 +1472,16 @@ fn unguarded(at: usize, len: usize) {
     for block in views {
         g.views.remove(&block);
     }
+    if !g.hot.is_empty() || !g.guarded_at.is_empty() {
+        let gone: Vec<usize> = g.hot.range(range.clone()).map(|(&b, _)| b).collect();
+        for block in gone {
+            g.hot.remove(&block);
+        }
+        let gone: Vec<usize> = g.guarded_at.range(range.clone()).map(|(&b, _)| b).collect();
+        for block in gone {
+            g.guarded_at.remove(&block);
+        }
+    }
     let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
     for block in blocks {
         g.protected.remove(&block);
@@ -1462,6 +1539,7 @@ fn install() {
         #[cfg(feature = "diagnostics")]
         let observed = unobserve(at, at + 1);
         if open(&mut g, at, at + 1) {
+            faulted(&mut g, at / BLOCK);
             // The writer log takes the locks of the title's events: not
             // under the guards'.
             drop(g);
