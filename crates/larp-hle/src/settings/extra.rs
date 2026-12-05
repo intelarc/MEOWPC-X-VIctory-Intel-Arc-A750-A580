@@ -179,6 +179,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             }
         }
     }
+    if o.key == "display_mode" {
+        // Also at once, as Alt+Enter does.
+        let now = larp_gpu::set_borderless(value == "borderless");
+        println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 

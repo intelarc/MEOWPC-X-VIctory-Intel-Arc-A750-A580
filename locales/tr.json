@@ -67,7 +67,7 @@
     "look.start.advisor.label": "Başlangıç tavsiyeleri",
     "look.start.card_budget.about": "Sistemdekinden düşükse katmanın esas aldığı kart belleği.",
     "look.start.card_budget.label": "VRAM sınırı",
-    "look.start.display_mode.about": "Başlangıçta pencere veya kenarlıksız tam ekran. Alt+Enter oyun sırasında da değiştirir.",
+    "look.start.display_mode.about": "Pencere veya kenarlıksız tam ekran, hemen ve her başlangıçta. Alt+Enter oyun sırasında da değiştirir.",
     "look.start.display_mode.label": "Pencere modu",
     "look.start.ds_triggers.about": "Oyunun tetik efektlerini ve titreşimini DualSense’e gönderir.",
     "look.start.ds_triggers.label": "DualSense uyarlanabilir tetikleri",

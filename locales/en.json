@@ -67,7 +67,7 @@
     "look.start.advisor.label": "Start-up advice",
     "look.start.card_budget.about": "The card memory the layer goes by, where it is lower than the system’s.",
     "look.start.card_budget.label": "VRAM limit",
-    "look.start.display_mode.about": "Window or borderless full screen at the start. Alt+Enter still switches it while playing.",
+    "look.start.display_mode.about": "Window or borderless full screen, at once and at every start. Alt+Enter also switches it while playing.",
     "look.start.display_mode.label": "Window mode",
     "look.start.ds_triggers.about": "Sends the game’s trigger effects and trigger rumble to a DualSense.",
     "look.start.ds_triggers.label": "DualSense adaptive triggers",

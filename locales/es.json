@@ -67,7 +67,7 @@
     "look.start.advisor.label": "Avisos al iniciar",
     "look.start.card_budget.about": "La memoria de la tarjeta que tiene en cuenta la capa, cuando es menor que la del sistema.",
     "look.start.card_budget.label": "Límite de VRAM",
-    "look.start.display_mode.about": "Ventana o pantalla completa sin bordes al iniciar. Alt+Intro lo sigue cambiando mientras juegas.",
+    "look.start.display_mode.about": "Ventana o pantalla completa sin bordes, al momento y en cada inicio. Alt+Intro también lo cambia mientras juegas.",
     "look.start.display_mode.label": "Modo de ventana",
     "look.start.ds_triggers.about": "Envía al DualSense los efectos y la vibración de gatillos del juego.",
     "look.start.ds_triggers.label": "Gatillos adaptativos del DualSense",

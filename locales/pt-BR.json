@@ -67,7 +67,7 @@
     "look.start.advisor.label": "Avisos na inicialização",
     "look.start.card_budget.about": "A memória da placa que a camada considera, quando é menor que a do sistema.",
     "look.start.card_budget.label": "Limite de VRAM",
-    "look.start.display_mode.about": "Janela ou tela cheia sem bordas ao iniciar. Alt+Enter continua alternando durante o jogo.",
+    "look.start.display_mode.about": "Janela ou tela cheia sem bordas, na hora e a cada inicialização. Alt+Enter também alterna durante o jogo.",
     "look.start.display_mode.label": "Modo de janela",
     "look.start.ds_triggers.about": "Envia os efeitos e a vibração dos gatilhos do jogo para um DualSense.",
     "look.start.ds_triggers.label": "Gatilhos adaptáveis do DualSense",

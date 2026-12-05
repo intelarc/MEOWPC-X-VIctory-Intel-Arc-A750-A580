@@ -67,7 +67,7 @@
     "look.start.advisor.label": "Hinweise beim Start",
     "look.start.card_budget.about": "Der Kartenspeicher, nach dem sich die Schicht richtet, wenn er kleiner als der des Systems ist.",
     "look.start.card_budget.label": "VRAM-Grenze",
-    "look.start.display_mode.about": "Fenster oder randloses Vollbild beim Start. Alt+Eingabe wechselt weiterhin im Spiel.",
+    "look.start.display_mode.about": "Fenster oder randloses Vollbild, sofort und bei jedem Start. Alt+Eingabe wechselt auch im Spiel.",
     "look.start.display_mode.label": "Fenstermodus",
     "look.start.ds_triggers.about": "Sendet die Trigger-Effekte und -Vibration des Spiels an einen DualSense.",
     "look.start.ds_triggers.label": "Adaptive Trigger des DualSense",

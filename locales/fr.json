@@ -67,7 +67,7 @@
     "look.start.advisor.label": "Conseils au démarrage",
     "look.start.card_budget.about": "La mémoire de la carte prise en compte, si elle est inférieure à celle du système.",
     "look.start.card_budget.label": "Limite de VRAM",
-    "look.start.display_mode.about": "Fenêtre ou plein écran sans bordure au démarrage. Alt+Entrée bascule toujours en jeu.",
+    "look.start.display_mode.about": "Fenêtre ou plein écran sans bordure, tout de suite et à chaque démarrage. Alt+Entrée bascule aussi en jeu.",
     "look.start.display_mode.label": "Mode d'affichage",
     "look.start.ds_triggers.about": "Envoie les effets et vibrations de gâchettes du jeu à une DualSense.",
     "look.start.ds_triggers.label": "Gâchettes adaptatives DualSense",
