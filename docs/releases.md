@@ -8,7 +8,8 @@ Releases are on [GitHub](https://github.com/gamingwithhomie/larp/releases) and m
 |---|---|---|
 | **Stable** | `vX.Y.Z - Windows (NVIDIA) + Linux/Proton [Stable]` (marked **Latest**) | NVIDIA on Windows, and Linux/Proton (the Linux zips are attached to this same release) |
 | **AMD test** | `vX.Y.Z - AMD Radeon [Test]` (marked **Pre-release**) | AMD Radeon on Windows — a different `larp.exe` with AMD heap/RT fixes. **AMD users must use this one, not the Stable `larp.exe`.** |
-| **Old / Archive** | `vX.Y.Z ... [Old]`, `[Archive] ...` | Kept for history and bisecting. **Don't use these for playing** — they link back to the current release at the top of their notes. |
+| **Previous** | the two releases below the current pair | Rollback/bisecting only. **Don't use these for playing.** |
+| **Archive** | *(not on the Releases page)* | Older builds (`v1.0.6`–`v1.0.11`, the date-based `Enhanced` builds, the DualSense test build, stock `1c2a608`) were removed from the Releases page to keep it readable. Their **git tags and source remain** in the repo (e.g. tag `v1c2a608-stock-original`, branch `stock-original`) — build from the tag if you ever need one. |
 
 Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, major = breaking changes.
 
