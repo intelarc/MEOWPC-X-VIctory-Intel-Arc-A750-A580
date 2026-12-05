@@ -30,7 +30,8 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, STYLE, TOGGLE, UP, input, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, STYLE, TOGGLE, UP, from_pad,
+    input, is_open,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -328,6 +329,38 @@ fn ours_status(target: Target) -> String {
         Target::Language | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
+}
+
+/// The menu's own file beside the settings file (`menu::menu_file`).
+fn menu_path(settings: &Path) -> PathBuf {
+    settings.with_file_name("menu_style.ini")
+}
+
+/// A value of the menu's own file.
+fn menu_value(settings: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(menu_path(settings)).ok()?;
+    text.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().to_owned())
+    })
+}
+
+/// The console chosen in the settings menu for the next start: true for
+/// Series S, false for Series X, none if not chosen.
+pub fn chosen_console(settings: &Path) -> Option<bool> {
+    match menu_value(settings, "console")?.as_str() {
+        "series-s" => Some(true),
+        "series-x" => Some(false),
+        _ => None,
+    }
+}
+
+static CONSOLE_FROM_COMMAND_LINE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the command line chose the console (the menu's choice is then
+/// not used).
+pub fn console_from_command_line(given: bool) {
+    CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
 /// Writes the file's text, through a new file put in its place.

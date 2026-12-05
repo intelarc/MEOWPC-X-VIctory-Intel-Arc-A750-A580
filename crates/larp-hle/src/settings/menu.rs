@@ -26,6 +26,17 @@ pub const TOGGLE: u32 = 0x100;
 pub const FIRST_PERSON: u32 = 0x200;
 /// Between the new look and the classic panel (`super::look`).
 pub const STYLE: u32 = 0x1000;
+/// The row picked back to its default (X on a pad, Space).
+pub const RESET: u32 = 0x400;
+/// Every option of the tab back to its default, asked first (Y on a pad, F).
+pub const RESET_ALL: u32 = 0x800;
+
+/// Whether the last press came from a pad (the new look shows its buttons).
+pub fn from_pad(pad: bool) {
+    if let Some(s) = state().as_mut() {
+        s.menu.look.pad = pad;
+    }
+}
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 /// A direction held repeats after this, then this often.
@@ -64,32 +75,59 @@ pub(super) struct Menu {
     /// The classic panel in place of the new look; `None` until read from
     /// its file beside the settings.
     classic: Option<bool>,
+    /// The console chosen for the next start (true: Series S); `None`
+    /// until read.
+    series_s: Option<bool>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
 }
 
-/// The file the menu's style is kept in, beside the settings file.
-fn style_path(s: &State) -> std::path::PathBuf {
-    s.path.with_file_name("menu_style.ini")
-}
-
 /// Whether the classic panel is shown: the file's choice, else the new look.
 pub(super) fn classic(s: &State) -> bool {
-    s.menu.classic.unwrap_or_else(|| {
-        std::fs::read_to_string(style_path(s))
-            .is_ok_and(|t| t.lines().any(|l| l.split('=').nth(1).is_some_and(|v| v.trim() == "classic")))
+    s.menu.classic.unwrap_or_else(|| super::menu_value(&s.path, "style").as_deref() == Some("classic"))
+}
+
+/// The console chosen for the next start (true: Series S).
+pub(super) fn series_s(s: &State) -> bool {
+    s.menu.series_s.unwrap_or_else(|| {
+        super::chosen_console(&s.path).unwrap_or(crate::console::current() == crate::console::Console::SeriesS)
     })
+}
+
+/// Whether the command line fixed the console.
+pub(super) fn console_fixed() -> bool {
+    super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The menu's own file written with the choices made.
+fn write_menu_file(s: &State) {
+    let text = format!(
+        "style = {}
+console = {}
+",
+        if classic(s) { "classic" } else { "new" },
+        if series_s(s) { "series-s" } else { "series-x" }
+    );
+    if let Err(e) = save(&super::menu_path(&s.path), &text) {
+        println!("settings       menu: menu file not written ({e})");
+    }
+}
+
+/// The other console for the next start.
+pub(super) fn switch_console(s: &mut State) {
+    let to = !series_s(s);
+    s.menu.classic = Some(classic(s));
+    s.menu.series_s = Some(to);
+    write_menu_file(s);
+    println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
 /// The other style, kept in its file.
 pub(super) fn switch_style(s: &mut State) {
     let to = !classic(s);
+    s.menu.series_s = Some(series_s(s));
     s.menu.classic = Some(to);
-    let text = format!("style = {}
-", if to { "classic" } else { "new" });
-    if let Err(e) = save(&style_path(s), &text) {
-        println!("settings       menu: style not written ({e})");
-    }
+    write_menu_file(s);
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
