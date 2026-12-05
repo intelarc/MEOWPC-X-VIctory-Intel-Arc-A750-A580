@@ -38,10 +38,24 @@ use crate::pipeline::host::HostPipeline;
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`).
+/// frame generation is on (`crate::dlssfg`), and the capture has not been
+/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
+/// detection ever misbehaves on a machine: frame generation then works
+/// exactly as it did before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
-    crate::dlssfg::generated_each() != 0
+    static OFF: AtomicBool = AtomicBool::new(false);
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    if !CHECKED.load(Ordering::Relaxed) {
+        let off = std::env::var("LARP_FG_HUDLESS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        OFF.store(off, Ordering::Relaxed);
+        CHECKED.store(true, Ordering::Relaxed);
+        if off {
+            tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
+        }
+    }
+    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
 }
 
 /// The host textures of the last presents (their addresses): the textures
