@@ -37,6 +37,8 @@
     "look.section.output": "Çıkış",
     "look.section.untested": "Test edilmedi: başlık okur, buradaki etkisi bilinmiyor",
     "look.section.upscaler": "Ölçekleyici",
+    "look.see.about": "Menü arka planından oyunun ne kadarının görüneceği. Metin ve denetimler opak kalır.",
+    "look.see.label": "Menü arka planı saydamlığı",
     "look.tab.display": "Ekran",
     "look.tab.frames": "Kareler",
     "look.tab.quality": "Kalite",

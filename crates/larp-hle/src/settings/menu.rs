@@ -76,6 +76,8 @@ pub(super) struct Menu {
     /// The console chosen for the next start (true: Series S); `None`
     /// until read.
     series_s: Option<bool>,
+    /// How much of the game shows through the new look, in percent; `None` until read.
+    see: Option<u8>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
 }
@@ -100,20 +102,43 @@ pub(super) fn console_fixed() -> bool {
 /// The menu's own file written with the choices made.
 fn write_menu_file(s: &State) {
     let text = format!(
-        "style = {}
-console = {}
-",
+        "style = {}\nconsole = {}\nsee = {}\n",
         if classic(s) { "classic" } else { "new" },
-        if series_s(s) { "series-s" } else { "series-x" }
+        if series_s(s) { "series-s" } else { "series-x" },
+        see(s)
     );
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
 }
 
+/// The see-through choices of the new look's background, in percent.
+pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
+/// Darner's: a fifth of the game shows through.
+pub(super) const SEE_DEFAULT: u8 = 20;
+
+/// How much of the game shows through the new look, in percent.
+pub(super) fn see(s: &State) -> u8 {
+    s.menu.see.unwrap_or_else(|| {
+        super::menu_value(&s.path, "see")
+            .and_then(|v| v.parse().ok())
+            .filter(|v| SEES.contains(v))
+            .unwrap_or(SEE_DEFAULT)
+    })
+}
+
+/// The see-through set to `to` and kept in the menu's file.
+pub(super) fn set_see(s: &mut State, to: u8) {
+    s.menu.classic = Some(classic(s));
+    s.menu.series_s = Some(series_s(s));
+    s.menu.see = Some(to);
+    write_menu_file(s);
+}
+
 /// The other console for the next start.
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
+    s.menu.see = Some(see(s));
     s.menu.classic = Some(classic(s));
     s.menu.series_s = Some(to);
     write_menu_file(s);
@@ -123,6 +148,7 @@ pub(super) fn switch_console(s: &mut State) {
 /// The other style, kept in its file.
 pub(super) fn switch_style(s: &mut State) {
     let to = !classic(s);
+    s.menu.see = Some(see(s));
     s.menu.series_s = Some(series_s(s));
     s.menu.classic = Some(to);
     write_menu_file(s);

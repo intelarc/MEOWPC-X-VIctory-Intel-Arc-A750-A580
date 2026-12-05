@@ -37,6 +37,8 @@
     "look.section.output": "Ausgabe",
     "look.section.untested": "Ungetestet: vom Titel gelesen, Wirkung hier unbekannt",
     "look.section.upscaler": "Hochskalierer",
+    "look.see.about": "Wie viel vom Spiel durch den Menühintergrund zu sehen ist. Text und Bedienelemente bleiben deckend.",
+    "look.see.label": "Transparenz des Menühintergrunds",
     "look.tab.display": "Anzeige",
     "look.tab.frames": "Bilder",
     "look.tab.quality": "Qualität",

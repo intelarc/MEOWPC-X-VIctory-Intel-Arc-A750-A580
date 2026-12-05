@@ -37,6 +37,8 @@
     "look.section.output": "Wyjście",
     "look.section.untested": "Nietestowane: czytane przez tytuł, efekt tutaj nieznany",
     "look.section.upscaler": "Skaler",
+    "look.see.about": "Ile gry widać przez tło menu. Tekst i kontrolki pozostają nieprzezroczyste.",
+    "look.see.label": "Przezroczystość tła menu",
     "look.tab.display": "Ekran",
     "look.tab.frames": "Klatki",
     "look.tab.quality": "Jakość",

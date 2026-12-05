@@ -37,6 +37,8 @@
     "look.section.output": "Output",
     "look.section.untested": "Untested: read by the title, their effect here is not known",
     "look.section.upscaler": "Upscaler",
+    "look.see.about": "How much of the game shows through the menu's background. The text and the controls stay solid.",
+    "look.see.label": "Menu background transparency",
     "look.tab.display": "Display",
     "look.tab.frames": "Frames",
     "look.tab.quality": "Quality",

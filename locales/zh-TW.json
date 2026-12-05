@@ -37,6 +37,8 @@
     "look.section.output": "輸出",
     "look.section.untested": "未測試：由遊戲讀取，在此的效果未知",
     "look.section.upscaler": "超解析度方式",
+    "look.see.about": "透過選單背景可以看到多少遊戲畫面。文字與控制項保持不透明。",
+    "look.see.label": "選單背景透明度",
     "look.tab.display": "顯示",
     "look.tab.frames": "影格",
     "look.tab.quality": "品質",

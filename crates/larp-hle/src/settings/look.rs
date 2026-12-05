@@ -39,6 +39,7 @@ pub(super) enum Item {
     Opt(usize),
     Style,
     Console,
+    See,
 }
 
 struct Section {
@@ -60,7 +61,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["*console", "resolution", "scaling_mode", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
-            ("look.section.menu", &["*style"]),
+            ("look.section.menu", &["*style", "*see"]),
         ],
     ),
     (
@@ -118,6 +119,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                         .filter_map(|&k| {
                             if k == "*style" {
                                 return Some(Item::Style);
+                            }
+                            if k == "*see" {
+                                return Some(Item::See);
                             }
                             if k == "*console" {
                                 return Some(Item::Console);
@@ -206,6 +210,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_style(s);
                 }
             }
+            Some(Item::See) => {
+                let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
+                let count = menu::SEES.len();
+                let to = if act & RESET != 0 {
+                    menu::SEE_DEFAULT
+                } else {
+                    menu::SEES[if back { (now + count - 1) % count } else { (now + 1) % count }]
+                };
+                menu::set_see(s, to);
+            }
             Some(Item::Console) if menu::console_fixed() => {
                 s.menu.note = Some(t("look.console.cli").to_owned());
             }
@@ -264,6 +278,7 @@ struct View {
     foot_note: Option<String>,
     pad: bool,
     ask_reset: bool,
+    see: u8,
     words: Words,
 }
 
@@ -310,6 +325,14 @@ fn view(s: &State) -> View {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
                     values: style_words.to_vec(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::See => Line::Row {
+                    label: t("look.see.label").to_owned(),
+                    value: format!("{} %", menu::see(s)),
+                    values: menu::SEES.iter().map(|v| format!("{v} %")).collect(),
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -363,6 +386,12 @@ fn view(s: &State) -> View {
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
+            Vec::new(),
+        ),
+        Some(Item::See) => (
+            t("look.see.label").to_owned(),
+            t("look.see.about").to_owned(),
+            menu::SEES.iter().map(|&v| (format!("{v} %"), v == menu::see(s))).collect(),
             Vec::new(),
         ),
         Some(Item::Console) => {
@@ -428,6 +457,7 @@ fn view(s: &State) -> View {
         foot_note,
         pad: s.menu.look.pad,
         ask_reset: s.menu.look.ask_reset,
+        see: menu::see(s),
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -479,9 +509,6 @@ const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
 const BODY_FACE: &str = "Verdana";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
-
-/// How much of the game shows through the background, in percent (Darner's default).
-const SEE: f32 = 20.0;
 
 #[repr(C)]
 struct BitmapInfoHeader {
@@ -946,7 +973,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0 };
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
     {
-        let alpha = (255.0 * (1.0 - SEE / 100.0)).round() as u8;
+        let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
         let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
         let px = c.px();
         for y in 0..h as usize {
@@ -1254,6 +1281,7 @@ mod tests {
             foot_note: Some("pending".into()),
             pad: false,
             ask_reset,
+            see: 20,
             words: Words {
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),

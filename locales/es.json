@@ -37,6 +37,8 @@
     "look.section.output": "Salida",
     "look.section.untested": "Sin probar: las lee el juego, su efecto aquí no se conoce",
     "look.section.upscaler": "Escalador",
+    "look.see.about": "Cuánto del juego se ve a través del fondo del menú. El texto y los controles quedan sólidos.",
+    "look.see.label": "Transparencia del fondo del menú",
     "look.tab.display": "Pantalla",
     "look.tab.frames": "Fotogramas",
     "look.tab.quality": "Calidad",

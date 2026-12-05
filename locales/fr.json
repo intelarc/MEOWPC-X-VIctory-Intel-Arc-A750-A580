@@ -37,6 +37,8 @@
     "look.section.output": "Sortie",
     "look.section.untested": "Non testé : lu par le titre, effet ici inconnu",
     "look.section.upscaler": "Mise à l’échelle",
+    "look.see.about": "La part du jeu visible à travers le fond du menu. Le texte et les commandes restent opaques.",
+    "look.see.label": "Transparence du fond du menu",
     "look.tab.display": "Affichage",
     "look.tab.frames": "Images",
     "look.tab.quality": "Qualité",
