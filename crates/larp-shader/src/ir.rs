@@ -716,10 +716,11 @@ thread_local! {
     static STILL_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether [`without_skips`] leaves out its stall guard (the skips kept in front of a loop an
-/// empty wave would not leave): for a console wave64 compute program that the guard leaves at
-/// 64 lanes on a host of 32-lane waves, which refuses its pipeline, so the program would not
-/// run at all ([`without_stall_guard`]).
+/// Whether [`without_skips`] leaves out the cautious half of its stall guard (the skips kept
+/// in front of a region that reads lanes and has any loop): for a console wave64 compute
+/// program that the guard leaves at 64 lanes on a host of 32-lane waves, which refuses its
+/// pipeline, so the program would not run at all ([`without_stall_guard`]). A skip in front
+/// of a loop that provably never ends for a wave with no lane is kept either way.
 pub(crate) fn stall_guard_off() -> bool {
     STALL_GUARD_OFF.get()
 }
@@ -1200,7 +1201,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
         });
         let start: State = (first, b, facts);
-        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
+        // A loop that provably never ends for a wave with no lane is always guarded. The
+        // second test (a region that reads lanes and has any loop at all) is a cautious one
+        // that also holds for loops bounded by scalar counters, which end on any wave; it is
+        // left out under `stall_guard_off`.
+        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1250,7 +1255,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
-        if !stall_guard_off() && stalls(b, target, first, &inside) {
+        if stalls(b, target, first, &inside) {
             return None;
         }
         Some(inside)

@@ -724,11 +724,13 @@ fn emit_forms(
             }
         }
         // Still at 64 lanes: the host refuses the pipeline (E_INVALIDARG) and the program
-        // never runs. Once more with the stripped forms as they were before the stall guard
-        // of `ir::without_skips` (the skips kept in front of loops an empty wave would not
-        // leave): with it CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its
-        // two variants (67353810417f6c19, 4e9b58cc637d9272) keep skips their 32-lane form
-        // has to leave out, and an RTX 4070 refused all three.
+        // never runs. Once more without the cautious half of the stall guard of
+        // `ir::without_skips` (a skip kept in front of any region that reads lanes and has a
+        // loop; one in front of a loop that provably never ends for an empty wave stays): with
+        // it CS_CalcRasterClassificationListCounts (eae3498e6553afa8) and its two variants
+        // (67353810417f6c19, 4e9b58cc637d9272) keep the skip in front of the thread-0 prefix sum
+        // over the group's waves (0xfb8 in eae3...), whose two loops are bounded by scalar
+        // counters and end on any wave, and an RTX 4070 refused all three.
         if matches!(&original, Ok((_, Some(64)))) {
             if ir::stall_guard_off() {
                 ir::note_still_wide();
