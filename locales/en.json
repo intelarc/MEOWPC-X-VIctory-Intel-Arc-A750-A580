@@ -10,6 +10,8 @@
     "look.console.cli": "Fixed by --console on the command line: the menu's choice is not used.",
     "look.console.label": "Console",
     "look.console.next": "Takes effect at the next start.",
+    "look.default.layer": "Default: the value the layer picks (shown in brackets).",
+    "look.default.title": "Default: the value the game uses on its own.",
     "look.display.borderless": "Full screen",
     "look.display.windowed": "Window",
     "look.foot.back": "Back",

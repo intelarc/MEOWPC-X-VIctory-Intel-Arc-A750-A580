@@ -521,6 +521,10 @@ fn show_classic(s: &State) {
                 spans.push(span(WHEN_AT, w, t));
             }
         }
+        // A value longer than its column: the when-column gives way to it.
+        if spans.iter().any(|sp| sp.column == VALUE_AT && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
+            spans.retain(|sp| sp.column != WHEN_AT);
+        }
         rows.push(row(
             if selected {
                 Band::Selected

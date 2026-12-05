@@ -701,6 +701,11 @@ fn view(s: &State) -> View {
                     notes.push(format!("{}\t{running}", super::file::when_localized(when)));
                 }
             }
+            if opt.env.is_none() {
+                // What the first value, the default, is.
+                let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
+                notes.push(format!("	{}", t(key)));
+            }
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }

@@ -10,6 +10,8 @@
     "look.console.cli": "Definido por --console na linha de comando: a escolha do menu não é usada.",
     "look.console.label": "Console",
     "look.console.next": "Aplicado na próxima inicialização.",
+    "look.default.layer": "Padrão: o valor que a camada escolhe (entre parênteses).",
+    "look.default.title": "Padrão: o valor que o jogo usa por conta própria.",
     "look.display.borderless": "Tela cheia",
     "look.display.windowed": "Janela",
     "look.foot.back": "Voltar",

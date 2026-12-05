@@ -10,6 +10,8 @@
     "look.console.cli": "Komut satırındaki --console ile sabitlendi: menü seçimi kullanılmaz.",
     "look.console.label": "Konsol",
     "look.console.next": "Bir sonraki başlatmada uygulanır.",
+    "look.default.layer": "Varsayılan: katmanın seçtiği değer (parantez içinde).",
+    "look.default.title": "Varsayılan: oyunun kendi kullandığı değer.",
     "look.display.borderless": "Tam ekran",
     "look.display.windowed": "Pencere",
     "look.foot.back": "Geri",

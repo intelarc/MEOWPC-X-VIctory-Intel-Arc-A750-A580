@@ -10,6 +10,8 @@
     "look.console.cli": "Durch --console in der Befehlszeile festgelegt: die Wahl im Menü wird nicht verwendet.",
     "look.console.label": "Konsole",
     "look.console.next": "Gilt ab dem nächsten Start.",
+    "look.default.layer": "Standard: der Wert, den die Schicht wählt (in Klammern).",
+    "look.default.title": "Standard: der Wert, den das Spiel selbst nutzt.",
     "look.display.borderless": "Vollbild",
     "look.display.windowed": "Fenster",
     "look.foot.back": "Zurück",

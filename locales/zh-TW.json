@@ -10,6 +10,8 @@
     "look.console.cli": "已由命令列的 --console 固定：不使用選單中的選擇。",
     "look.console.label": "主機",
     "look.console.next": "下次啟動時生效。",
+    "look.default.layer": "預設：由該層選擇的值（括號內）。",
+    "look.default.title": "預設：遊戲自身使用的值。",
     "look.display.borderless": "全螢幕",
     "look.display.windowed": "視窗",
     "look.foot.back": "返回",

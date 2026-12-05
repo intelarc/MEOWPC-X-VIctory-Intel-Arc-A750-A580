@@ -10,6 +10,8 @@
     "look.console.cli": "Ustawione przez --console w wierszu poleceń: wybór z menu nie jest używany.",
     "look.console.label": "Konsola",
     "look.console.next": "Działa od następnego uruchomienia.",
+    "look.default.layer": "Domyślnie: wartość wybrana przez warstwę (w nawiasie).",
+    "look.default.title": "Domyślnie: wartość, której gra używa sama.",
     "look.display.borderless": "Pełny ekran",
     "look.display.windowed": "Okno",
     "look.foot.back": "Wstecz",

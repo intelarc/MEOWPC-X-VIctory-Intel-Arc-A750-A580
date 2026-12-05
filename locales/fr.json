@@ -10,6 +10,8 @@
     "look.console.cli": "Fixée par --console en ligne de commande : le choix du menu n’est pas utilisé.",
     "look.console.label": "Console",
     "look.console.next": "Pris en compte au prochain démarrage.",
+    "look.default.layer": "Par défaut : la valeur choisie par la couche (entre parenthèses).",
+    "look.default.title": "Par défaut : la valeur que le jeu utilise de lui-même.",
     "look.display.borderless": "Plein écran",
     "look.display.windowed": "Fenêtre",
     "look.foot.back": "Retour",
