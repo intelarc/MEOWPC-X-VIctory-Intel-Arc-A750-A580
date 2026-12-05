@@ -212,6 +212,11 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         };
         let Some(mut names) = parse_manifest(&manifest) else { continue };
         let blobs = names.split_off(2);
+        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
+        let expected = container_dir(Path::new(""), &name);
+        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+            continue;
+        }
         let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
             match std::fs::metadata(path.join(b.to_string())) {
                 Ok(m) => Ok(ok && m.is_file()),
@@ -223,7 +228,6 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         for old in &committed[i + 1..] {
             let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
-        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
         return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
     if highest == 0 { Ok(None) } else {
@@ -504,13 +508,14 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::write(dir.join("v2/manifest"), b"torn").unwrap();
     std::fs::create_dir(dir.join("v3")).unwrap();
     std::fs::write(dir.join("v3/manifest"), manifest("test", "", &["missing"])).unwrap();
+    commit(&dir, 4, "another slot", "", &[("checkpoint", Source::Data(b"wrong slot"))]).unwrap();
     std::fs::create_dir(dir.join("v09")).unwrap();
     let c = Container { dir: dir.clone(), name: "test".into() };
     assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
     let update = Update { dir: dir.clone(), name: "test".into(), display: None,
         changes: vec![("checkpoint".into(), Some(b"next".to_vec()))] };
     assert_eq!(update.submit(), S_OK);
-    assert!(dir.join("v4/manifest").is_file());
+    assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
     std::fs::remove_dir_all(root).unwrap();
