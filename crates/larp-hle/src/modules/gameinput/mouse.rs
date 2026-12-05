@@ -224,8 +224,10 @@ fn load_config() -> &'static Bindings {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
-        for path in candidates {
-            if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut tried: Vec<String> = Vec::new();
+        for path in &candidates {
+            tried.push(path.display().to_string());
+            if let Ok(text) = std::fs::read_to_string(path) {
                 custom = parse_ini_text(&text);
                 tracing::info!(
                     path = %path.display(),
@@ -234,6 +236,12 @@ fn load_config() -> &'static Bindings {
                 );
                 break;
             }
+        }
+        if custom.is_empty() {
+            tracing::warn!(
+                searched = %tried.join("; "),
+                "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
+            );
         }
 
         if let Some(v) = custom
