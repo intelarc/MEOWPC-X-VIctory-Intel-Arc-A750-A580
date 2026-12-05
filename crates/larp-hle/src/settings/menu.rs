@@ -70,46 +70,58 @@ pub(super) struct Menu {
     swallow: bool,
     /// A line for the next panel (a refused change).
     pub(super) note: Option<String>,
-    /// The classic panel in place of the new look; `None` until read from
-    /// its file beside the settings.
-    classic: Option<bool>,
-    /// The console chosen for the next start (true: Series S); `None`
-    /// until read.
-    series_s: Option<bool>,
-    /// How much of the game shows through the new look, in percent; `None` until read.
-    see: Option<u8>,
+    /// The menu's own file (style, console, see-through and the start
+    /// options), as key and value; `None` until read.
+    values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
 }
 
+/// The menu's own file as it stands: read once, then as changed.
+fn values(s: &State) -> std::collections::BTreeMap<String, String> {
+    s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
+}
+
+/// A value of the menu's own file.
+pub(super) fn value(s: &State, key: &str) -> Option<String> {
+    match &s.menu.values {
+        Some(v) => v.get(key).cloned(),
+        None => super::menu_values(&s.path).remove(key),
+    }
+}
+
+/// A value of the menu's own file set (`None`: taken out) and the file written.
+pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    let mut v = values(s);
+    match to {
+        Some(to) => v.insert(key.to_owned(), to.to_owned()),
+        None => v.remove(key),
+    };
+    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}
+")).collect();
+    s.menu.values = Some(v);
+    if let Err(e) = save(&super::menu_path(&s.path), &text) {
+        println!("settings       menu: menu file not written ({e})");
+    }
+}
+
 /// Whether the classic panel is shown: the file's choice, else the new look.
 pub(super) fn classic(s: &State) -> bool {
-    s.menu.classic.unwrap_or_else(|| super::menu_value(&s.path, "style").as_deref() == Some("classic"))
+    value(s, "style").as_deref() == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
 pub(super) fn series_s(s: &State) -> bool {
-    s.menu.series_s.unwrap_or_else(|| {
-        super::chosen_console(&s.path).unwrap_or(crate::console::current() == crate::console::Console::SeriesS)
-    })
+    match value(s, "console").as_deref() {
+        Some("series-s") => true,
+        Some("series-x") => false,
+        _ => crate::console::current() == crate::console::Console::SeriesS,
+    }
 }
 
 /// Whether the command line fixed the console.
 pub(super) fn console_fixed() -> bool {
     super::CONSOLE_FROM_COMMAND_LINE.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// The menu's own file written with the choices made.
-fn write_menu_file(s: &State) {
-    let text = format!(
-        "style = {}\nconsole = {}\nsee = {}\n",
-        if classic(s) { "classic" } else { "new" },
-        if series_s(s) { "series-s" } else { "series-x" },
-        see(s)
-    );
-    if let Err(e) = save(&super::menu_path(&s.path), &text) {
-        println!("settings       menu: menu file not written ({e})");
-    }
 }
 
 /// The see-through choices of the new look's background, in percent.
@@ -119,39 +131,25 @@ pub(super) const SEE_DEFAULT: u8 = 20;
 
 /// How much of the game shows through the new look, in percent.
 pub(super) fn see(s: &State) -> u8 {
-    s.menu.see.unwrap_or_else(|| {
-        super::menu_value(&s.path, "see")
-            .and_then(|v| v.parse().ok())
-            .filter(|v| SEES.contains(v))
-            .unwrap_or(SEE_DEFAULT)
-    })
+    value(s, "see").and_then(|v| v.parse().ok()).filter(|v| SEES.contains(v)).unwrap_or(SEE_DEFAULT)
 }
 
 /// The see-through set to `to` and kept in the menu's file.
 pub(super) fn set_see(s: &mut State, to: u8) {
-    s.menu.classic = Some(classic(s));
-    s.menu.series_s = Some(series_s(s));
-    s.menu.see = Some(to);
-    write_menu_file(s);
+    set_value(s, "see", Some(&to.to_string()));
 }
 
 /// The other console for the next start.
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
-    s.menu.see = Some(see(s));
-    s.menu.classic = Some(classic(s));
-    s.menu.series_s = Some(to);
-    write_menu_file(s);
+    set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
 /// The other style, kept in its file.
 pub(super) fn switch_style(s: &mut State) {
     let to = !classic(s);
-    s.menu.see = Some(see(s));
-    s.menu.series_s = Some(series_s(s));
-    s.menu.classic = Some(to);
-    write_menu_file(s);
+    set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];

@@ -40,6 +40,12 @@ pub(super) enum Item {
     Style,
     Console,
     See,
+    /// The size of the new look's text.
+    Text,
+    /// NVIDIA's shader heap.
+    Heap,
+    /// One of `super::extra::STARTS`.
+    Start(usize),
 }
 
 struct Section {
@@ -61,8 +67,25 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.output", &["*console", "resolution", "scaling_mode", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
-            ("look.section.menu", &["*style", "*see"]),
+            ("look.section.output", &["+stretch"]),
+            ("look.section.menu", &["*style", "*see", "*text"]),
         ],
+    ),
+    (
+        "look.tab.controls",
+        &[
+            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("look.section.camera", &["+vehicle_auto_center"]),
+            ("look.section.pad", &["+prompts", "+ds_triggers"]),
+        ],
+    ),
+    (
+        "look.tab.hud",
+        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+    ),
+    (
+        "look.tab.memory",
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap"])],
     ),
     (
         "look.tab.upscaling",
@@ -75,6 +98,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator"]),
+            ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
@@ -122,6 +146,15 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*see" {
                                 return Some(Item::See);
+                            }
+                            if k == "*text" {
+                                return Some(Item::Text);
+                            }
+                            if k == "*heap" {
+                                return Some(Item::Heap);
+                            }
+                            if let Some(key) = k.strip_prefix('+') {
+                                return super::extra::start(key).map(Item::Start);
                             }
                             if k == "*console" {
                                 return Some(Item::Console);
@@ -210,6 +243,35 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_style(s);
                 }
             }
+            Some(Item::Text) => {
+                let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
+                let n = TEXTS.len();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
+            }
+            Some(Item::Heap) => {
+                if act & RESET == 0 {
+                    let now = super::extra::asked().or(super::extra::heap().flatten());
+                    let to = match now {
+                        Some(1024) if !back => 2048,
+                        Some(2048) if back => 1024,
+                        Some(mb @ (1024 | 2048)) => mb,
+                        _ => if back { 2048 } else { 1024 },
+                    };
+                    if Some(to) != now && !super::extra::set_heap(to) {
+                        s.menu.note = Some(t("look.heap.refused").to_owned());
+                    }
+                }
+            }
+            Some(&Item::Start(i)) if super::extra::fixed(i) => {
+                s.menu.note = Some(t("look.start.fixed").to_owned());
+            }
+            Some(&Item::Start(i)) => {
+                let n = super::extra::STARTS[i].values.len();
+                let now = super::extra::current(s, i);
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                super::extra::set(s, i, to);
+            }
             Some(Item::See) => {
                 let now = menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(2);
                 let count = menu::SEES.len();
@@ -279,6 +341,8 @@ struct View {
     pad: bool,
     ask_reset: bool,
     see: u8,
+    /// The text's own scale (letters and button prompts, not the layout).
+    text: f32,
     words: Words,
 }
 
@@ -295,6 +359,22 @@ struct Words {
 
 fn upper(text: &str, chinese: bool) -> String {
     if chinese { text.to_owned() } else { text.to_uppercase() }
+}
+
+/// The sizes of the new look's text: kept value, message key, scale (as Darner's).
+const TEXTS: [(&str, &str, f32); 4] =
+    [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
+
+fn text_size(s: &State) -> (&'static str, &'static str, f32) {
+    let kept = menu::value(s, "text");
+    TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
+}
+
+fn heap_name(mb: Option<u32>) -> String {
+    match mb {
+        Some(mb) => format!("{mb} MiB"),
+        None => format!("512 MiB ({})", t("look.heap.driver_default")),
+    }
 }
 
 fn console_name(series_s: bool) -> &'static str {
@@ -329,6 +409,43 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Text => Line::Row {
+                    label: t("look.text.label").to_owned(),
+                    value: t(text_size(s).1).to_owned(),
+                    values: TEXTS.iter().map(|x| t(x.1).to_owned()).collect(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Heap => {
+                    let read = super::extra::heap();
+                    let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
+                    pending_any |= pending;
+                    let shown = super::extra::asked().map(Some).or(read);
+                    Line::Row {
+                        label: t("look.heap.label").to_owned(),
+                        value: shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name),
+                        values: super::extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect(),
+                        control: Control::Choice,
+                        dim: read.is_none(),
+                        pending,
+                    }
+                }
+                Item::Start(i) => {
+                    let o = &super::extra::STARTS[i];
+                    let at = super::extra::current(s, i);
+                    let fixed = super::extra::fixed(i);
+                    let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
+                    let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    Line::Row {
+                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
+                        value: values[at].clone(),
+                        control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
+                        values,
+                        dim: fixed,
+                        pending: false,
+                    }
+                }
                 Item::See => Line::Row {
                     label: t("look.see.label").to_owned(),
                     value: format!("{} %", menu::see(s)),
@@ -388,6 +505,42 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::Text) => (
+            t("look.text.label").to_owned(),
+            t("look.text.about").to_owned(),
+            TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
+            Vec::new(),
+        ),
+        Some(Item::Heap) => {
+            let read = super::extra::heap();
+            let mut notes = vec![t("look.heap.admin").to_owned()];
+            if read.is_none() {
+                notes.push(t("look.heap.unknown").to_owned());
+            }
+            if let Some(a) = super::extra::asked() {
+                notes.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
+            }
+            (
+                t("look.heap.label").to_owned(),
+                t("look.heap.about").to_owned(),
+                super::extra::HEAPS.iter().map(|&mb| (heap_name(Some(mb)), read == Some(Some(mb)))).collect(),
+                notes,
+            )
+        }
+        Some(&Item::Start(i)) => {
+            let o = &super::extra::STARTS[i];
+            let at = super::extra::current(s, i);
+            let mut notes = vec![t("look.console.next").to_owned()];
+            if super::extra::fixed(i) {
+                notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+            }
+            (
+                t(&format!("look.start.{}.label", o.key)).to_owned(),
+                t(&format!("look.start.{}.about", o.key)).to_owned(),
+                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                notes,
+            )
+        }
         Some(Item::See) => (
             t("look.see.label").to_owned(),
             t("look.see.about").to_owned(),
@@ -458,6 +611,7 @@ fn view(s: &State) -> View {
         pad: s.menu.look.pad,
         ask_reset: s.menu.look.ask_reset,
         see: menu::see(s),
+        text: text_size(s).2,
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
@@ -854,6 +1008,8 @@ struct Geo {
     k: f32,
     ox: f32,
     oy: f32,
+    /// The text's own scale ([`TEXTS`]).
+    text: f32,
 }
 
 impl Geo {
@@ -867,7 +1023,7 @@ impl Geo {
         v * self.k
     }
     fn px(&self, v: f32) -> u32 {
-        (v * self.k).round().max(8.0) as u32
+        (v * self.k * self.text).round().max(8.0) as u32
     }
 }
 
@@ -925,8 +1081,8 @@ fn draw_control(
 /// A button's word and its key at the foot, ending at `right`. Where it begins.
 #[allow(clippy::too_many_arguments)]
 fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
-    let r = geo.s(17.0);
-    let gap = geo.s(14.0);
+    let r = geo.s(17.0) * geo.text;
+    let gap = geo.s(14.0) * geo.text;
     let key_font = (HEAD_FACE, geo.px(19.0), 400);
     let boxed = |c: &mut Canvas, k: &str| {
         let kw = c.width(k, key_font);
@@ -970,7 +1126,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
-    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0 };
+    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
@@ -1282,6 +1438,7 @@ mod tests {
             pad: false,
             ask_reset,
             see: 20,
+            text: 1.0,
             words: Words {
                 options: "Options".into(),
                 buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
