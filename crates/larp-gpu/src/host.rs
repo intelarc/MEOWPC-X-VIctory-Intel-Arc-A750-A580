@@ -1444,11 +1444,15 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!("device-removed data on (LARP_D3D12_DRED): breadcrumbs and page faults");
+            } else {
+                tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -9137,6 +9141,15 @@ impl Host {
             // back without stopped lists on this host.
             let crumbs = match dred.GetAutoBreadcrumbsOutput() {
                 Ok(crumbs) => crumbs,
+                // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
+                // (0x887A0004), which reads like the removal's reason: it is not.
+                Err(_) if !dred_on() => {
+                    text.push_str(
+                        "; no breadcrumbs: device-removed data is off (LARP_D3D12_DRED=1 records the command \
+                         each list stopped at and the faulting address)",
+                    );
+                    return text;
+                }
                 Err(e) => {
                     text.push_str(&format!("; no breadcrumbs ({e})"));
                     return text;
@@ -9153,6 +9166,16 @@ impl Host {
                 node = p.pNext;
             }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            // No list in flight and no faulting address: the GPU was not
+            // stopped in a command of ours. The removal came from outside the
+            // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
+            // a reset), which a switch on what the lists do will not change.
+            if progress.is_empty() && fault_va.is_none() {
+                text.push_str(
+                    "; no list was in flight and no page fault: the device was removed outside our command \
+                     lists (on NVIDIA check the shader heap: larp.exe nv-profile)",
+                );
+            }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
