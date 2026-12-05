@@ -677,7 +677,18 @@ fn view(s: &State) -> View {
         }
         Some(&Item::Opt(o)) => {
             let opt = &s.opts[o];
-            let mut options = vec![(with_size(s, opt, None, opt.display_text(None)), opt.wanted.is_none())];
+            // The default named for whose it is: the game's or the layer's.
+            let layer = opt.def.target.layer_default().is_some();
+            let short = larp_core::i18n::text(if layer { "menu.value.default" } else { "menu.value.title" });
+            let shown = opt.display_text(None);
+            let whose = t(if layer { "look.default.layer_name" } else { "look.default.title_name" });
+            // "Default (Larp): DLSS ...", the value known after a colon.
+            let detail = shown.strip_prefix(short).map(str::trim).and_then(|d| d.strip_prefix('(')).and_then(|d| d.strip_suffix(')'));
+            let default_text = match detail {
+                Some(d) if !d.is_empty() => format!("{whose}: {d}"),
+                _ => whose.to_owned(),
+            };
+            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
             options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
