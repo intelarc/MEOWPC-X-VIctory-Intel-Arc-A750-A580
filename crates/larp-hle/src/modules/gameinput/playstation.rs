@@ -81,7 +81,7 @@ impl Sony {
 pub(super) type Trigger = [u8; 11];
 
 /// The latest effect on each trigger. Zero mode means no active effect.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Triggers {
     pub left: Trigger,
     pub right: Trigger,
@@ -249,6 +249,9 @@ pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
 
 fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
+    if s.eq_ignore_ascii_case("off") {
+        return Some([0, 0, 0]);
+    }
     if s.eq_ignore_ascii_case("red") {
         return Some(title_presets::LIGHTBAR_RED);
     }
@@ -391,6 +394,9 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
 
 /// The title's trigger levels from `SetRumble` (`params[2]`, `params[3]`).
 pub(super) fn set_levels(left: f32, right: f32) {
+    if RELEASING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut levels = LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -424,6 +430,11 @@ fn vibration_for_mode(level: f32, wall: bool) -> Trigger {
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
+    // Preserve #875: never emit all-zones-enabled mode 0x26/0x21 with packed
+    // force=0, which DualSense latches as resistance level 1.
+    if force == 0 {
+        return [0u8; 11];
+    }
     if wall {
         zone_effect(0x21, force, 0)
     } else {
@@ -1107,11 +1118,15 @@ mod host {
     }
 
     /// Stops rumble motors and releases DualSense adaptive triggers (`0x05`) on
-    /// every open PlayStation pad before the process exits (#718, #875). Cancels
+    /// every open PlayStation pad before the process exits (#718, #875). Safe
+    /// and idempotent when called repeatedly or before the PlayStation HID
+    /// backend was ever initialized (does not start the scan thread). Cancels
     /// pending HID reads so each reader writes its release report immediately,
     /// and waits up to 250 ms for the writes to finish.
     pub(in super::super) fn stop_rumble() -> bool {
         RELEASING.store(true, Ordering::Release);
+        CONNECTED_NOW.store(false, Ordering::Release);
+        sync_active_hooks();
         clear_effects();
         let deadline = Instant::now() + Duration::from_millis(250);
         let mut pads = lock();
@@ -1143,6 +1158,41 @@ mod host {
             }
         }
         true
+    }
+
+    /// Removes pad `id` from [`PADS`], updates [`CONNECTED_NOW`], wakes any
+    /// waiting [`stop_rumble`] call, and deactivates PS5-only hooks when no
+    /// PlayStation pad remains connected.
+    pub(super) fn on_pad_disconnected(id: u64) {
+        let any_open = {
+            let mut pads = lock();
+            pads.retain(|pad| pad.id != id);
+            let any = !pads.is_empty();
+            CONNECTED_NOW.store(any, Ordering::Release);
+            RELEASED.notify_all();
+            any
+        };
+        if !any_open {
+            sync_active_hooks();
+            if !enabled() {
+                clear_effects();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_pad(id: u64, releasing: bool) {
+        lock().push(Pad {
+            id,
+            handle: 0,
+            path: Vec::new(),
+            mac: None,
+            state: None,
+            rumble: (0x8000, 0x4000),
+            releasing,
+        });
+        CONNECTED_NOW.store(true, Ordering::Release);
+        sync_active_hooks();
     }
 
     /// Windows sizes each report buffer for its top-level HID collection.
@@ -1366,13 +1416,7 @@ mod host {
                 .name("PlayStation pad reader".into())
                 .spawn(move || read(raw as HANDLE, id, link, reports))
             {
-                let any = {
-                    let mut pads = lock();
-                    pads.retain(|pad| pad.id != id);
-                    !pads.is_empty()
-                };
-                CONNECTED_NOW.store(any, Ordering::Release);
-                sync_active_hooks();
+                on_pad_disconnected(id);
                 // SAFETY: just opened, and no reader has it.
                 unsafe { CloseHandle(handle) };
                 tracing::warn!(%error, "could not start a PlayStation pad reader");
@@ -1563,20 +1607,7 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
-        let any_open = {
-            let mut pads = lock();
-            pads.retain(|pad| pad.id != id);
-            let any = !pads.is_empty();
-            CONNECTED_NOW.store(any, Ordering::Release);
-            RELEASED.notify_all();
-            any
-        };
-        if !any_open {
-            sync_active_hooks();
-            if !enabled() {
-                clear_effects();
-            }
-        }
+        on_pad_disconnected(id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
             for event in [event, wrote] {
@@ -2173,12 +2204,126 @@ mod tests {
             frequency: 40,
         });
         assert_eq!(zero_vib, effect_off());
+        // Sub-threshold scalar rumble rounding to force=0 must not emit mode 0x26/0x21.
+        assert_eq!(vibration_for_mode(0.05, false), [0u8; 11]);
+        assert_eq!(vibration_for_mode(0.05, true), [0u8; 11]);
         let active = Triggers {
             left: [0; 11],
             right: vibration(0.5),
         };
         let released = resolve_trigger_transition(active, Triggers::default());
         assert_eq!(released.right, effect_off());
+    }
+
+    #[test]
+    fn lightbar_color_parser_supports_off_and_named_presets() {
+        assert_eq!(parse_lightbar_color("off"), Some([0, 0, 0]));
+        assert_eq!(parse_lightbar_color(" OFF "), Some([0, 0, 0]));
+        assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
+        assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
+        assert_eq!(parse_lightbar_color("invalid"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigger() {
+        use std::sync::Mutex;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LIFECYCLE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RELEASING.store(false, Ordering::Release);
+                CONNECTED_NOW.store(false, Ordering::Release);
+                sync_active_hooks();
+                clear_effects();
+                super::super::haptics::reset_for_test();
+            }
+        }
+        let _reset = Reset;
+
+        // 1. Repeated shutdown when the PS5 backend was never initialized:
+        //    idempotent, returns false, and never spawns the haptics thread.
+        super::super::shutdown();
+        super::super::shutdown();
+        assert!(!super::super::stop_playstation_rumble());
+        assert!(!super::super::haptics::player_started_for_test());
+        assert_eq!(triggers(), Triggers::default());
+
+        // Reset releasing flag for the active-trigger disconnect & shutdown scenarios.
+        RELEASING.store(false, Ordering::Release);
+        super::super::haptics::reset_for_test();
+
+        // 2. Pad connects (partial init: state = None) while an adaptive trigger
+        //    and dynamic lightbar are active, then disconnects mid-effect.
+        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        let active = Triggers {
+            left: [0; 11],
+            right: weapon,
+        };
+        host::insert_test_pad(9001, true);
+        *HOOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
+        *TITLE_LIGHTBAR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(title_presets::LIGHTBAR_RED);
+        assert_eq!(triggers(), active);
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+
+        host::on_pad_disconnected(9001);
+        assert!(!CONNECTED_NOW.load(Ordering::Acquire));
+        assert_eq!(triggers(), Triggers::default());
+        assert_eq!(lightbar(), None);
+        // Any active trigger transitions cleanly to DualSense mode 0x05 (off).
+        let transition = resolve_trigger_transition(active, triggers());
+        assert_eq!(transition.right, effect_off());
+
+        // Repeated shutdown after disconnect must remain a fast no-op.
+        super::super::shutdown();
+        super::super::shutdown();
+        assert!(!super::super::stop_playstation_rumble());
+
+        // 3. Concurrent disconnect during shutdown while a trigger is active
+        //    (e.g. host_gpu_failed + PadReleaseGuard unwinding simultaneously):
+        //    first shutdown wakes promptly on disconnect, second is a no-op.
+        RELEASING.store(false, Ordering::Release);
+        super::super::haptics::reset_for_test();
+        host::insert_test_pad(9002, true);
+        *HOOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
+        let disconnector = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(15));
+            let rel = release_report(Sony::DualSense, false, 48, true);
+            assert_eq!(&rel[11..22], &effect_off());
+            assert_eq!(&rel[22..33], &effect_off());
+            host::on_pad_disconnected(9002);
+        });
+        let started = Instant::now();
+        assert!(stop_rumble());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "shutdown should wake promptly when the pad finishes releasing"
+        );
+        disconnector.join().unwrap();
+        // Second and third shutdown calls (e.g. PadReleaseGuard drop) are idempotent.
+        super::super::shutdown();
+        assert!(!stop_rumble());
+        // Late `set_levels` during shutdown must not repopulate trigger state.
+        set_levels(1.0, 1.0);
+        assert_eq!(triggers(), Triggers::default());
     }
 
     /// With a pad connected: rumbles each PlayStation pad for a second, then

@@ -1713,14 +1713,15 @@ mod host {
         }
     }
 
-    /// Stops motors on any connected XInput pad on exit.
+    /// Stops motors on any connected XInput pad on exit (idempotent; no-op when
+    /// no XInput slot was marked connected).
     pub(super) fn stop_xinput_rumble() {
         let zero = XINPUT_VIBRATION {
             wLeftMotorSpeed: 0,
             wRightMotorSpeed: 0,
         };
         for (slot, connected) in CONNECTED.iter().enumerate() {
-            if connected.load(Ordering::Relaxed) {
+            if connected.swap(false, Ordering::AcqRel) {
                 // SAFETY: plain struct; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &zero) };
             }
