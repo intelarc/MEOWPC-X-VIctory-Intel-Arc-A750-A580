@@ -345,6 +345,12 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Non-split compute/mesh shader with unbarriered intra-wave LDS write->read
+    /// (e.g. `5cf00dc39042edaf`): emit TGSM memory fences (`GroupMemoryBarrier`,
+    /// mode 8, no thread-group execution sync) so Intel IGC cannot hoist/eliminate
+    /// cross-lane LDS broadcasts.
+    intra_wave_lds: bool,
+    lds_fence: LdsFenceState,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1973,11 +1979,87 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Marks the host GPU as Intel Arc (Xe-HPG / Xe2), enabling IGC-safe lowering guards.
+pub fn set_host_intel(intel: bool) {
+    HOST_INTEL.store(intel, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_is_intel() -> bool {
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsFenceState {
+    Entry,
+    Fenced,
+    AfterRead,
+    AfterWrite,
+}
+
+fn lds_mem_access(i: &Inst) -> Option<(bool, bool)> {
+    let n = i.name();
+    if !matches!(i.fields, Fields::Ds { .. }) || n.starts_with("ds_swizzle") || n.contains("permute")
+    {
+        return None;
+    }
+    if n.starts_with("ds_read") || n.starts_with("ds_load") {
+        Some((true, false))
+    } else if n.starts_with("ds_write") || n.starts_with("ds_store") {
+        Some((false, true))
+    } else {
+        Some((true, true))
+    }
+}
+
+fn has_unbarriered_lds_rw(p: &Program, st: &Structured, no_barrier: &HashSet<usize>) -> bool {
+    let n = st.exits.len().min(p.blocks.len());
+    let mut dirty_in = vec![false; n];
+    let mut work: Vec<usize> = (0..n).collect();
+    let mut queued = vec![true; n];
+    while let Some(b) = work.pop() {
+        queued[b] = false;
+        let mut dirty = dirty_in[b];
+        for inst in &p.blocks[b].insts {
+            if inst.name() == "s_barrier" && !no_barrier.contains(&b) {
+                dirty = false;
+            } else if let Some((reads, writes)) = lds_mem_access(inst) {
+                if reads && dirty {
+                    return true;
+                }
+                if writes {
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            let mut push = |t: usize| {
+                if t < n && !dirty_in[t] {
+                    dirty_in[t] = true;
+                    if !queued[t] {
+                        queued[t] = true;
+                        work.push(t);
+                    }
+                }
+            };
+            match st.exits[b] {
+                LaneExit::Jump(t) => push(t),
+                LaneExit::Branch { taken, not_taken, .. } => {
+                    push(taken);
+                    push(not_taken);
+                }
+                LaneExit::End | LaneExit::Indirect => {}
+            }
+        }
+    }
+    false
 }
 
 thread_local! {
@@ -2445,6 +2527,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut program_lds_dwords = 0u32;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -2453,6 +2536,7 @@ impl<'a> Lower<'a> {
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
             }
+            program_lds_dwords = s.lds_dwords;
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
             // Code reading other lanes needs the console's wave size and
@@ -2622,6 +2706,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            program_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -2682,6 +2767,9 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let intra_wave_lds = !split_lds
+            && program_lds_dwords > 0
+            && has_unbarriered_lds_rw(p, x.st, &no_barrier);
         Lower {
             s,
             x,
@@ -2748,6 +2836,8 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            intra_wave_lds,
+            lds_fence: LdsFenceState::Entry,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -3451,6 +3541,7 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.lds_fence = LdsFenceState::Entry;
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -4927,7 +5018,10 @@ impl<'a> Lower<'a> {
         let nan_3 = self.is_nan_f32(third);
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
-        self.s.m.select(c, nan, least, median)
+        let least_bits = self.as_int(least);
+        let median_bits = self.as_int(median);
+        let picked = self.s.m.select(c, nan, least_bits, median_bits);
+        self.as_float(picked)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -7129,8 +7223,23 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let lds_access = if self.intra_wave_lds {
+            lds_mem_access(inst)
+        } else {
+            None
+        };
+        let need_pre_tgsm = match lds_access {
+            Some((true, false)) => !matches!(self.lds_fence, LdsFenceState::Fenced | LdsFenceState::AfterRead),
+            Some((false, true)) => !matches!(self.lds_fence, LdsFenceState::Fenced | LdsFenceState::AfterWrite),
+            Some(_) => self.lds_fence != LdsFenceState::Fenced,
+            None => false,
+        };
+        if live.is_none() || lds_barrier || need_pre_tgsm {
             self.close_span();
+        }
+        if need_pre_tgsm {
+            self.tgsm_fence();
+            self.lds_fence = LdsFenceState::Fenced;
         }
         if lds_barrier {
             // the two host waves of a console wave meet before each LDS access: what the other
@@ -7139,6 +7248,7 @@ impl<'a> Lower<'a> {
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            self.lds_fence = LdsFenceState::Fenced;
         }
         if let Some(live) = live {
             let r = match &inst.fields {
@@ -7157,6 +7267,8 @@ impl<'a> Lower<'a> {
                     self.vals.insert(v, Val::Missing(why));
                     self.floats.remove(&v);
                 }
+            } else if matches!(lds_access, Some((true, false))) {
+                self.lds_fence = LdsFenceState::AfterRead;
             }
             return Ok(());
         }
@@ -7182,6 +7294,7 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.lds_fence = LdsFenceState::Fenced;
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -7206,7 +7319,31 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } => Err("flat memory"),
         };
         match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some((reads, writes)) = lds_access {
+                    if writes {
+                        let next = self.x.p.blocks[b].insts[i + 1..].iter().find_map(|ni| {
+                            if ni.name() == "s_barrier" && !self.no_barrier.contains(&b) {
+                                Some(Ok(()))
+                            } else {
+                                lds_mem_access(ni).map(Err)
+                            }
+                        });
+                        match next {
+                            Some(Err((false, true))) | Some(Ok(())) => {
+                                self.lds_fence = LdsFenceState::AfterWrite;
+                            }
+                            _ => {
+                                self.tgsm_fence();
+                                self.lds_fence = LdsFenceState::Fenced;
+                            }
+                        }
+                    } else if reads {
+                        self.lds_fence = LdsFenceState::AfterRead;
+                    }
+                }
+                Ok(())
+            }
             Err(why) if effect => Err(unsupported(offset, why)),
             Err(why) => {
                 for &(_, v) in &inst.writes {
@@ -7216,6 +7353,12 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    fn tgsm_fence(&mut self) {
+        let mode = self.s.m.i32(8);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// An instruction that makes a value of scalars ([`scalar_made`]): evaluated in every

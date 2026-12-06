@@ -218,6 +218,10 @@ fn made() -> Option<&'static Ready> {
 }
 
 fn make_ready() -> Option<Ready> {
+    if std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+        tracing::info!("host ray tracing: disabled via LARP_RT=0");
+        return None;
+    }
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();

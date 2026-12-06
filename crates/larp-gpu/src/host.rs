@@ -1996,6 +1996,33 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let is_intel = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| d.VendorId == 0x8086);
+        if is_intel {
+            larp_shader::emit::set_host_intel(true);
+            let bg_on = std::env::var("LARP_D3D12_BACKGROUND")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+            if !bg_on
+                && let Ok(dev6) = device.cast::<ID3D12Device6>()
+            {
+                let ok = dev6
+                    .SetBackgroundProcessingMode(
+                        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                        None,
+                        None,
+                    )
+                    .is_ok();
+                tracing::info!(
+                    ok,
+                    "host device: Intel Arc adapter detected (Xe-HPG guards enabled; background shader work disabled)"
+                );
+            } else {
+                tracing::info!("host device: Intel Arc adapter detected (Xe-HPG guards enabled)");
+            }
+        }
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -13851,6 +13878,15 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
+    #[allow(dead_code)]
+    pub(crate) fn is_intel(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x8086)
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
