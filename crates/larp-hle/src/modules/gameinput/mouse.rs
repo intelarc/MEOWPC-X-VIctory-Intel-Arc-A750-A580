@@ -554,6 +554,31 @@ fn parse_ini_text(text: &str) -> HashMap<String, String> {
     custom
 }
 
+/// The text of the `controls.ini` at `path`, or none when it cannot be read:
+/// UTF-16 by its byte order mark (LE or BE), else UTF-8 with any byte that
+/// is not (a code page's accented letter in a comment) replaced. The keys
+/// and values are ASCII, so no binding is lost to the encoding.
+fn read_controls(path: &Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| decode_controls(&bytes))
+}
+
+/// A `controls.ini`'s bytes as text, as [`read_controls`] decodes them.
+pub(crate) fn decode_controls(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
+        let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
+        char::decode_utf16(words)
+            .map(|c| c.unwrap_or('\u{FFFD}'))
+            .collect()
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
@@ -830,7 +855,7 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut tried: Vec<String> = Vec::new();
         for path in &candidates {
             tried.push(path.display().to_string());
-            if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(text) = read_controls(path) {
                 custom = parse_ini_text(&text);
                 raw_text = text;
                 loaded_path = Some(path.clone());
@@ -2226,6 +2251,31 @@ mod tests {
         assert_eq!(map.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(map.get("jump").map(String::as_str), Some("E"));
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
+    }
+
+    /// A controls.ini in UTF-16 (PowerShell 5's `>` and `Out-File`, Notepad's
+    /// "Unicode") or in a code page (an accented comment saved as ANSI) is
+    /// read, not skipped as if there were none.
+    #[test]
+    fn a_controls_ini_that_is_not_utf8_is_read() {
+        let dir = std::env::temp_dir().join(format!("larp-controls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let text = "jump = E\r\nsensitivity = 2\r\n";
+        let mut le = vec![0xFF, 0xFE];
+        le.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut be = vec![0xFE, 0xFF];
+        be.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let ansi = b"; touche \xE9\r\njump = E\r\nsensitivity = 2\r\n".to_vec();
+        for (name, bytes) in [("le.ini", le), ("be.ini", be), ("ansi.ini", ansi)] {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).expect("the file written");
+            let map = parse_ini_text(&read_controls(&path).unwrap_or_default());
+            let value = |key: &str| map.get(key).cloned();
+            assert_eq!(value("jump").as_deref(), Some("E"), "{name}");
+            assert_eq!(value("sensitivity").as_deref(), Some("2"), "{name}");
+        }
+        assert_eq!(read_controls(&dir.join("missing.ini")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
