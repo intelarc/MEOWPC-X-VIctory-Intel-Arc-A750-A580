@@ -13764,6 +13764,14 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// Whether the host GPU adapter is an Intel GPU (`VendorId == 0x8086`).
+    pub(crate) fn is_intel(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x8086)
+    }
+
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter

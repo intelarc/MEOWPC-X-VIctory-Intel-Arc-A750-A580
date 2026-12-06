@@ -981,6 +981,42 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Whether a barrier of the layer's own goes ahead of every compute dispatch
+/// ([`before_dispatch`]): `LARP_UAV_SYNC=1` or `0`; unset, on an Intel adapter.
+fn unordered_between() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_UAV_SYNC").ok().as_deref().map(str::trim) {
+            Some("0" | "off") => false,
+            Some(_) => true,
+            None => crate::host::host().is_some_and(|h| h.is_intel()),
+        };
+        tracing::info!(on, "unordered access between dispatches: a barrier of ours ahead of every compute dispatch (LARP_UAV_SYNC)");
+        on
+    })
+}
+
+/// Ahead of a compute dispatch, direct or indirect: what dispatches and draws before it wrote
+/// through unordered access is there for it to read. The title records no barrier between
+/// dispatches that write a buffer and dispatches that read it (the exposure's histogram:
+/// cleared through a typed view, counted with atomic adds through a raw one, read through a
+/// typed one, three dispatches in a row); the console needs none. D3D12 asks for one
+/// ("UAV barrier": the same sync and unordered access on both sides), and an Intel card
+/// read the buffer as the clear left it without one: the exposure was log(0) and the frame
+/// white (Arc B580, December 2026).
+pub(crate) fn before_dispatch(list: &HostList) {
+    if !unordered_between() {
+        return;
+    }
+    let global = Global {
+        sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+    };
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, before a dispatch): global {}", global.text()));
+    record(&list.list7, &[global], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
