@@ -253,7 +253,28 @@ impl Readers {
     }
 }
 
+/// (arc-vi) A mesh program's part in computed barycentrics
+/// ([`Lower::emulated_barycentric`]): where in LDS the vertices' clip
+/// positions and the primitives' corner indices go, its output elements, and
+/// the block every lane ends in.
+#[derive(Clone, Copy)]
+struct TriEmu {
+    /// LDS dword of vertex 0's clip x (x, y, w per vertex).
+    vbase: u32,
+    /// LDS dword of primitive 0's packed corner indices.
+    pbase: u32,
+    /// The declared vertex count (corner indices are clamped below it).
+    vertices: u32,
+    /// The vertex output element of the clip position.
+    clip: usize,
+    /// The primitive output elements of the three corners.
+    corners: [usize; 3],
+    /// The block every lane ends in (made on first use).
+    end: Option<usize>,
+}
+
 struct Lower<'a> {
+    tri: Option<TriEmu>,
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -1970,6 +1991,167 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+/// (arc-vi) Whether, without host barycentrics, the approximate stand-ins are
+/// written too ([`set_bary_approx`]): P1 - P0 and P2 - P0 read as 0, weights
+/// a program computes itself taken as the hardware's interpolation, and I and
+/// J read as values 1/3 each. Without them (the default) only an exact
+/// interpolation is translated; a program that needs one of the stand-ins is
+/// refused (its draws left out). With them, the device was removed (hung)
+/// on an Arc A750 seconds into the world.
+static BARY_APPROX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets the translator write the approximate stand-ins ([`BARY_APPROX`]).
+pub fn set_bary_approx(on: bool) {
+    BARY_APPROX.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`bary_approx`], for its thread only.
+    pub(super) static TEST_BARY_APPROX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// (arc-vi) Whether, without host barycentrics, a program that reads I and J
+/// as values gets them computed ([`Lower::emulated_barycentric`]) instead of
+/// being refused (`LARP_BARY_EMULATE=0`: refused, as before). The stage
+/// before it must hand it [`BARY_CLIP`] and [`BARY_TRI`] (a geometry stage
+/// behind a vertex shader, [`super::bary_gs`]); a pipeline whose stage does
+/// not is refused by the driver, as such programs were.
+static BARY_EMULATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets [`BARY_EMULATE`].
+pub fn set_bary_emulate(on: bool) {
+    BARY_EMULATE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`bary_emulate`], for its thread only.
+    pub(super) static TEST_BARY_EMULATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (arc-vi) Whether this thread's mesh translation hands a pixel program
+    /// its triangle ([`Lower::tri_setup`]): only the translation made for a
+    /// pipeline whose pixel program solves its barycentrics
+    /// ([`super::with_mesh_triangles`]); every other mesh program is left as
+    /// it was (its outputs, LDS and end unchanged).
+    static MESH_TRIANGLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// (arc-vi) A pixel program translated for a stage before it that
+    /// cannot hand it its triangle ([`super::without_triangle`]): no
+    /// computed barycentrics, the stand-ins of [`BARY_APPROX`] instead.
+    static NO_TRIANGLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`NO_TRIANGLE`] on for this thread.
+pub fn without_triangle<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NO_TRIANGLE.set(self.0);
+        }
+    }
+    let _reset = Reset(NO_TRIANGLE.replace(true));
+    f()
+}
+
+/// This thread's triangle mode, for a cache's key and to carry it to the
+/// thread that translates: bit 0 [`MESH_TRIANGLES`], bit 1 [`NO_TRIANGLE`].
+pub fn triangle_mode() -> u8 {
+    u8::from(MESH_TRIANGLES.get()) | u8::from(NO_TRIANGLE.get()) << 1
+}
+
+/// Runs `f` with this thread's triangle mode set to `mode` ([`triangle_mode`]).
+pub fn with_triangle_mode<R>(mode: u8, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool, bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_TRIANGLES.set(self.0);
+            NO_TRIANGLE.set(self.1);
+        }
+    }
+    let _reset = Reset(MESH_TRIANGLES.replace(mode & 1 != 0), NO_TRIANGLE.replace(mode & 2 != 0));
+    f()
+}
+
+/// Runs `f` with [`MESH_TRIANGLES`] on for this thread.
+pub fn with_mesh_triangles<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_TRIANGLES.set(self.0);
+        }
+    }
+    let _reset = Reset(MESH_TRIANGLES.replace(true));
+    f()
+}
+
+/// See [`BARY_EMULATE`].
+pub(super) fn bary_emulate() -> bool {
+    if NO_TRIANGLE.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_BARY_EMULATE.get() {
+        return on;
+    }
+    BARY_EMULATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (arc-vi) The interpolated clip-space position (x, y, w) a pixel program
+/// solves its barycentrics from: one element per interpolation mode, in the
+/// first free of these input rows.
+pub const BARY_CLIP: &str = "ARCVI_CLIP";
+/// The rows [`BARY_CLIP`] elements take.
+pub const BARY_CLIP_ROWS: [u32; 2] = [27, 28];
+/// The triangle's three corners in clip space (x, y, w), constant: index k
+/// at row [`BARY_TRI_ROW`] + k.
+pub const BARY_TRI: &str = "ARCVI_TRI";
+/// The first row of the [`BARY_TRI`] elements.
+pub const BARY_TRI_ROW: u32 = 29;
+
+/// See [`BARY_APPROX`].
+pub(super) fn bary_approx() -> bool {
+    if NO_TRIANGLE.get() {
+        return true;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_BARY_APPROX.get() {
+        return on;
+    }
+    BARY_APPROX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set when the host has no `SV_Barycentrics` and no per-vertex attribute
+/// reads (D3D12 `BarycentricsSupported` false: Intel Arc). The driver
+/// refuses every pipeline with a program that declares them, so the
+/// translator reads such inputs as their interpolated value instead
+/// ([`Lower::eval_channel_loose`]).
+static HOST_NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host supports barycentrics (the
+/// default, until told otherwise, is that it does).
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_NO_BARYCENTRICS.store(!supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_barycentrics`], for its thread only.
+    pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the translator may declare `SV_Barycentrics` and read inputs per vertex.
+pub(super) fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARYCENTRICS.get() {
+        return on;
+    }
+    !HOST_NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2690,6 +2872,7 @@ impl<'a> Lower<'a> {
             _ => Default::default(),
         };
         Lower {
+            tri: None,
             s,
             x,
             bad,
@@ -3856,6 +4039,18 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        // A host without them (`set_host_barycentrics`): computed
+        // ([`bary_emulate`]), or the weights of the triangle's centre, 1/3
+        // each (an edge test then finds every pixel inside).
+        if !host_barycentrics() {
+            if bary_emulate() {
+                return self.emulated_barycentric(mode, index);
+            }
+            if !bary_approx() {
+                return Val::Missing("barycentrics as values (the host has none)");
+            }
+            return Val::I32(self.s.m.i32((1f32 / 3f32).to_bits()));
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -6063,6 +6258,9 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        if !host_barycentrics() && bary_emulate() && MESH_TRIANGLES.get() {
+            self.tri_setup(mesh);
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -6121,6 +6319,200 @@ impl<'a> Lower<'a> {
 
     /// Mesh: the thread's index in the group, which is its vertex and
     /// primitive index.
+    /// (arc-vi) Gives the mesh program the outputs a pixel program that solves
+    /// its barycentrics reads ([`BARY_CLIP`] per vertex, [`BARY_TRI`] per
+    /// primitive) and the LDS they are gathered in; nothing if their rows
+    /// are taken or LDS has no room (D3D12: 28 KiB for a mesh shader).
+    fn tri_setup(&mut self, mesh: super::shader::Mesh) {
+        const MESH_LDS_DWORDS: u32 = 28 * 1024 / 4;
+        // The pixel program links them by name: here they take the next free
+        // rows of each signature, as vertex and primitive rows together may
+        // be no more than 32.
+        // The rows in use (the validator counts those), and the first free
+        // ones for the new elements.
+        let used = |els: &[SigElement]| els.iter().filter_map(|e| e.row).collect::<std::collections::BTreeSet<u32>>();
+        let (vused, pused) = (used(&self.s.outputs), used(&self.s.prims));
+        let free = |set: &std::collections::BTreeSet<u32>, n: usize| (0..32u32).filter(|r| !set.contains(r)).take(n).collect::<Vec<u32>>();
+        let (vfree, pfree) = (free(&vused, 1), free(&pused, 3));
+        if vfree.len() < 1 || pfree.len() < 3 {
+            return;
+        }
+        let clip_row = vfree[0];
+        let tri_row = pfree[0];
+        let (vrows, prows) = (vused.len() as u32, pused.len() as u32);
+        let comps = |els: &[SigElement]| els.iter().map(|e| u32::from(e.cols)).sum::<u32>();
+        // `LARP_TRI_WHY`: each mesh program without room, and why.
+        let why = |what: &str| {
+            if std::env::var_os("LARP_TRI_WHY").is_some() {
+                eprintln!(
+                    "TRI-WHY {what}: vertex rows {vrows} prim rows {prows} comps {} vertices {} prims {} lds {}",
+                    comps(&self.s.outputs), mesh.max_vertices, mesh.max_primitives, self.s.lds_dwords
+                );
+            }
+        };
+        if vrows + 1 + prows + 3 > 32 {
+            why("rows");
+            return;
+        }
+        // (and their bytes: 16 a row, per vertex and per primitive, 32 KiB
+        // at most)
+        // (the validator's count: 4 bytes a component in use)
+        let (vcomps, pcomps) = (comps(&self.s.outputs), comps(&self.s.prims));
+        if 4 * ((vcomps + 3) * mesh.max_vertices + (pcomps + 9) * mesh.max_primitives) > 32 * 1024 {
+            why("output bytes");
+            return;
+        }
+        let tri_rows = [pfree[0], pfree[1], pfree[2]];
+        let _ = tri_row;
+        let need = mesh.max_vertices * 3 + mesh.max_primitives;
+        if self.s.lds_dwords + need > MESH_LDS_DWORDS {
+            why("lds");
+            return;
+        }
+        let element = |name: &str, index: u32, interp: u8, row: u32| SigElement {
+            name: name.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols: 3,
+            usage: 7,
+            half: false,
+        };
+        self.s.outputs.push(element(BARY_CLIP, 0, 2, clip_row));
+        let clip = self.s.outputs.len() - 1;
+        let mut corners = [0usize; 3];
+        for (k, slot) in corners.iter_mut().enumerate() {
+            self.s.prims.push(element(BARY_TRI, k as u32, 1, tri_rows[k]));
+            *slot = self.s.prims.len() - 1;
+        }
+        let vbase = self.s.lds_dwords;
+        self.s.lds_dwords += need;
+        self.tri = Some(TriEmu {
+            vbase,
+            pbase: vbase + mesh.max_vertices * 3,
+            vertices: mesh.max_vertices.max(1),
+            clip,
+            corners,
+            end: None,
+        });
+    }
+
+    /// (arc-vi) LDS dword `at`, as a pointer.
+    fn tri_lds(&mut self, block: usize, at: V) -> V {
+        let lds = self.s.lds();
+        self.s.m.element(block, lds, at)
+    }
+
+    /// (arc-vi) At the lane's position export: its vertex's clip x, y and w as
+    /// the [`BARY_CLIP`] output and in LDS for the primitives that use it.
+    fn tri_position(&mut self, values: [Option<Value>; 4]) -> Result<(), Why> {
+        let Some(t) = self.tri else { return Ok(()) };
+        let (Some(x), Some(y), Some(w)) = (values[0], values[1], values[3]) else {
+            return Ok(());
+        };
+        let clip = [self.i32_of(x)?, self.i32_of(y)?, self.i32_of(w)?];
+        let flat = self.mesh_thread();
+        let c = self.cur;
+        let three = self.s.m.i32(3);
+        let base = self.s.m.bin(c, Bin::Mul, flat, three);
+        let vb = self.s.m.i32(t.vbase);
+        let base = self.s.m.bin(c, Bin::Add, base, vb);
+        let void = self.s.t.void;
+        for (col, &v) in clip.iter().enumerate() {
+            let f = self.as_float(v);
+            let args = [self.s.m.i32(t.clip as u32), self.s.m.i32(0), self.s.m.i8(col as u8), f, flat];
+            self.s.op(c, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            let k = self.s.m.i32(col as u32);
+            let at = self.s.m.bin(c, Bin::Add, base, k);
+            let ptr = self.tri_lds(c, at);
+            self.s.m.store(c, ptr, v);
+        }
+        Ok(())
+    }
+
+    /// (arc-vi) At the lane's primitive export: its corners' indices (9 bits
+    /// each) in LDS, all ones if it is culled.
+    fn tri_indices(&mut self, culled: V, indices: [V; 3]) {
+        let Some(t) = self.tri else { return };
+        let c = self.cur;
+        let mut word = indices[0];
+        for (k, &i) in indices.iter().enumerate().skip(1) {
+            let shift = self.s.m.i32(9 * k as u32);
+            let part = self.s.m.bin(c, Bin::Shl, i, shift);
+            word = self.s.m.bin(c, Bin::Or, word, part);
+        }
+        let all = self.s.m.i32(u32::MAX);
+        let word = self.s.m.select(c, culled, all, word);
+        let flat = self.mesh_thread();
+        let pb = self.s.m.i32(t.pbase);
+        let at = self.s.m.bin(c, Bin::Add, flat, pb);
+        let ptr = self.tri_lds(c, at);
+        self.s.m.store(c, ptr, word);
+    }
+
+    /// (arc-vi) The block every lane of a mesh program with [`TriEmu`] ends in:
+    /// all of the group waits there (every exit leads to it), then the lane
+    /// of each primitive writes its three corners' clip positions as the
+    /// [`BARY_TRI`] outputs. A block without the emulation: `None`.
+    fn tri_end(&mut self) -> Option<usize> {
+        let mut t = self.tri?;
+        if let Some(e) = t.end {
+            return Some(e);
+        }
+        let saved = self.cur;
+        let e = self.s.m.new_block();
+        t.end = Some(e);
+        self.tri = Some(t);
+        self.cur = e;
+        let void = self.s.t.void;
+        // Sync the group and its shared memory (DXIL barrier flags 1 | 8).
+        let sync = self.s.m.i32(1 | 8);
+        self.s.op(e, "barrier", Attr::NoDuplicate, void, 80, &[sync]);
+        let flat = self.mesh_thread();
+        let threads = self.s.threads.map(|t| t[0]).unwrap_or(1);
+        let prims = self.s.mesh.map_or(threads, |m| m.max_primitives).min(threads);
+        let limit = self.s.m.i32(prims);
+        let inside = self.s.m.cmp(e, pred::IULT, flat, limit);
+        let at = self.begin_guarded(Some(inside));
+        let c = self.cur;
+        let pb = self.s.m.i32(t.pbase);
+        let wat = self.s.m.bin(c, Bin::Add, flat, pb);
+        let wptr = self.tri_lds(c, wat);
+        let word = self.s.m.load(c, wptr);
+        let (mask, last, three, vb) = (
+            self.s.m.i32(0x1FF),
+            self.s.m.i32(t.vertices - 1),
+            self.s.m.i32(3),
+            self.s.m.i32(t.vbase),
+        );
+        let i32t = self.s.t.i32;
+        for (k, &id) in t.corners.iter().enumerate() {
+            let shift = self.s.m.i32(9 * k as u32);
+            let i = self.s.m.bin(c, Bin::LShr, word, shift);
+            let i = self.s.m.bin(c, Bin::And, i, mask);
+            // (UMin: a corner never past the declared vertices.)
+            let i = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[i, last]);
+            let base = self.s.m.bin(c, Bin::Mul, i, three);
+            let base = self.s.m.bin(c, Bin::Add, base, vb);
+            for col in 0..3u32 {
+                let k3 = self.s.m.i32(col);
+                let vat = self.s.m.bin(c, Bin::Add, base, k3);
+                let vptr = self.tri_lds(c, vat);
+                let v = self.s.m.load(c, vptr);
+                let f = self.as_float(v);
+                let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col as u8), f, flat];
+                self.s.op(c, "storePrimitiveOutput.f32", Attr::NoUnwind, void, 172, &args);
+            }
+        }
+        self.end_guarded(at, &[]);
+        self.s.m.terminate(self.cur, Term::Ret);
+        self.cur = saved;
+        Some(e)
+    }
+
     fn mesh_thread(&mut self) -> V {
         if let Some(f) = self.flat {
             return f;
@@ -12264,6 +12656,19 @@ impl<'a> Lower<'a> {
                 (attribute, eval)
             }
             // P0, the provoking vertex: a flat (nointerpolation) input.
+            // (arc-vi: computed with the other two, from the interpolated
+            // element, where the host has no barycentrics to read it with)
+            Interp::Vertex {
+                attribute,
+                vertex: 2,
+            } if !host_barycentrics() && bary_emulate() && self.interpolated(attribute.row) => (
+                attribute,
+                Eval::Weights {
+                    p0: true,
+                    i: None,
+                    j: None,
+                },
+            ),
             Interp::Vertex {
                 attribute,
                 vertex: 2,
@@ -12271,7 +12676,9 @@ impl<'a> Lower<'a> {
             // P10 and P20: what the first and second halves weigh, P1 - P0
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
-            Interp::Vertex { attribute, vertex } if self.interpolated(attribute.row) => {
+            Interp::Vertex { attribute, vertex }
+                if self.interpolated(attribute.row) || !host_barycentrics() && bary_emulate() =>
+            {
                 let one = Some(self.s.m.f32(1f32.to_bits()));
                 let (i, j) = if vertex == 0 {
                     (one, None)
@@ -12395,7 +12802,8 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
-        self.x.io.interps.iter().any(|(_, i)| match *i {
+        host_barycentrics()
+            && self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
                 attribute.row == row && vertex != 2 && self.interpolated(row)
@@ -12415,11 +12823,246 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// (arc-vi) An input element of this program's own for the barycentrics
+    /// it computes: found, or added at `row` if no other element has that row.
+    fn bary_input(&mut self, name: &str, index: u32, interp: u8, row: u32) -> Option<usize> {
+        if let Some(id) = self.s.inputs.iter().position(|e| e.name == name && e.index == index) {
+            return Some(id);
+        }
+        if self.s.inputs.iter().any(|e| e.row == Some(row)) {
+            return None;
+        }
+        self.s.inputs.push(SigElement {
+            name: name.into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols: 3,
+            usage: 0,
+            half: false,
+        });
+        Some(self.s.inputs.len() - 1)
+    }
+
+    /// (arc-vi) Barycentric `index` (0: I, the weight of vertex 1; 1: J, of
+    /// vertex 2) of interpolation mode `mode` on a host without them
+    /// ([`bary_emulate`]). The pixel's clip-space position interpolated in
+    /// that mode is the barycentric sum of the triangle's three corners, so
+    /// with the corners as constant inputs the weights are the solution of a
+    /// 3x3 system (Cramer's rule): exactly what the hardware's barycentrics
+    /// of that mode are, perspective or linear, with no viewport needed. A
+    /// triangle with no area gives the weights of its first corner.
+    fn emulated_barycentric(&mut self, mode: u8, index: u8) -> Val {
+        // The clip position for this mode: the element of that mode, else a
+        // free one of its rows (DXIL takes two modes, as SV_Barycentrics).
+        let clip = match self
+            .s
+            .inputs
+            .iter()
+            .position(|e| e.name == BARY_CLIP && e.interp == mode)
+        {
+            Some(id) => Some(id),
+            None => BARY_CLIP_ROWS.iter().enumerate().find_map(|(k, &row)| {
+                (!self.s.inputs.iter().any(|e| e.row == Some(row)))
+                    .then(|| self.bary_input(BARY_CLIP, k as u32, mode, row))
+                    .flatten()
+            }),
+        };
+        let Some(clip) = clip else {
+            return Val::Missing("barycentrics: no free input row for the clip position");
+        };
+        let mut tri = [0usize; 3];
+        for (k, slot) in tri.iter_mut().enumerate() {
+            match self.bary_input(BARY_TRI, k as u32, 1, BARY_TRI_ROW + k as u32) {
+                Some(id) => *slot = id,
+                None => return Val::Missing("barycentrics: the corners' input rows are taken"),
+            }
+        }
+        let load = |l: &mut Self, id: usize, col: u8| -> Option<V> {
+            match l.load_any_input(id, col) {
+                // (in the entry block, as the inputs: the value is the
+                // register's from the start, read anywhere)
+                Val::I32(x) => {
+                    let (e, f32t) = (l.s.entry, l.s.t.f32);
+                    Some(l.s.m.cast(e, Cast::Bitcast, x, f32t))
+                }
+                _ => None,
+            }
+        };
+        let (Some(cx), Some(cy), Some(cw)) = (load(self, clip, 0), load(self, clip, 1), load(self, clip, 2)) else {
+            return Val::Missing("barycentrics: the clip position");
+        };
+        let mut corner = [[None; 3]; 3];
+        for (k, &id) in tri.iter().enumerate() {
+            for (col, slot) in corner[k].iter_mut().enumerate() {
+                *slot = load(self, id, col as u8);
+            }
+        }
+        let Some([[x0, y0, w0], [x1, y1, w1], [x2, y2, w2]]) = corner
+            .iter()
+            .map(|c| c.iter().copied().collect::<Option<Vec<V>>>().and_then(|v| <[V; 3]>::try_from(v).ok()))
+            .collect::<Option<Vec<[V; 3]>>>()
+            .and_then(|v| <[[V; 3]; 3]>::try_from(v).ok())
+        else {
+            return Val::Missing("barycentrics: the corners");
+        };
+        let c = self.s.entry;
+        let mul = |l: &mut Self, a: V, b: V| l.s.m.bin(c, Bin::Mul, a, b);
+        // a * d - b * e
+        let cross = |l: &mut Self, a: V, d: V, b: V, e: V| {
+            let ad = mul(l, a, d);
+            let be = mul(l, b, e);
+            l.s.m.bin(c, Bin::Sub, ad, be)
+        };
+        // det [p q r] for columns p, q, r of (x, y, w).
+        let det = |l: &mut Self, p: [V; 3], q: [V; 3], r: [V; 3]| {
+            let m0 = cross(l, q[1], r[2], r[1], q[2]);
+            let m1 = cross(l, p[1], r[2], r[1], p[2]);
+            let m2 = cross(l, p[1], q[2], q[1], p[2]);
+            let t0 = mul(l, p[0], m0);
+            let t1 = mul(l, q[0], m1);
+            let t2 = mul(l, r[0], m2);
+            let s = l.s.m.bin(c, Bin::Sub, t0, t1);
+            l.s.m.bin(c, Bin::Add, s, t2)
+        };
+        let (p0, p1, p2, pc) = ([x0, y0, w0], [x1, y1, w1], [x2, y2, w2], [cx, cy, cw]);
+        let whole = det(self, p0, p1, p2);
+        let part = if index == 0 { det(self, p0, pc, p2) } else { det(self, p0, p1, pc) };
+        let zero = self.s.m.f32(0f32.to_bits());
+        let flat = self.s.m.cmp(c, pred::OEQ, whole, zero);
+        let q = self.s.m.bin(c, Bin::SDiv, part, whole);
+        let b = self.s.m.select(c, flat, zero, q);
+        let i32t = self.s.t.i32;
+        Val::I32(self.s.m.cast(c, Cast::Bitcast, b, i32t))
+    }
+
+    /// (arc-vi) A float element's vertex values weighed as `Eval::Weights`
+    /// says (P0 when `p0`, plus i (P1 - P0), plus j (P2 - P0)) on a host
+    /// without barycentrics that computes them ([`bary_emulate`]). The
+    /// element is interpolated (perspective, at the centre, unless it is read
+    /// otherwise) as V = P0 + b1 D1 + b2 D2, with D1 = P1 - P0, D2 = P2 - P0
+    /// and b1, b2 the barycentrics of that mode ([`Self::emulated_barycentric`]).
+    /// V is affine in them, so across the pixel quad (fine derivatives, in the
+    /// entry block where every lane and helper runs) dV = D1 db1 + D2 db2
+    /// holds exactly in x and in y: two equations for D1 and D2, then P0 is
+    /// V - b1 D1 - b2 D2. A triangle with no area (the system has no
+    /// solution) reads D1 = D2 = 0.
+    fn emulated_weights(&mut self, id: usize, col: u8, p0: bool, i: Option<V>, j: Option<V>) -> Result<V, Why> {
+        let e = &mut self.s.inputs[id];
+        if e.comp != 9 {
+            return Err("a vertex's own integer value (the host has no barycentrics)");
+        }
+        if e.usage == 0 {
+            e.interp = 2;
+        }
+        let mode = e.interp;
+        if !matches!(mode, 2..=7) {
+            return Err("a vertex's own value of a constant element (the host has no barycentrics)");
+        }
+        let entry = self.s.entry;
+        let (f32t, i32t) = (self.s.t.f32, self.s.t.i32);
+        let as_f = |l: &mut Self, v: Val| -> Result<V, Why> {
+            match v {
+                Val::I32(x) => Ok(l.s.m.cast(entry, Cast::Bitcast, x, f32t)),
+                Val::Missing(w) => Err(w),
+                Val::Bit(_) => Err("an input"),
+            }
+        };
+        let v = self.load_any_input(id, col);
+        let v = as_f(self, v)?;
+        let b1 = self.emulated_barycentric(mode, 0);
+        let b1 = as_f(self, b1)?;
+        let b2 = self.emulated_barycentric(mode, 1);
+        let b2 = as_f(self, b2)?;
+        let c = entry;
+        let d = |l: &mut Self, x: V, op: u32| l.s.op(c, "unary.f32", Attr::ReadNone, f32t, op, &[x]);
+        // DerivFineX, DerivFineY.
+        let (vx, vy) = (d(self, v, 85), d(self, v, 86));
+        let (ax, ay) = (d(self, b1, 85), d(self, b1, 86));
+        let (bx, by) = (d(self, b2, 85), d(self, b2, 86));
+        let m = |l: &mut Self, a: V, b: V| l.s.m.bin(c, Bin::Mul, a, b);
+        let cross = |l: &mut Self, a: V, b: V, x: V, y: V| {
+            let ab = m(l, a, b);
+            let xy = m(l, x, y);
+            l.s.m.bin(c, Bin::Sub, ab, xy)
+        };
+        let det = cross(self, ax, by, bx, ay);
+        let n1 = cross(self, vx, by, bx, vy);
+        let n2 = cross(self, ax, vy, vx, ay);
+        let zero = self.s.m.f32(0f32.to_bits());
+        let flat = self.s.m.cmp(c, pred::OEQ, det, zero);
+        let q1 = self.s.m.bin(c, Bin::SDiv, n1, det);
+        let d1 = self.s.m.select(c, flat, zero, q1);
+        let q2 = self.s.m.bin(c, Bin::SDiv, n2, det);
+        let d2 = self.s.m.select(c, flat, zero, q2);
+        // From here on the weights' block (they may be computed there).
+        let c = self.cur;
+        let mut acc = if p0 {
+            let t1 = m(self, b1, d1);
+            let t2 = m(self, b2, d2);
+            let s = self.s.m.bin(entry, Bin::Add, t1, t2);
+            Some(self.s.m.bin(entry, Bin::Sub, v, s))
+        } else {
+            None
+        };
+        for (w, dk) in [(i, d1), (j, d2)] {
+            let Some(w) = w else { continue };
+            acc = Some(match acc {
+                Some(a) => self.fmad(w, dk, a),
+                None => self.s.m.bin(c, Bin::Mul, w, dk),
+            });
+        }
+        let acc = acc.ok_or("an interpolation")?;
+        Ok(self.s.m.cast(c, Cast::Bitcast, acc, i32t))
+    }
+
+    /// [`Self::eval_channel`] on a host without barycentrics
+    /// ([`set_host_barycentrics`], Intel Arc): no element can be read per
+    /// vertex, so a channel is read as if its three vertices held the same
+    /// value. P0 + i (P1 - P0) + j (P2 - P0) reads as the value the hardware
+    /// interpolates, and P1 - P0 or P2 - P0 alone reads 0. A plain
+    /// interpolation stays exact ([`Self::per_vertex`] is false, so it is
+    /// `Eval::Mode`); a surface that weighs its vertices its own way looks
+    /// smoother or flatter than on the console instead of not being drawn.
+    /// One element read two ways keeps the first way.
+    fn eval_channel_loose(&mut self, id: usize, col: u8, eval: Eval) -> Result<V, Why> {
+        if let Eval::Weights { p0, i, j } = eval
+            && bary_emulate()
+        {
+            return self.emulated_weights(id, col, p0, i, j);
+        }
+        if !bary_approx() && matches!(eval, Eval::Weights { .. }) {
+            return Err("a vertex's own value (the host has no barycentrics)");
+        }
+        let e = &mut self.s.inputs[id];
+        let wanted = match eval {
+            Eval::Mode(mode) => mode,
+            Eval::Weights { p0: false, .. } => return Ok(self.s.m.i32(0)),
+            // Perspective, at the pixel's centre: the console's usual mode
+            // (an integer element only constant, P0).
+            Eval::Weights { p0: true, .. } if e.comp == 9 => 2,
+            Eval::Weights { p0: true, .. } => 1,
+        };
+        if e.usage == 0 {
+            e.interp = wanted;
+        }
+        match self.load_any_input(id, col) {
+            Val::I32(x) => Ok(x),
+            _ => Err("an input"),
+        }
+    }
+
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        if !host_barycentrics() {
+            return self.eval_channel_loose(id, col, eval);
+        }
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
@@ -14104,6 +14747,9 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
+        if mesh && !primitive && matches!(e.target, Target::Position(0)) {
+            self.tri_position(e.values)?;
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -14159,6 +14805,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        self.tri_indices(culled, indices);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -14326,7 +14973,10 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                match self.tri_end() {
+                    Some(end) => Term::Br(end),
+                    None => Term::Ret,
+                }
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -14404,7 +15054,11 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        let term = match self.tri_end() {
+            Some(end) => Term::Br(end),
+            None => Term::Ret,
+        };
+        self.s.m.terminate(a, term);
         self.abort = Some(a);
         a
     }

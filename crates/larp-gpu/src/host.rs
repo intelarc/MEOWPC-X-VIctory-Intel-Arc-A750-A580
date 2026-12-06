@@ -1935,6 +1935,31 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Barycentrics (`SV_Barycentrics`, per-vertex attribute reads): Intel
+        // Arc Alchemist (A580/A750/A770) has none, and refuses every pipeline
+        // whose pixel program declares them. Ported from Victory-Arc-4-All
+        // (4fc32f6a): `LARP_BARY_FALLBACK=exact` (the default on such hosts)
+        // computes them (`larp_shader::emit::bary_gs`, the mesh program's
+        // `tri_setup`), `approx` also writes stand-ins where they cannot be
+        // computed; `off` translates as for a host with them, and the driver
+        // refuses those pipelines. `LARP_BARYCENTRICS=0` acts as if the host had none.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let barycentrics = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok_and(|()| o3.BarycentricsSupported.as_bool())
+            && std::env::var_os("LARP_BARYCENTRICS").is_none_or(|v| v != "0");
+        let fallback = std::env::var("LARP_BARY_FALLBACK").unwrap_or_default();
+        let fallback = match fallback.trim() {
+            "approx" => "approx",
+            "off" => "off",
+            _ => "exact",
+        };
+        if !barycentrics {
+            tracing::warn!(fallback, "the host has no barycentrics (LARP_BARY_FALLBACK: exact, approx or off)");
+        }
+        larp_shader::emit::set_host_barycentrics(barycentrics || fallback == "off");
+        larp_shader::emit::set_bary_approx(fallback == "approx");
+        larp_shader::emit::set_bary_emulate(std::env::var_os("LARP_BARY_EMULATE").is_none_or(|v| v != "0"));
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

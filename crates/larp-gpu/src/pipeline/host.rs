@@ -828,6 +828,28 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
+            // (Victory-Arc-4-All) A pixel program that solves its barycentrics
+            // (a host without them, `LARP_BARY_FALLBACK`) takes the mesh
+            // program's translation that hands it the triangle; without room
+            // for it there, the pixel program's translation with stand-ins.
+            let bc = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+            let mut tri_ms = None;
+            let mut tri_ps = None;
+            if stages.len() > 1 && larp_shader::emit::wants_triangle(&code_bytes(&code(1))) {
+                tri_ms = super::translated_with_triangles(stages[0].0, stages[0].2, 1)
+                    .filter(|t| larp_shader::emit::gives_triangle(&t.dxil));
+                if tri_ms.is_none() {
+                    tracing::info!(?shaders, "mesh program without room for the triangle: its pixel program takes stand-in barycentrics");
+                    tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+                }
+            }
+            let mesh_code = tri_ms.as_ref().map_or_else(|| code(0), |t| bc(&t.dxil));
+            let pixel_code = tri_ps.as_ref().map_or_else(|| code(1), |t| bc(&t.dxil));
+            let code = |i: usize| match i {
+                0 => mesh_code,
+                1 => pixel_code,
+                _ => code(i),
+            };
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
@@ -881,12 +903,34 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // (Victory-Arc-4-All) A pixel program that solves its barycentrics (a
+        // host without them, `LARP_BARY_FALLBACK`) gets a geometry stage that
+        // hands it its triangle (`larp_shader::emit::bary_gs`); triangle lists
+        // only. Without it, the pixel program's translation with stand-ins.
+        let mut tri_gs: Option<Vec<u8>> = None;
+        let mut tri_ps = None;
+        if stages.len() > 1 && larp_shader::emit::wants_triangle(&code_bytes(&code(1))) {
+            if rect_gs.is_none() && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+                match larp_shader::emit::bary_gs(&code_bytes(&code(0)), &code_bytes(&code(1))) {
+                    Ok(gs) => tri_gs = gs,
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentrics geometry stage"),
+                }
+            }
+            if tri_gs.is_none() {
+                tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+            }
+        }
+        let code1 = match &tri_ps {
+            Some(p) => D3D12_SHADER_BYTECODE { pShaderBytecode: p.dxil.as_ptr().cast(), BytecodeLength: p.dxil.len() },
+            None => code(1),
+        };
+        let code = |i: usize| if i == 1 { code1 } else { code(i) };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(tri_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -946,7 +990,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_ref().or(tri_gs.as_ref())));
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
