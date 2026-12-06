@@ -660,8 +660,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
-    // A list recorded again without having been submitted, and lists the
-    // title threw away.
+    // A list may record another upscaler dispatch before it is submitted.
     pending.retain(|(k, _)| *k != key);
     if pending.len() >= 8 {
         pending.remove(0);
@@ -669,6 +668,22 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+}
+
+fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+    let index = pending.iter().position(|(key, _)| *key == list)?;
+    Some(pending.remove(index).1)
+}
+
+/// The title discards this recording on list reset or destruction. Inputs
+/// already moved to SUBMITTED still belong to the upcoming present.
+pub(crate) fn discard_recording(list: This) {
+    if !PENDING_ANY.load(Relaxed) {
+        return;
+    }
+    let mut pending = held(&PENDING);
+    let _ = take_pending(&mut pending, list as usize);
+    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
@@ -680,8 +695,7 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     for &list in lists {
-        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
+        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
@@ -689,6 +703,15 @@ pub(crate) fn submitted(lists: &[This]) {
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
+    let mut pending = vec![(1, "discarded recording"), (2, "another list")];
+    assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
+    assert_eq!(take_pending(&mut pending, 1), None);
+    assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
 type M4 = [[f64; 4]; 4];
@@ -1429,8 +1452,11 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    held(&PENDING).clear();
-    PENDING_ANY.store(false, Relaxed);
+    {
+        let mut pending = held(&PENDING);
+        pending.clear();
+        PENDING_ANY.store(false, Relaxed);
+    }
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
 }
