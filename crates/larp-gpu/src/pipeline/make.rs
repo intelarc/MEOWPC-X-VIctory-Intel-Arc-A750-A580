@@ -935,7 +935,10 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    // `LARP_NO_INPUT_HOLD=1`: the title gets input while pipelines are still being made.
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("LARP_NO_INPUT_HOLD").is_some_and(|v| v == "1"));
+    !*OFF && HOLD.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -959,6 +962,10 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    if std::env::var_os("LARP_NO_INPUT_HOLD").is_some_and(|v| v == "1") {
+        tracing::info!(queued = waiting, "pipelines: LARP_NO_INPUT_HOLD=1, the world starts with these still being made");
+        return;
+    }
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
     while WAITING.load(Ordering::Relaxed) > 0 {
