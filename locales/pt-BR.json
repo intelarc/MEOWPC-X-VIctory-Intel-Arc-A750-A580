@@ -422,6 +422,8 @@
     "status.taken_next_start": "Aplicado na próxima inicialização.",
     "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
     "status.upscaler_missing": "{0} ausente: {1}.",
-    "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
+    "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
+    "status.xess_answers": "XeSS responde.",
+    "status.xess_version_answers": "XeSS {0} responde."
   }
 }

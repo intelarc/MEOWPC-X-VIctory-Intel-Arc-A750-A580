@@ -354,7 +354,8 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
-/// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+/// by DLSS, FSR, DittoSR or XeSS (`larp_gpu::dlss`, `larp_gpu::fsr`,
+/// `larp_gpu::xess`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
@@ -390,6 +391,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
     ] {
         match prepared {
             Ok(line) => {
@@ -403,7 +405,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("neither DLSS, FSR, DittoSR nor XeSS is there");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not

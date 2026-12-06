@@ -422,6 +422,8 @@
     "status.taken_next_start": "Wird beim nächsten Start übernommen.",
     "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
     "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
-    "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
+    "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+    "status.xess_answers": "XeSS aktiv.",
+    "status.xess_version_answers": "XeSS {0} aktiv."
   }
 }

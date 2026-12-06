@@ -422,6 +422,8 @@
     "status.taken_next_start": "将在下次启动时生效。",
     "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
     "status.upscaler_missing": "{0} 不可用：{1}。",
-    "status.waits_frame_reset": "等待游戏帧重置。"
+    "status.waits_frame_reset": "等待游戏帧重置。",
+    "status.xess_answers": "XeSS 运行中。",
+    "status.xess_version_answers": "XeSS {0} 运行中。"
   }
 }

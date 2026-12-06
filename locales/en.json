@@ -357,11 +357,11 @@
     "setting.tree_quality.label": "Tree quality",
     "setting.tree_tessellation_enabled.about": "Tessellation of trees.",
     "setting.tree_tessellation_enabled.label": "Tree tessellation",
-    "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+    "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or Intel XeSS (libxess.dll in the folder xess beside larp.exe, or LARP_XESS_PATH; the default on Intel cards), in place of the title's own, which renders at two thirds of the output size (off).",
     "setting.upscaler.label": "Upscaler",
-    "setting.upscaler_mode.about": "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+    "setting.upscaler_mode.about": "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
     "setting.upscaler_mode.label": "Upscaler mode",
-    "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+    "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS and XeSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
     "setting.upscaler_sharpening.label": "Upscaler sharpening",
     "setting.vehicle_hd_count.about": "Vehicles in high detail at once.",
     "setting.vehicle_hd_count.label": "High-detail vehicles",
@@ -422,6 +422,8 @@
     "status.taken_next_start": "Taken at the next start.",
     "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
     "status.upscaler_missing": "{0} not there: {1}.",
-    "status.waits_frame_reset": "Waits for the title's frame reset."
+    "status.waits_frame_reset": "Waits for the title's frame reset.",
+    "status.xess_answers": "XeSS answers.",
+    "status.xess_version_answers": "XeSS {0} answers."
   }
 }

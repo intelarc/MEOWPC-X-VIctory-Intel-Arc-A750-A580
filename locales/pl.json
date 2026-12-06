@@ -422,6 +422,8 @@
     "status.taken_next_start": "Zadziała przy następnym uruchomieniu.",
     "status.texture_drop_inactive": "nieaktywne: wybór pasma gry nie jest zastąpiony w tej wersji",
     "status.upscaler_missing": "{0} niedostępny: {1}.",
-    "status.waits_frame_reset": "Oczekuje na reset klatki gry."
+    "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
+    "status.xess_answers": "XeSS aktywny.",
+    "status.xess_version_answers": "XeSS {0} aktywny."
   }
 }
