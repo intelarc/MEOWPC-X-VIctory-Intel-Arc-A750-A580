@@ -67,10 +67,45 @@ const DEFAULT_GAIN_DB: f32 = 8.0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+static HOOKED: AtomicBool = AtomicBool::new(false);
+static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HapticsSetting {
+    Off,
+    Auto,
+    ForceOn,
+}
+
+fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
+    let Some(val) = raw.map(str::trim) else {
+        return HapticsSetting::Auto;
+    };
+    if val.is_empty() {
+        return HapticsSetting::Auto;
+    }
+    if val == "0"
+        || val.eq_ignore_ascii_case("off")
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("no")
+    {
+        return HapticsSetting::Off;
+    }
+    if val == "1"
+        || val.eq_ignore_ascii_case("on")
+        || val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("yes")
+    {
+        return HapticsSetting::ForceOn;
+    }
+    HapticsSetting::Auto
+}
 
 /// Stereo frames from the mixer to the player.
 struct Ring {
@@ -189,15 +224,18 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 
 /// In front of the mixer's per-group output step.
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    let base = IMAGE.load(Ordering::Relaxed);
-    // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
-    unsafe {
-        if pad_haptics_group(base) == Some(group) {
-            take(group);
+    if ACTIVE.load(Ordering::Relaxed) {
+        let base = IMAGE.load(Ordering::Relaxed);
+        // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
+        unsafe {
+            if pad_haptics_group(base) == Some(group) {
+                take(group);
+            }
         }
-        let original = TRAMPOLINE.load(Ordering::Relaxed);
-        std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group)
     }
+    let original = TRAMPOLINE.load(Ordering::Relaxed);
+    // SAFETY: our trampoline executes the displaced prologue and jumps back.
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
 }
 
 /// Copies the group's frame into the ring.
@@ -237,9 +275,55 @@ unsafe fn take(group: usize) {
     }
 }
 
-/// Puts the hook in front of the mixer's output step and starts the player,
-/// when enabled (on by default when a PlayStation controller is detected;
-/// `LARP_DS_HAPTICS=0` disables it).
+/// Starts the WASAPI player thread and enables ring capture once (at startup
+/// when a PlayStation pad is present or `LARP_DS_HAPTICS=1`, or later when a
+/// PlayStation pad connects after launch).
+#[cfg(windows)]
+fn start_player() {
+    if STOPPING.load(Ordering::Acquire) || PLAYER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    *lock() = Some(Ring::new(RING));
+    ACTIVE.store(true, Ordering::Release);
+    if let Err(e) = std::thread::Builder::new()
+        .name("larp-haptics".into())
+        .spawn(player::run)
+    {
+        ACTIVE.store(false, Ordering::Release);
+        PLAYER_STARTED.store(false, Ordering::Release);
+        tracing::warn!(error = %e, "haptics: the player thread did not start");
+        return;
+    }
+    tracing::info!(
+        gain_db = format_args!(
+            "{:.1}",
+            20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
+        ),
+        log = LOG.load(Ordering::Relaxed),
+        "haptics: the PadHaptics submix goes to the DualSense's actuators (LARP_DS_HAPTICS, LARP_HAPTICS_GAIN_DB, LARP_HAPTICS_LOG)"
+    );
+}
+
+/// Called by [`super::playstation`] when a PlayStation pad connects after
+/// launch so USB PadHaptics starts automatically even if the pad was asleep or
+/// unplugged at startup.
+#[cfg(windows)]
+pub(super) fn on_playstation_connected() {
+    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+        start_player();
+    }
+}
+
+/// Stops ring capture and signals the WASAPI player thread to stop on exit.
+#[cfg(windows)]
+pub(super) fn stop() {
+    STOPPING.store(true, Ordering::Release);
+    ACTIVE.store(false, Ordering::Release);
+}
+
+/// Puts the hook in front of the mixer's output step and starts the player
+/// when enabled (on by default when a PlayStation controller is detected or
+/// connects later; `LARP_DS_HAPTICS=0` disables it).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
@@ -248,16 +332,19 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
-    let enabled = match std::env::var("LARP_DS_HAPTICS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => super::playstation::present(),
-    };
-    if !enabled {
-        return;
+    let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
+    match setting {
+        HapticsSetting::Off => {
+            tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
+            return;
+        }
+        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
+            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
+            return;
+        }
+        HapticsSetting::Auto | HapticsSetting::ForceOn => {}
     }
-    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-    LOG.store(on("LARP_HAPTICS_LOG"), Ordering::Relaxed);
+    LOG.store(super::playstation::env_flag("LARP_HAPTICS_LOG"), Ordering::Relaxed);
     if OUTPUT_STEP + OUTPUT_PROLOGUE.len() > size {
         return;
     }
@@ -298,7 +385,6 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
             back.len(),
         );
     }
-    *lock() = Some(Ring::new(RING));
     GAIN.store(gain_from_env().to_bits(), Ordering::Relaxed);
     TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
     IMAGE.store(base, Ordering::Relaxed);
@@ -322,27 +408,20 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
-    if let Err(e) = std::thread::Builder::new()
-        .name("larp-haptics".into())
-        .spawn(player::run)
-    {
-        tracing::warn!(error = %e, "haptics: the player thread did not start");
-        return;
+    HOOKED.store(true, Ordering::Release);
+    if setting == HapticsSetting::ForceOn || super::playstation::present() {
+        start_player();
+    } else {
+        tracing::info!(
+            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LARP_DS_HAPTICS=0 disables)"
+        );
     }
-    tracing::info!(
-        gain_db = format_args!(
-            "{:.1}",
-            20.0 * f32::from_bits(GAIN.load(Ordering::Relaxed)).log10()
-        ),
-        log = LOG.load(Ordering::Relaxed),
-        "haptics: the PadHaptics submix goes to the DualSense's actuators (LARP_DS_HAPTICS, LARP_HAPTICS_GAIN_DB, LARP_HAPTICS_LOG)"
-    );
 }
 
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, interleave, lock};
+    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -380,14 +459,16 @@ mod player {
             return;
         }
         let mut announced = false;
-        loop {
+        while !STOPPING.load(Ordering::Acquire) {
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: as above.
                     if let Err(e) = unsafe { play(&device, &name) } {
-                        tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                        if !STOPPING.load(Ordering::Acquire) {
+                            tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
+                        }
                     }
                 }
                 Ok(None) if !announced => {
@@ -401,6 +482,9 @@ mod player {
             }
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
+            }
+            if STOPPING.load(Ordering::Acquire) {
+                break;
             }
             std::thread::sleep(Duration::from_secs(3));
         }
@@ -502,8 +586,11 @@ mod player {
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
-            loop {
+            while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
+                if STOPPING.load(Ordering::Acquire) {
+                    break;
+                }
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
                     continue;
@@ -559,6 +646,8 @@ mod player {
                     starved = 0;
                 }
             }
+            let _ = client.Stop();
+            Ok(())
         }
     }
 }
@@ -622,5 +711,20 @@ mod tests {
         ));
         assert!(player::is_dualsense("Speakers (Wireless Controller)"));
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn haptics_env_parser_trims_whitespace() {
+        assert_eq!(parse_haptics_setting(None), HapticsSetting::Auto);
+        assert_eq!(parse_haptics_setting(Some("")), HapticsSetting::Auto);
+        assert_eq!(parse_haptics_setting(Some("   ")), HapticsSetting::Auto);
+        assert_eq!(parse_haptics_setting(Some("0")), HapticsSetting::Off);
+        // Windows cmd `set LARP_DS_HAPTICS=0 && ...` leaves a trailing space.
+        assert_eq!(parse_haptics_setting(Some("0 ")), HapticsSetting::Off);
+        assert_eq!(parse_haptics_setting(Some(" off ")), HapticsSetting::Off);
+        assert_eq!(parse_haptics_setting(Some("FALSE")), HapticsSetting::Off);
+        assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
+        assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
+        assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
     }
 }
