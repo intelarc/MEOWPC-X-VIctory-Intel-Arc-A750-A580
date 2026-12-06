@@ -57,14 +57,17 @@ pub(crate) fn presented() {
 }
 
 /// The frame line's figures of its last second, as f32 bits (NaN before
-/// the first): the card's busy share in percent, and the megabytes of title
-/// memory a frame copied.
+/// the first): the card's busy share in percent (NaN too while it is not
+/// known), and the megabytes of title memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
-    BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
+pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
+    BUSY.store(
+        (busy_percent.unwrap_or(f64::NAN) as f32).to_bits(),
+        Ordering::Relaxed,
+    );
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
@@ -358,9 +361,19 @@ mod sampler {
                 }
             }
             // The card's last second, from the frame line.
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            let [busy, copied] =
+                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            if !copied.is_nan() {
+                let busy = if busy.is_nan() {
+                    "-".to_owned()
+                } else {
+                    format!("{busy:.0}%")
+                };
+                rows.push(line(
+                    "GPU",
+                    format!("{busy}  {copied:.0} MB/frame"),
+                    Tone::Value,
+                ));
             }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
