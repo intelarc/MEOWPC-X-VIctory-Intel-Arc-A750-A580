@@ -268,6 +268,9 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    if larp_hle::modules::gameinput::stop_playstation_rumble() {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
     println!("title exited with {code}");
     Ok(())
 }
