@@ -31,6 +31,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+#[path = "build_support/shader_sources.rs"]
+mod shader_sources;
+use shader_sources::source_files;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -138,16 +142,6 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
-fn source_files(sources: &Path) -> Result<Vec<PathBuf>, String> {
-    let entries = std::fs::read_dir(sources).map_err(|e| {
-        format!(
-            "{}: cannot read replacement shader sources: {e}",
-            sources.display()
-        )
-    })?;
-    Ok(entries.flatten().map(|e| e.path()).collect())
-}
-
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -249,19 +243,4 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::source_files;
-
-    #[test]
-    fn missing_replacement_sources_are_an_error() {
-        let missing = std::env::temp_dir()
-            .join(format!("larp-build-test-{}", std::process::id()))
-            .join("missing-replacement-sources");
-        let error = source_files(&missing).unwrap_err();
-        assert!(error.contains("cannot read replacement shader sources"));
-        assert!(error.contains(&*missing.to_string_lossy()));
-    }
 }
