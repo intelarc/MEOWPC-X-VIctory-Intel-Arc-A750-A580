@@ -1921,10 +1921,24 @@ fn create() -> windows::core::Result<Host> {
         crate::aftermath::initialize(&device);
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // made or loaded) is switched off; `LARP_D3D12_BACKGROUND=1` leaves it
+        // on. While those threads ran, the same shot took 1,000-1,200 ms a
+        // frame, and 830-950 ms from the moment they stopped (one run). On the
+        // Intel Arc A750 the shader compiler they drive (igc-default64, from
+        // D3D12Core's BackgroundTaskScheduler) grew the process by gigabytes a
+        // minute (Victory-Arc-4-All), and under larp it crashed ("internal
+        // compiler error") even at the title screen, which removes the device.
+        if std::env::var_os("LARP_D3D12_BACKGROUND").is_none_or(|v| v != "1")
+            && let Ok(device6) = device.cast::<ID3D12Device6>()
+        {
+            let set = device6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            );
+            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LARP_D3D12_BACKGROUND=1 leaves it on)");
+        }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
