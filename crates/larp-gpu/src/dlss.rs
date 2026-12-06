@@ -1038,6 +1038,13 @@ impl History {
         title_reset || self.next_dispatch.load(Relaxed) != dispatch
     }
 
+    /// Whether the feature has a history that `dispatch` does not follow:
+    /// one or more dispatches since its last evaluation never reached NGX.
+    fn skipped(&self, dispatch: u64) -> bool {
+        let next = self.next_dispatch.load(Relaxed);
+        next != 0 && next != dispatch
+    }
+
     fn evaluated(&self, dispatch: u64, result: u32) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
     }
@@ -1648,6 +1655,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let (result, reset) = {
             let _held = lock();
+            if feature.history.skipped(dispatch) && !reset {
+                // Said for the first few: a release build counts resets nowhere else.
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 3 {
+                    tracing::info!(
+                        dispatch,
+                        "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
+                    );
+                }
+            }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
@@ -1748,6 +1765,18 @@ mod tests {
         history.evaluated(4, NGX_SUCCESS);
         assert!(!history.needs_reset(5, false));
         assert!(History::default().needs_reset(5, false));
+    }
+
+    #[test]
+    fn only_a_history_a_dispatch_does_not_follow_counts_as_skipped() {
+        let history = History::default();
+        // A new feature and one whose evaluation failed have no history to skip from.
+        assert!(!history.skipped(1));
+        history.evaluated(1, NGX_SUCCESS);
+        assert!(!history.skipped(2));
+        assert!(history.skipped(3));
+        history.evaluated(3, NGX_FAIL);
+        assert!(!history.skipped(4));
     }
 }
 
