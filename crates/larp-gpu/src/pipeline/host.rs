@@ -766,7 +766,7 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            note_creating(&shaders);
+            let making = note_creating(&shaders);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -788,7 +788,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
-            note_made(&shaders);
+            note_made(making, &shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -859,7 +859,7 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
-            note_creating(&shaders);
+            let making = note_creating(&shaders);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -874,7 +874,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
-            note_made(&shaders);
+            note_made(making, &shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
@@ -991,7 +991,7 @@ impl HostPipeline {
                 },
             )
         };
-        note_creating(&shaders);
+        let making = note_creating(&shaders);
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
@@ -1017,7 +1017,7 @@ impl HostPipeline {
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
-        note_made(&shaders);
+        note_made(making, &shaders);
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::trace!(
             ?shaders,
@@ -1340,17 +1340,30 @@ fn root_signature(
 
 /// Before the driver compiles a pipeline: the crash handler names it if the compiler crashes
 /// ("the faulting thread was making: [...]", `larp_core::task`), and `LARP_LOG_CREATING=1`
-/// logs it at info (`tools/intel/find-crashers.py` reads both).
-fn note_creating(shaders: &impl std::fmt::Debug) {
+/// logs it at info (`tools/intel/find-crashers.py` reads both). The note lasts as long as
+/// the [`Making`] returned: every way out of the creation, a refusal too, clears it, so a
+/// later crash on the thread is never put on this pipeline.
+#[must_use]
+fn note_creating(shaders: &impl std::fmt::Debug) -> Making {
     larp_core::task::set(format!("{shaders:?}"));
     if log_creating() {
         tracing::info!(?shaders, "host pipeline: creating");
     }
+    Making
 }
 
-/// After the driver made it: nothing to name in a crash, and `LARP_LOG_CREATING=1` logs it.
-fn note_made(shaders: &impl std::fmt::Debug) {
-    larp_core::task::set(String::new());
+/// The crash handler's note of the pipeline being made ([`note_creating`]); cleared when dropped.
+struct Making;
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        larp_core::task::set(String::new());
+    }
+}
+
+/// After the driver made it: the note is cleared, and `LARP_LOG_CREATING=1` logs it.
+fn note_made(making: Making, shaders: &impl std::fmt::Debug) {
+    drop(making);
     if log_creating() {
         tracing::info!(?shaders, "host pipeline: made");
     }

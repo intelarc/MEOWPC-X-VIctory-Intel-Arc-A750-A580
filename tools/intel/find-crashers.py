@@ -84,8 +84,10 @@ for run in range(1, args.runs + 1):
         print(f'run {run}: no crash in {int(time.time() - start)} s; last draws/frame {draws[-1] if draws else "?"}; left out {found}')
         break
     making = re.findall(r'the faulting thread was making: \[([^\]]*)\]', text)
-    new_bad = [h for h in dict.fromkeys(pick(s) for s in making[:1]) if h and h not in found]
-    print(f'run {run}: crashed after {int(time.time() - start)} s; making {making[:3]}; leaving out {new_bad}')
+    # The last line is the crash: the handler also writes one for a first-chance exception the
+    # driver may catch itself, earlier in the run.
+    new_bad = [h for h in dict.fromkeys(pick(s) for s in making[-1:]) if h and h not in found]
+    print(f'run {run}: crashed after {int(time.time() - start)} s; making {making[-3:]}; leaving out {new_bad}')
     if not new_bad:
         print('no pipeline named by the crash handler; stopping')
         break
