@@ -52,6 +52,7 @@ pub mod dlss;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
+pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
