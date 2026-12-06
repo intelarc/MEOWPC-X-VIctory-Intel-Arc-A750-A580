@@ -1521,7 +1521,7 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(160));
+        let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
     }
     let inputs = held(&SUBMITTED).take();
@@ -1820,6 +1820,23 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+fn clamp_step(step: Duration) -> Duration {
+    step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+}
+
+/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
+///
+/// `present()` queues `Shown::Kept` at `interval * each / (each + 1)` after the
+/// title's present, and `pacer()` adds the anchor shift to every waiting entry.
+/// Capping the shift at `interval / (each + 1)` minus a small margin keeps
+/// `Kept` strictly ahead of the next title present at 2x, 3x, and 4x.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -1829,19 +1846,18 @@ fn pacer() {
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Looked at every half
-        // millisecond; at most a quarter of the title's frame time is
-        // waited for or added, so the title's own picture stays ahead of
-        // its next present.
+        // millisecond; waited for and shifted by at most `anchor_wait_cap`
+        // (`interval / (each + 1) - margin`), so the title's own picture
+        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
+        // strictly ahead of its next present across 2x, 3x, and 4x.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            // Allow waiting up to 3/4 of the title frame interval so GPU-bound
-            // 15-30 fps runs finish Generated(0) before pacing Shown::Kept,
-            // preventing 11ms/95ms frame-bunching judder.
-            let most = (p.interval * 3) / 4;
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
@@ -2072,5 +2088,46 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::{Duration, anchor_wait_cap, clamp_step};
+
+    #[test]
+    fn clamp_step_bounds_low_fps_and_spikes() {
+        assert_eq!(clamp_step(Duration::from_millis(1)), Duration::from_millis(4));
+        assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+        assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
+        assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
+        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn anchor_wait_cap_keeps_kept_before_next_present() {
+        // 15 FPS (~66.7 ms), 30 FPS (~33.3 ms), 60 FPS (~16.7 ms), and clamped 160 ms.
+        for interval in [
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+            Duration::from_micros(66_667),
+            Duration::from_millis(160),
+        ] {
+            for each in 1..=3 {
+                let step = interval / (each + 1);
+                let cap = anchor_wait_cap(interval, each);
+                let kept_at = step * each + cap;
+                assert!(
+                    kept_at < interval,
+                    "each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
+                );
+                assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
+            }
+        }
+        // Verify concrete 2x caps at 15 FPS and 30 FPS (slot - 1 ms margin).
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
+        // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
     }
 }
