@@ -138,6 +138,16 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
+fn source_files(sources: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = std::fs::read_dir(sources).map_err(|e| {
+        format!(
+            "{}: cannot read replacement shader sources: {e}",
+            sources.display()
+        )
+    })?;
+    Ok(entries.flatten().map(|e| e.path()).collect())
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -147,10 +157,9 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut files = source_files(&sources).unwrap_or_else(|e| {
+        panic!("{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build")
+    });
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
@@ -240,4 +249,19 @@ fn replacements() {
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_files;
+
+    #[test]
+    fn missing_replacement_sources_are_an_error() {
+        let missing = std::env::temp_dir()
+            .join(format!("larp-build-test-{}", std::process::id()))
+            .join("missing-replacement-sources");
+        let error = source_files(&missing).unwrap_err();
+        assert!(error.contains("cannot read replacement shader sources"));
+        assert!(error.contains(&*missing.to_string_lossy()));
+    }
 }
