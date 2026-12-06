@@ -55,6 +55,7 @@
 // Not established: the value of the title's cap, and so whether any ray of this pass reached it; what the
 // program that reads the records does with the cap's geometry 0x3ff.
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _203;
@@ -91,6 +92,9 @@ static uint3 gl_WorkGroupID;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+#if LARP_HOST_WAVE != 32
+    uint larp_thread_in : SV_GroupIndex;
+#endif
 };
 
 // The host waves' counter (two host waves of 32 per console wave take their first console lane from it).
@@ -113,7 +117,7 @@ void comp_main()
     GroupMemoryBarrierWithGroupSync();
     uint _73;
     InterlockedAdd(_50[0u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _73);
-    uint _74 = WaveReadLaneFirst(_73);
+    uint _74 = LARP_WAVE_BASE(WaveReadLaneFirst(_73));
     uint4 _86 = asuint(_46_m0[1u]);
     uint _87 = _86.y;
     uint _89 = (gl_WorkGroupID.x << 3u) + ((_74 + WaveGetLaneIndex()) % 8u);
@@ -1932,10 +1936,11 @@ void comp_main()
     // (the meeting after the walk's region goes with the walk's stack)
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.larp_thread_in);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     comp_main();
 }

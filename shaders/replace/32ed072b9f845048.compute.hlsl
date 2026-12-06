@@ -34,6 +34,7 @@
 //   v4 to t. v14 counts iterations from 0 (0x180, 0x894); the code after X takes
 //   a count past 0xfffe as a hit.
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -149,10 +150,11 @@ void comp_main()
     heap_RWByteAddressBuffer(_283).Store<uint>((min(((_280 < _279) ? _265 : _280), 2147483584u) >> 2u) * 4 + 0, _264);
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.gl_LocalInvocationIndex);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();

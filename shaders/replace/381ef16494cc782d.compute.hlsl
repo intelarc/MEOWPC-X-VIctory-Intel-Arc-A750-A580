@@ -122,6 +122,7 @@
 //   component of the normal on the paths where the position reads are not taken (with no copy); what the
 //   console leaves in it there is not read.
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _768;
@@ -11928,10 +11929,11 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.gl_LocalInvocationIndex);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();

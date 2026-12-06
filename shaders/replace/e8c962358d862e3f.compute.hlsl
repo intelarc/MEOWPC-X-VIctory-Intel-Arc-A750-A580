@@ -46,6 +46,7 @@
 // their sites only where another term decides the result (0x35B4-0x35DC, 0x598C-0x59B8) or after
 // they are rewritten (v24 = 0 at 0x48D8).
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static bool _19651;
@@ -2131,10 +2132,11 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.gl_LocalInvocationIndex);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();

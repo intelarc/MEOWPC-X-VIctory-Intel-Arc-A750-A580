@@ -20,6 +20,7 @@
 // Departures from the console code: the include's (the t range, the stop counting candidates where the
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _15973;
@@ -39,6 +40,9 @@ static uint3 gl_WorkGroupID;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+#if LARP_HOST_WAVE != 32
+    uint larp_thread_in : SV_GroupIndex;
+#endif
 };
 
 groupshared uint _79[1155];
@@ -63,7 +67,7 @@ void comp_main()
     GroupMemoryBarrierWithGroupSync();
     uint _107;
     InterlockedAdd(_79[1154u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _107);
-    uint _108 = WaveReadLaneFirst(_107);
+    uint _108 = LARP_WAVE_BASE(WaveReadLaneFirst(_107));
     uint _110 = (_108 + WaveGetLaneIndex()) % 8u;
     uint _113 = _108 + WaveGetLaneIndex();
     uint _115 = (_113 / 8u) % 8u;
@@ -4098,10 +4102,11 @@ void comp_main()
     }
 }
 
-[WaveSize(32)] // the translation's wave size
+[WaveSize(LARP_HOST_WAVE)] // the translation's wave size
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.larp_thread_in);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     comp_main();
 }

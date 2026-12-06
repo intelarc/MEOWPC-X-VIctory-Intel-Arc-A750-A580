@@ -50,6 +50,7 @@
 // register's value in the lanes outside the console's exec there, past the group-shared array (in the
 // translation as here); only lane 0's code uses what it reads.
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _1338;
@@ -87,6 +88,9 @@ static uint3 gl_WorkGroupID;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+#if LARP_HOST_WAVE != 32
+    uint larp_thread_in : SV_GroupIndex;
+#endif
 };
 
 // Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
@@ -111,7 +115,7 @@ void comp_main()
     GroupMemoryBarrierWithGroupSync();
     uint _93;
     InterlockedAdd(_65[1u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _93);
-    uint _94 = WaveReadLaneFirst(_93);
+    uint _94 = LARP_WAVE_BASE(WaveReadLaneFirst(_93));
     uint _96 = (_94 + WaveGetLaneIndex()) % 8u;
     uint _101 = ((_94 + WaveGetLaneIndex()) / 8u) % 8u;
     uint _102 = _78.y;
@@ -2194,10 +2198,11 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.larp_thread_in);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     comp_main();
 }

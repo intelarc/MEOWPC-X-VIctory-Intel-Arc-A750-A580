@@ -54,6 +54,7 @@
 // v2..v5 = 0.5 where v10 == 0, else 0 (0xadc-0xaf0); stored to slot 1 +0xc0 at probe + row · v1 (0xb04). Nothing else
 // of W is read.
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _160;
@@ -211,10 +212,11 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.gl_LocalInvocationIndex);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();

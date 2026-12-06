@@ -147,6 +147,7 @@
 // - the vertex order: that the copy's vertex s is the console's slot s (order byte 9), as in
 //   6d7fe7745ab9c6d8, so the normal's sign and the facing test match the console's.
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _591;
@@ -8614,10 +8615,11 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(32, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.gl_LocalInvocationIndex);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();

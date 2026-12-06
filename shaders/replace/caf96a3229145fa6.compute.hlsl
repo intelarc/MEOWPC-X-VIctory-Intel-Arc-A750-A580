@@ -34,6 +34,7 @@
 //   (4096 passes, which ended the program before its barriers).
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "host_wave.hlsli"
 #include "view_heap_layout.hlsli"
 
 static bool _10055;
@@ -86,6 +87,9 @@ static uint3 gl_WorkGroupID;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+#if LARP_HOST_WAVE != 32
+    uint larp_thread_in : SV_GroupIndex;
+#endif
 };
 
 // The host top level of the structure view this program traces (caf96a3229145fa6.compute.views):
@@ -326,7 +330,7 @@ void comp_main()
     GroupMemoryBarrierWithGroupSync();
     uint _88;
     InterlockedAdd(_61[1026u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _88);
-    uint _89 = WaveReadLaneFirst(_88);
+    uint _89 = LARP_WAVE_BASE(WaveReadLaneFirst(_88));
     uint4 _97 = asuint(_52_m0[1u]);
     uint _98 = _97.y;
     uint _99 = _97.z;
@@ -4913,7 +4917,7 @@ void comp_main()
     GroupMemoryBarrierWithGroupSync();
     bool _9473 = 0u != _9466;
     uint _9477 = _145 + (_140 >> 5u);
-    _61[_9477] = WaveActiveBallot(true).x;
+    LARP_STORE_OR(_61[_9477], WaveActiveBallot(true).x);
     GroupMemoryBarrierWithGroupSync();
     uint _9479 = _145 + 1u;
     uint _9482 = _61[_145];
@@ -4921,7 +4925,7 @@ void comp_main()
     GroupMemoryBarrierWithGroupSync();
     uint _9485 = firstbitlow(_9483);
     uint _9493 = (_140 < 32u) ? 0u : (_140 - 32u);
-    _61[_9477] = WaveActiveBallot(_9473).x;
+    LARP_STORE_OR(_61[_9477], WaveActiveBallot(_9473).x);
     GroupMemoryBarrierWithGroupSync();
     uint _9504 = _61[_145];
     uint _9505 = _61[_9479];
@@ -4933,10 +4937,11 @@ void comp_main()
     }
 }
 
-[WaveSize(32)]
+[WaveSize(LARP_HOST_WAVE)]
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {
+    LARP_WAVE_ENTER(stage_input.larp_thread_in);
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
     comp_main();
 }
