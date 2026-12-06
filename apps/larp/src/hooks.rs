@@ -1597,6 +1597,18 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
 static PICK_MODE: AtomicUsize = AtomicUsize::new(0);
 static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 
+/// Maps the title's native upscaler mode pick using its capability byte and whether
+/// a PC upscaler (DLSS/FSR) is answering in this run.
+fn map_upscaler_mode(picked: u32, caps: u8, pc_upscaler_answers: bool) -> u32 {
+    if pc_upscaler_answers {
+        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    } else if picked == 7 {
+        6
+    } else {
+        picked
+    }
+}
+
 /// In place of `frame_upscaler_pick_mode() -> u32`: the function itself,
 /// then where it picked the title's own upscaler (6) on a device that is
 /// not a Series S, FidelityFX (7) under the same condition on the caps as
@@ -1613,13 +1625,7 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if larp_hle::dlss::answers() {
-        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
-    } else if picked == 7 {
-        6
-    } else {
-        picked
-    };
+    let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -2643,6 +2649,31 @@ pub fn speech(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_upscaler_mode;
+
+    #[test]
+    fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
+        // Without a PC upscaler answering, Series S native mode 7 falls back to TAA2 (6).
+        assert_eq!(map_upscaler_mode(7, 0x40, false), 6);
+        assert_eq!(map_upscaler_mode(7, 0x00, false), 6);
+        assert_eq!(map_upscaler_mode(6, 0x40, false), 6);
+
+        // With a ready PC upscaler answering, mode 6 with cap bit 0x40 maps to 7,
+        // mode 6 without cap bit stays 6, and native mode 7 stays 7.
+        assert_eq!(map_upscaler_mode(6, 0x40, true), 7);
+        assert_eq!(map_upscaler_mode(6, 0x00, true), 6);
+        assert_eq!(map_upscaler_mode(7, 0x40, true), 7);
+
+        // Unrelated modes remain unchanged in both directions.
+        for mode in [0, 1, 5, 8] {
+            assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
+            assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
     }
 }
