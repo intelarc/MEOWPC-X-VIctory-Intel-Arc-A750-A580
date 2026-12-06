@@ -128,9 +128,13 @@ pub use lower::{host_uses_wave32, set_host_max_wave};
 pub use lower::{BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW, set_bary_approx, set_bary_emulate, set_host_barycentrics, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle};
 pub use bary::{bary_gs, gives_triangle, wants_triangle};
 /// (Victory-Arc-4-All) The host-barycentrics settings, for a cache key: bit 0 no host
-/// barycentrics, bit 2 stand-ins, bit 3 computed.
+/// barycentrics, bit 2 stand-ins, bit 3 computed. 0 on a host with barycentrics, where
+/// the settings change nothing, so its cache key is the one it always had.
 pub fn bary_settings() -> u8 {
-    u8::from(!lower::host_barycentrics()) | u8::from(lower::bary_approx()) << 2 | u8::from(lower::bary_emulate()) << 3
+    if lower::host_barycentrics() {
+        return 0;
+    }
+    1 | u8::from(lower::bary_approx()) << 2 | u8::from(lower::bary_emulate()) << 3
 }
 pub use rect::rect_list_gs;
 pub use shader::{
