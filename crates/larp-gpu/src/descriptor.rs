@@ -1238,6 +1238,7 @@ pub(crate) fn writing(handle: u64) -> Writing {
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
+    let mut spins_left = 32u32;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1258,7 +1259,14 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        // A preempted lower-priority writer needs a runnable CPU to finish.
+        // Yielding only to other runnable peers can keep all cores busy.
+        if spins_left > 0 {
+            spins_left -= 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }
 
