@@ -77,3 +77,12 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p larp
+
+      - name: Upload PR test binary (7-day artifact)
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
