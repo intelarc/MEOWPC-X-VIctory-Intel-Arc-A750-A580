@@ -101,7 +101,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail"]),
+            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
     (
@@ -366,6 +366,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     if Some(to) != now && !super::extra::set_heap(to) {
                         s.menu.note = Some(t("look.heap.refused").to_owned());
                     }
+                }
+            }
+            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
+                if act & CONFIRM != 0 {
+                    super::extra::toggle_performance_preset(s);
+                } else if act & RIGHT != 0 {
+                    super::extra::apply_performance_preset(s);
+                } else if act & (RESET | LEFT) != 0 {
+                    super::extra::restore_performance_preset(s);
                 }
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
@@ -682,7 +691,11 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if o.key == "display_mode" { Vec::new() } else { vec![t("look.console.next").to_owned()] };
+            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") {
+                Vec::new()
+            } else {
+                vec![t("look.console.next").to_owned()]
+            };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
