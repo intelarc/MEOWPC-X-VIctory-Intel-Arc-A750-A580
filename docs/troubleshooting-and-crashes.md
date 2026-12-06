@@ -97,8 +97,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
 
 ### `+0x1ce6e13` or `+0x29defb1` — Crashes During Boot or 1–4 Minutes Into Loading Screen
-- **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from a paused/resumed torrent download that still shows the right file size).
-- **Fix:** Run a **Force Recheck** in your torrent client on the game folder to repair corrupted blocks.
+- **Exact Cause:** Truncated or zero-filled `.rpf` files (often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf` from an interrupted copy/extraction that still shows the expected file size).
+- **Fix:** Re-verify file integrity and re-copy any corrupted `.rpf` files from your original backup.
 
 ### `+0x4dcbc9d` — Crashes About 15 Seconds After Launch (`Frame: 82`)
 - **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
