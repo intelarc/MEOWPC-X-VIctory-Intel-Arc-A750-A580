@@ -95,7 +95,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
-use crate::dlss::{Map, Params, succeeded};
+use crate::dlss::{Map, Params, init_result_text, result_text, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
@@ -411,7 +411,10 @@ fn available_dlss() -> Result<u32, String> {
     // SAFETY: the core's export; it writes the map's pointer.
     let result = unsafe { (ngx.capability)(&mut caps) };
     if !succeeded(result) || caps.is_null() {
-        return Err(format!("NGX gave no capability parameters ({result:#x})"));
+        return Err(format!(
+            "NGX gave no capability parameters ({})",
+            result_text(result)
+        ));
     }
     let map = Map { params: caps, layout: ngx.layout };
     let available = map.get_i32(c"FrameGeneration.Available");
@@ -427,7 +430,8 @@ fn available_dlss() -> Result<u32, String> {
     if available != Some(1) {
         return Err(format!(
             "frame generation is not available (FrameGeneration.Available {available:?}, FeatureInitResult \
-             {init_result:?}; the model nvngx_dlssg.dll is looked for in the model folder LARP_DLSS_PATH)"
+             {}; the model nvngx_dlssg.dll is looked for in the model folder LARP_DLSS_PATH)",
+            init_result_text(init_result)
         ));
     }
     Ok(most.unwrap_or(1).clamp(1, MOST_GENERATED))
@@ -851,7 +855,7 @@ impl Drop for NgxFeature {
         unsafe {
             let result = (ngx.release)(self.handle as *mut c_void);
             if !succeeded(result) {
-                tracing::warn!(result = format_args!("{result:#x}"), "DLSS frame generation: the feature could not be released");
+                tracing::warn!(result = %result_text(result), "DLSS frame generation: the feature could not be released");
             }
             (ngx.destroy)(self.params as *mut Params);
         }
@@ -1268,7 +1272,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
-        tracing::error!(result = format_args!("{result:#x}"), "DLSS frame generation: no parameter map");
+        tracing::error!(result = %result_text(result), "DLSS frame generation: no parameter map");
         return None;
     }
     let map = Map { params, layout: ngx.layout };
@@ -1287,7 +1291,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         tracing::error!(
-            result = format_args!("{result:#x}"),
+            result = %result_text(result),
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
@@ -1389,6 +1393,21 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// Why a generation failed where NGX's evaluation returned the failure
+/// `result`.
+fn evaluation_failure(result: u32) -> String {
+    format!("an evaluation returned {}", result_text(result))
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_evaluation_names_its_result() {
+    assert!(
+        evaluation_failure(0xBAD0_0005)
+            .starts_with("an evaluation returned 0xbad00005 (InvalidParameter: ")
+    );
 }
 
 /// A plane the title lays over its picture (a title texture's host copy)
@@ -1659,7 +1678,7 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
-                                failure = Some(format!("an evaluation returned {result:#x}"));
+                                failure = Some(evaluation_failure(result));
                                 break;
                             }
                         }
