@@ -1127,6 +1127,14 @@ mod gpu {
         device(warp)
     }
 
+    /// Forgets the debug layer's stored messages on `host`'s device.
+    fn clear_debug_messages(host: &Host) {
+        if let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() {
+            // SAFETY: a plain call on a live info queue.
+            unsafe { queue.ClearStoredMessages() };
+        }
+    }
+
     /// The debug layer's stored messages on `host`'s device (none without it), each with its
     /// severity (`D3D12_MESSAGE_SEVERITY`: 0 corruption, 1 error, 2 warning, 3 info, 4 message).
     fn debug_messages(host: &Host) -> Vec<(i32, String)> {
@@ -1168,13 +1176,22 @@ mod gpu {
                 device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| e.to_string())?;
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(|e| e.to_string())?;
-            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let target = buffer(device, 512, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let zeros = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
             let back = buffer(device, 512, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                     NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
+            // (the root signature indexes the sampler heap too: one must be bound)
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -1204,7 +1221,7 @@ mod gpu {
             std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
             p.cast::<u32>().add(1).write(1);
             lists.Unmap(0, None);
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             let mut views: Vec<(u8, u8)> = shader
@@ -1225,7 +1242,7 @@ mod gpu {
                     1 if slot == super::super::SLOT_TABLES => list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress()),
                     1 => list.SetComputeRootShaderResourceView(param, zero_va),
                     _ => {
-                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        let b = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
                         list.SetComputeRootUnorderedAccessView(param, b.GetGPUVirtualAddress());
                         scratch.push(b);
                     }
@@ -1312,6 +1329,9 @@ mod gpu {
                     continue;
                 }
             };
+            // (what the debug layer said of making the device, such as CheckFeatureSupport being
+            // superseded under the Agility SDK, is not this program's)
+            clear_debug_messages(&host);
             // (WARP's waves are not of 32 lanes: a pipeline that keeps the console's wave of 32
             // is refused there)
             if let Err(e) = host.compute_pipeline(&shader) {
