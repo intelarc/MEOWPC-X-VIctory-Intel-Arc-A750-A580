@@ -1575,11 +1575,11 @@ mod tests {
         assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
-    fn pending(stage: &'static str, name: &str, bytes: usize) -> Arc<Pending> {
+    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
-            container: vec![0; bytes],
+            container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
@@ -1594,7 +1594,7 @@ mod tests {
     fn queue_makes_asked_first_then_compute_then_graphics() {
         let mut queue = Queue::new();
         let [v1, c1, v2, c2] =
-            [pending("vertex", "v1", 10), pending("compute", "c1", 10), pending("vertex", "v2", 10), pending("compute", "c2", 10)];
+            [pending("vertex", "v1"), pending("compute", "c1"), pending("vertex", "v2"), pending("compute", "c2")];
         for p in [&v1, &c1, &v2, &c2] {
             assert_eq!(queue.push(p, QUEUED), Some(true));
         }
@@ -1608,7 +1608,7 @@ mod tests {
     #[test]
     fn queue_passes_over_one_a_title_thread_claimed() {
         let mut queue = Queue::new();
-        let [a, b] = [pending("compute", "a", 2), pending("compute", "b", 1)];
+        let [a, b] = [pending("compute", "a"), pending("compute", "b")];
         queue.push(&a, QUEUED);
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
