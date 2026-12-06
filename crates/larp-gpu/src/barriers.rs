@@ -409,6 +409,25 @@ pub(crate) struct Global {
     pub(crate) access: [u32; 2],
 }
 
+impl Global {
+    /// Whether this barrier orders the unordered access of the work before it ahead of
+    /// compute work after it (`crate::uavsync`): it waits for compute (and draws, with
+    /// `graphics`), from unordered access or any access, and makes what follows read.
+    pub(crate) fn orders_unordered(&self, graphics: bool) -> bool {
+        const SYNC_DRAW: u32 = 0x2;
+        const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+        const COMPUTE: u32 = SYNC_ALL | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+        const GRAPHICS: u32 = SYNC_ALL | SYNC_ALL_SHADING | SYNC_DRAW;
+        let [before, after] = self.sync;
+        let [from, to] = self.access;
+        before & COMPUTE != 0
+            && (!graphics || before & GRAPHICS != 0)
+            && after & COMPUTE != 0
+            && (from == ACCESS_COMMON || from & ACCESS_UNORDERED_ACCESS != 0)
+            && (to == ACCESS_COMMON || to & (ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE) != 0)
+    }
+}
+
 /// What a group of an unknown type or an entry with a value outside the
 /// title's mappings becomes: everything before, everything after.
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
@@ -979,6 +998,9 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
+    if wait.global().orders_unordered(crate::uavsync::graphics_pending(list)) {
+        crate::uavsync::ordered(list);
+    }
 }
 
 /// Whether a barrier of the layer's own goes ahead of every compute dispatch
@@ -1014,6 +1036,22 @@ pub(crate) fn before_dispatch(list: &HostList) {
     };
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("wait (ours, before a dispatch): global {}", global.text()));
+    record(&list.list7, &[global], &[]);
+}
+
+/// Ahead of a title dispatch that meets work since the last barrier (`crate::uavsync`):
+/// compute (and draws, with `graphics`) before, compute after, unordered access to unordered
+/// access and shader reads. `wide`: all shading on both sides, as [`before_dispatch`].
+pub(crate) fn between_dispatches(list: &HostList, graphics: bool, wide: bool) {
+    let global = Global {
+        sync: [
+            if wide || graphics { SYNC_ALL_SHADING } else { SYNC_COMPUTE_SHADING },
+            if wide { SYNC_ALL_SHADING } else { SYNC_COMPUTE_SHADING },
+        ],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE],
+    };
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("wait (ours, between dispatches): global {}", global.text()));
     record(&list.list7, &[global], &[]);
 }
 
@@ -1087,6 +1125,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             record(&list.list7, &read.kept, &read.textures);
+            if read.kept.iter().any(|g| g.orders_unordered(crate::uavsync::graphics_pending(list))) {
+                crate::uavsync::ordered(list);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1129,6 +1170,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
+    crate::uavsync::ordered(list);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into

@@ -2243,6 +2243,8 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    /// What `crate::uavsync` keeps of the list's dispatches and draws.
+    uav_tracker: Mutex<crate::uavsync::Tracker>,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -6454,6 +6456,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                uav_tracker: Mutex::default(),
             })
         }
     }
@@ -11568,6 +11571,11 @@ impl HostList {
     /// The list's number since its last reset ([`HostList::id`]).
     pub(crate) fn id(&self) -> u64 {
         self.id.load(Ordering::Relaxed)
+    }
+
+    /// What `crate::uavsync` keeps of the list's dispatches and draws.
+    pub(crate) fn uav_tracker(&self) -> std::sync::MutexGuard<'_, crate::uavsync::Tracker> {
+        crate::uavsync::tracker(&self.uav_tracker, self.id())
     }
 
     /// What `crate::barriers` keeps of the list's draws and barrier calls.

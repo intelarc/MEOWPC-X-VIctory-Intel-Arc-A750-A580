@@ -23,6 +23,8 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod uavaccess;
+mod uavsync;
 mod byteviews;
 mod pix;
 mod made;
