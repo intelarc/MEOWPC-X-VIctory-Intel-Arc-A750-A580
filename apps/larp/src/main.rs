@@ -277,7 +277,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, Cli};
     use clap::Parser;
 
     #[test]
@@ -325,15 +325,27 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[test]
+    fn config_distinguishes_a_game_file_from_its_directory() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
+        assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+}
+
+fn describe_game_dir(path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) if p.is_dir() => p.display().to_string(),
+        Some(p) if p.is_file() => format!("{}  (expected a directory, got a file)", p.display()),
+        Some(p) => format!("{}  (does not exist)", p.display()),
+        None => "(not set)".to_owned(),
+    }
 }
 
 fn show_config() -> Result<()> {
     let cfg = larp_core::Config::load()?;
-    let game = match &cfg.game_dir {
-        Some(p) if p.exists() => format!("{}", p.display()),
-        Some(p) => format!("{}  (does not exist)", p.display()),
-        None => "(not set)".to_owned(),
-    };
+    let game = describe_game_dir(cfg.game_dir.as_deref());
     let tag = larp_core::i18n::language();
     let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
     println!("language    : {tag} ({lang_name})");
