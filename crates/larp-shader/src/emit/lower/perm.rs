@@ -295,6 +295,10 @@ mod tests {
 
         fn lower_validated(native: NativeProgram) -> HostShader {
             let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            lower_ir_validated(native, p)
+        }
+
+        fn lower_ir_validated(native: NativeProgram, p: ir::Program) -> HostShader {
             let st = structure::structure(&p).expect("structure");
             let res =
                 resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -830,6 +834,95 @@ mod tests {
                     assert_eq!(got, want.as_slice(), "{backend} {vgprs} vgprs, m0={m0:#x}");
                 });
             }
+        }
+
+        #[test]
+        fn indexed_read_empty_range_for_unavailable_base_vgpr_returns_zero() {
+            let cs_program = |src_vgpr: u8, vgprs: u16| {
+                let mut words = vec![s_mov_b32(5, 0x80)];
+                words.extend_from_slice(&s_load_dwordx4(8, 4));
+                words.extend([
+                    vop1(0x01, 2, 255),
+                    7777,
+                    0xBE80_0300 | (124u32 << 16) | 1, // s_mov_b32 m0, s1
+                    vop1(0x43, 3, vgpr(src_vgpr)),   // v_movrels_b32 v3, v[src_vgpr]
+                    vop2(0x1A, 1, 130, 0),
+                    0xE070_1000,
+                    0x8002_0000 | (3 << 8) | 1,
+                    S_ENDPGM,
+                ]);
+                NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: false,
+                    vgprs,
+                    layout: vec![
+                        RootParam {
+                            root: RootType::Constants,
+                            table_offset_dwords: 0,
+                            sgprs: 4,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 0,
+                        },
+                    ],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 0,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 5 << 1,
+                        threads: [64, 1, 1],
+                    }),
+                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                }
+            };
+
+            // Out-of-range starting VGPR is rejected by IR build before lowering.
+            let oob = cs_program(4, 4);
+            let err = ir::build(&oob.code, oob.wave64, oob.vgprs)
+                .expect_err("v_movrels_b32 base >= vgprs must fail ir::build");
+            assert!(
+                matches!(err, crate::ShaderError::Isa { .. }),
+                "unexpected error for out-of-range base VGPR: {err:?}"
+            );
+
+            // Simulate an unavailable starting VGPR in IR (`inst.read(Reg::V(2)) == None`)
+            // so `lower` passes an empty source list to `indexed_read` and falls back to 0.
+            let native = cs_program(2, 4);
+            let mut p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            for block in &mut p.blocks {
+                for inst in &mut block.insts {
+                    if inst.name() == "v_movrels_b32" {
+                        inst.reads.retain(|(reg, _)| !matches!(reg, ir::Reg::V(_)));
+                        assert!(inst.read(ir::Reg::V(2)).is_none());
+                    }
+                }
+            }
+            let shader = lower_ir_validated(native, p);
+            let m0_vals = [0u32, 1, 2, 3, 4, u32::MAX];
+            let cases: Vec<[u32; 4]> = m0_vals.iter().map(|&m| [0, m, 0, 0]).collect();
+            let want = [0u32; 64];
+            run_cases(&shader, &cases, 64, |backend, i, got| {
+                assert_eq!(
+                    got, &want,
+                    "{backend} empty indexed_read range, m0={:#x}",
+                    m0_vals[i]
+                );
+            });
         }
     }
 }
