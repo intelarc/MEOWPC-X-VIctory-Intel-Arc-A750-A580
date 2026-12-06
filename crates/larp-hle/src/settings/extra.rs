@@ -181,12 +181,14 @@ fn controls_path() -> PathBuf {
 }
 
 fn controls_value(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(controls_path()).ok()?;
-    text.lines().find_map(|l| {
-        let t = l.split([';', '#']).next()?.trim();
-        let (k, v) = t.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
-    })
+    controls_value_in(&std::fs::read_to_string(controls_path()).ok()?, key)
+}
+
+/// `key`'s value in a `controls.ini` text as the game reads it
+/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
+/// byte order mark skipped.
+fn controls_value_in(text: &str, key: &str) -> Option<String> {
+    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
@@ -527,6 +529,17 @@ mod tests {
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
         }
+    }
+
+    #[test]
+    fn a_controls_row_shows_the_value_the_game_reads() {
+        // `crate::modules::gameinput::mouse` takes a key's last line, skips
+        // empty values and a byte order mark; the row must show the same.
+        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
+        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
+        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
+        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
     }
 
     #[test]
