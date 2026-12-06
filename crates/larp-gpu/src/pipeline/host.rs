@@ -766,6 +766,7 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            note_creating(&shaders);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -787,6 +788,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
+            note_made(&shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -857,6 +859,7 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
+            note_creating(&shaders);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -871,6 +874,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
+            note_made(&shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
@@ -987,6 +991,7 @@ impl HostPipeline {
                 },
             )
         };
+        note_creating(&shaders);
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
@@ -1012,6 +1017,7 @@ impl HostPipeline {
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
+        note_made(&shaders);
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::trace!(
             ?shaders,
@@ -1330,4 +1336,28 @@ fn root_signature(
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
+}
+
+/// Before the driver compiles a pipeline: the crash handler names it if the compiler crashes
+/// ("the faulting thread was making: [...]", `larp_core::task`), and `LARP_LOG_CREATING=1`
+/// logs it at info (`tools/intel/find-crashers.py` reads both).
+fn note_creating(shaders: &impl std::fmt::Debug) {
+    larp_core::task::set(format!("{shaders:?}"));
+    if log_creating() {
+        tracing::info!(?shaders, "host pipeline: creating");
+    }
+}
+
+/// After the driver made it: nothing to name in a crash, and `LARP_LOG_CREATING=1` logs it.
+fn note_made(shaders: &impl std::fmt::Debug) {
+    larp_core::task::set(String::new());
+    if log_creating() {
+        tracing::info!(?shaders, "host pipeline: made");
+    }
+}
+
+/// `LARP_LOG_CREATING=1`: each pipeline's "creating" and "made" lines at info, not only trace.
+fn log_creating() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOG_CREATING").is_some_and(|v| v == "1"))
 }
