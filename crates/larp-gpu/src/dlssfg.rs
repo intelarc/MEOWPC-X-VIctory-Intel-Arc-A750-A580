@@ -1521,7 +1521,7 @@ pub(crate) fn present(
         p.step = now.duration_since(last);
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(160));
         p.interval = (p.interval + step) / 2;
     }
     let inputs = held(&SUBMITTED).take();
@@ -1838,7 +1838,10 @@ fn pacer() {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
-            let most = p.interval / 4;
+            // Allow waiting up to 3/4 of the title frame interval so GPU-bound
+            // 15-30 fps runs finish Generated(0) before pacing Shown::Kept,
+            // preventing 11ms/95ms frame-bunching judder.
+            let most = (p.interval * 3) / 4;
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
