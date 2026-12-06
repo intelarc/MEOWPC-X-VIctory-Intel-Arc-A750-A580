@@ -111,12 +111,20 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    // (Victory-Arc-4-All) Computed barycentrics: the host's settings and this
+    // thread's triangle mode change the translation; both are in the key
+    // (beside the wave mode) and the mode goes with the translation.
+    let mode = larp_shader::emit::triangle_mode();
+    let translate = move |c: &[u8]| larp_shader::emit::with_triangle_mode(mode, || translate(c));
+    let wave_byte = u8::from(larp_shader::emit::host_uses_wave32())
+        | larp_shader::emit::bary_settings() << 1
+        | mode << 5;
     match CACHE.get() {
         Some(cache) => cached(
             cache,
             id,
             build(),
-            larp_shader::emit::host_uses_wave32(),
+            wave_byte,
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),
             container,
@@ -166,13 +174,13 @@ fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
-    wave32: bool,
+    wave32: u8,
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let input = [&build[..], &[wave32], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
@@ -441,7 +449,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             cache,
             "shader.dxil",
             build,
-            emit::host_uses_wave32(),
+            u8::from(emit::host_uses_wave32()),
             emit::differs_by_diagnostics(container),
             &emit::rules_for(container),
             container,
