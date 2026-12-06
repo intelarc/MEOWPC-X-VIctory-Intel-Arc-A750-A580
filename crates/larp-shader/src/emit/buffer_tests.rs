@@ -1110,21 +1110,28 @@ mod gpu {
     }
 
     /// A device as [`device`] makes it, with the debug layer and GPU-based validation on when
-    /// `LARP_TEST_GBV` is set.
+    /// `LARP_TEST_GBV` is set: then an error if either cannot be turned on or the device has no
+    /// info queue (no debug layer on it), rather than a device without them.
     fn checked_device(warp: bool) -> Result<Host, String> {
-        if std::env::var_os("LARP_TEST_GBV").is_some() {
+        let gbv = std::env::var_os("LARP_TEST_GBV").is_some();
+        if gbv {
             // SAFETY: a plain D3D12 call with a valid out pointer, before any device is made.
             unsafe {
                 let mut debug: Option<ID3D12Debug1> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(d) = debug
-                {
-                    d.EnableDebugLayer();
-                    d.SetEnableGPUBasedValidation(true);
-                }
+                D3D12GetDebugInterface(&mut debug)
+                    .map_err(|e| format!("LARP_TEST_GBV: no debug interface: {}", e.message()))?;
+                let d = debug.ok_or("LARP_TEST_GBV: no ID3D12Debug1 for GPU-based validation")?;
+                d.EnableDebugLayer();
+                d.SetEnableGPUBasedValidation(true);
             }
         }
-        device(warp)
+        let host = device(warp)?;
+        if gbv {
+            host.device
+                .cast::<ID3D12InfoQueue>()
+                .map_err(|e| format!("LARP_TEST_GBV: the device has no info queue: {}", e.message()))?;
+        }
+        Ok(host)
     }
 
     /// Forgets the debug layer's stored messages on `host`'s device.
@@ -1137,10 +1144,9 @@ mod gpu {
 
     /// The debug layer's stored messages on `host`'s device (none without it), each with its
     /// severity (`D3D12_MESSAGE_SEVERITY`: 0 corruption, 1 error, 2 warning, 3 info, 4 message).
-    fn debug_messages(host: &Host) -> Vec<(i32, String)> {
-        let Ok(queue) = host.device.cast::<ID3D12InfoQueue>() else {
-            return Vec::new();
-        };
+    /// An error if the device has no info queue (no debug layer).
+    fn debug_messages(host: &Host) -> Result<Vec<(i32, String)>, String> {
+        let queue = host.device.cast::<ID3D12InfoQueue>().map_err(|e| format!("no info queue: {}", e.message()))?;
         let mut out = Vec::new();
         // SAFETY: the message is read into a buffer of the length the queue reports.
         unsafe {
@@ -1156,7 +1162,7 @@ mod gpu {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Runs `shader` (from [`build_two_view_cs`]) as one group of 32 threads on `host`, the
@@ -1320,12 +1326,14 @@ mod gpu {
         let shader = build_two_view_cs(&body);
         let mut wrong = Vec::new();
         let mut ran = Vec::new();
+        let mut skipped = Vec::new();
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             let host = match checked_device(warp) {
                 Ok(host) => host,
                 Err(e) => {
                     eprintln!("{backend}: no device: {e}");
+                    skipped.push(format!("{backend}: no device: {e}"));
                     continue;
                 }
             };
@@ -1336,10 +1344,16 @@ mod gpu {
             // is refused there)
             if let Err(e) = host.compute_pipeline(&shader) {
                 eprintln!("{backend}: no pipeline: {e}");
+                skipped.push(format!("{backend}: no pipeline: {e}"));
                 continue;
             }
             let got = run_two_views(&host, &shader);
-            for (severity, m) in debug_messages(&host) {
+            let messages = match debug_messages(&host) {
+                Ok(messages) => messages,
+                Err(e) if gbv => panic!("{backend}: LARP_TEST_GBV: {e}"),
+                Err(_) => Vec::new(),
+            };
+            for (severity, m) in messages {
                 eprintln!("{backend} debug layer ({severity}): {m}");
                 if gbv && severity <= 2 {
                     wrong.push(format!("{backend}: debug layer message of severity {severity}: {m}"));
@@ -1365,7 +1379,7 @@ mod gpu {
             }
         }
         if gbv {
-            assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run");
+            assert!(ran.contains(&"hardware"), "LARP_TEST_GBV: the hardware backend did not run ({})", skipped.join("; "));
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
