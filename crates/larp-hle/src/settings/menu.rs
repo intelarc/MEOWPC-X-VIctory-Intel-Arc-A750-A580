@@ -634,8 +634,9 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert
-        | ControlRow::KeyboardDriving => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults | ControlRow::Profile => 3,
+        | ControlRow::KeyboardDriving
+        | ControlRow::ResetDefaults => 2,
+        ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -657,7 +658,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
             mouse::AutoCenterMode::On => 2,
         },
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
-        ControlRow::ResetDefaults => 0, // 0 = cancel, 1 = Standard, 2 = Standard FPS
+        ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
     }
 }
@@ -689,8 +690,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
-            1 => "Standard PC".to_owned(),
-            2 => "Standard FPS".to_owned(),
+            1 => "Classic PC".to_owned(),
             _ => "cancel".to_owned(),
         },
         ControlRow::Bind(_) => String::new(),
@@ -784,13 +784,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
                 format!(
-                    "Reset all controls to Standard PC defaults ({}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }),
-            2 => mouse::reset_standard_fps().map(|p| {
-                format!(
-                    "Applied Standard FPS preset (crouch=Shift, sprint=Ctrl; {}).",
+                    "Reset all controls to Classic PC defaults ({}).",
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             }),
@@ -1038,7 +1032,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Controls profile",
             mouse::profile().label().to_owned(),
             "preset",
-            "Modern PC = the built-in layout, Classic PC = traditional PC action layout. Picking one replaces every binding; changing even one binding turns it into Custom.",
+            "Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.",
         ),
         ControlRow::Enabled => (
             "Mouse & keyboard",
@@ -1100,7 +1094,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Reset / Preset",
             "choose...".to_owned(),
             "action",
-            "Reset to Standard PC defaults or apply Standard FPS preset (crouch=Shift, sprint=Ctrl).",
+            "Reset to the Classic PC layout and default mouse settings.",
         ),
     }
 }
