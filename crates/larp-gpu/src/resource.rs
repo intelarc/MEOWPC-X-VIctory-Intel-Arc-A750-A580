@@ -156,6 +156,79 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// Intel Arc (Xe-HPG / Xe2) treats a typed buffer view's `NumElements` as a BYTE bound when a
+/// shader issues raw (`ByteAddressBuffer` / `RWByteAddressBuffer`) loads, stores, or atomics
+/// through that view (`R32` reaches 1/4, `R16` 1/2, `RGBA32` 1/16). Widening typed views to
+/// `count * element_bytes` (clamped to the host buffer) lets raw atomics on shadow-mask tile
+/// counters (`R32_UINT[13]`) and exposure histograms (`R32_UINT[256]`) reach all their bytes.
+/// `LARP_WIDE_TYPED_VIEWS=0` disables; defaults to ON on Intel GPUs.
+pub(crate) fn wide_typed_views() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            std::env::var("LARP_WIDE_TYPED_VIEWS").ok().map(|v| {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            })
+        })
+        .unwrap_or_else(|| crate::host::host_if_initialized().is_some_and(|h| h.is_intel()))
+}
+
+pub(crate) fn wide_typed(format: u32, first: u64, count: u32, width: u64) -> u32 {
+    let Some((bytes, 1)) = element(format) else {
+        return count;
+    };
+    if bytes < 2 {
+        return count;
+    }
+    let left = (width / bytes).saturating_sub(first);
+    let wide = (u64::from(count) * bytes).min(left).min(u64::from(u32::MAX));
+    wide.max(u64::from(count)) as u32
+}
+
+pub(crate) fn note_short_typed(unordered: bool, format: u32, first: u64, count: u32, made: u32, width: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SHORT: AtomicU64 = AtomicU64::new(0);
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<(bool, u32, u64, u32, u64)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let Some((bytes, 1)) = element(format) else {
+        return;
+    };
+    let whole = u64::from(count) * bytes;
+    if bytes < 2 || u64::from(made) >= whole {
+        return;
+    }
+    let n = SHORT.fetch_add(1, Relaxed) + 1;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && seen.insert((unordered, format, first, count, width)) {
+        tracing::debug!(
+            unordered,
+            format,
+            first,
+            count,
+            made,
+            width,
+            reach = made,
+            bytes = whole,
+            kinds = seen.len(),
+            n,
+            "typed view short of widened byte reach on Intel"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wide_typed_tests {
+    use super::wide_typed;
+
+    #[test]
+    fn widens_typed_views_within_buffer_and_clamps_near_end() {
+        const R32_UINT: u32 = 42;
+        assert_eq!(wide_typed(R32_UINT, 0, 13, 65536), 52);
+        assert_eq!(wide_typed(R32_UINT, 0, 256, 65536), 1024);
+        assert_eq!(wide_typed(R32_UINT, (65536 - 52) / 4, 13, 65536), 13);
+    }
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.

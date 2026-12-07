@@ -149,6 +149,8 @@ pub(crate) fn start_flags() -> u32 {
 }
 
 /// Whether XeSS-FG should attempt to own the swapchain on this machine/config.
+/// Avoids allocating ~700 MiB of proxy swapchain/FG buffers while `frame_generation = off`
+/// unless explicitly forced with `LARP_XESS_FG=1`.
 pub(crate) fn wanted_for_swapchain() -> bool {
     if crate::slfg::backend_streamline() {
         return false;
@@ -157,6 +159,9 @@ pub(crate) fn wanted_for_swapchain() -> bool {
         Some(false) => return false,
         Some(true) => return true,
         None => {}
+    }
+    if crate::dlssfg::asked_count() == 0 {
+        return false;
     }
     let asked_gen = crate::dlssfg::asked_generator();
     if asked_gen == crate::dlssfg::GENERATOR_XESS {
@@ -320,7 +325,7 @@ pub(crate) fn status() -> Option<String> {
         return Some("XeSS-FG: off (upscaler init flags mismatched swapchain; set LARP_XESS_FG_FLAGS).".to_owned());
     }
     let Some(live) = s.live.as_ref() else {
-        return Some("XeSS-FG: waiting for swapchain (takes effect on next restart if swapchain already created).".to_owned());
+        return Some("XeSS-FG: restart after turning frame generation on (saves ~700 MiB VRAM while off).".to_owned());
     };
     let max = live.max.max(1);
     let asked = crate::dlssfg::asked_count();
@@ -451,7 +456,17 @@ fn make_swapchain(
         unsafe { (fg.destroy)(handle) };
         why
     };
-    let init = abi::InitParams::new(flags);
+    let mut init = abi::InitParams::new(flags);
+    // On <=10 GiB GPUs (e.g. Arc A580 8 GB), allocate only the requested interpolation depth
+    // (1 for 2x instead of 3 for 4x) to avoid pushing VRAM past the WDDM budget.
+    if let Ok(raw) = std::env::var("LARP_XESS_FG_MAX")
+        && let Ok(n) = raw.trim().parse::<u32>()
+        && (1..=3).contains(&n)
+    {
+        init.max_interpolated_frames = n;
+    } else if crate::cardmem::small_card() {
+        init.max_interpolated_frames = crate::dlssfg::asked_count().clamp(1, 3);
+    }
     // SAFETY: live D3D12/DXGI objects, XeLL context, and static log callback.
     let code = unsafe {
         let _ = (fg.set_logging)(handle, LOG_LEVEL, fg_log, std::ptr::null_mut());
