@@ -18,3 +18,27 @@ fn missing_replacement_sources_are_an_error() {
     assert!(error.contains("cannot read replacement shader sources"));
     assert!(error.contains(&*missing.to_string_lossy()));
 }
+
+#[test]
+fn an_error_while_listing_is_an_error() {
+    let sources = std::path::Path::new("shaders/replace");
+    let entries = vec![
+        Ok(sources.join("0123456789abcdef.compute.views")),
+        Err(std::io::Error::other("injected read error")),
+        Ok(sources.join("fedcba9876543210.pixel.hlsl")),
+    ];
+    let error = shader_sources::collect_paths(sources, entries.into_iter()).unwrap_err();
+    assert!(error.contains("cannot enumerate replacement shader sources"));
+    assert!(error.contains("injected read error"));
+}
+
+#[test]
+fn a_full_listing_keeps_every_path() {
+    let sources = std::path::Path::new("shaders/replace");
+    let paths = vec![
+        sources.join("0123456789abcdef.compute.views"),
+        sources.join("fedcba9876543210.pixel.hlsl"),
+    ];
+    let listed = shader_sources::collect_paths(sources, paths.clone().into_iter().map(Ok)).unwrap();
+    assert_eq!(listed, paths);
+}
