@@ -56,8 +56,7 @@ jobs:
           printf '%s' "$RAD_PUBLIC_KEY" > "$HOME/.radicle/keys/radicle.pub"
           printf '%s' "$RAD_CONFIG_JSON" | jq '
             .preferredSeeds = [
-              "z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@iris.radicle.network:8776",
-              "z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@seed.radicle.garden:8776"
+              "z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@iris.radicle.network:8776"
             ]
             | .node.limits.fetchTimeout = 180
           ' > "$HOME/.radicle/config.json"
@@ -71,8 +70,7 @@ jobs:
           rad node start
           sleep 3
 
-          rad node connect "${SEED_NODE}@iris.radicle.network:8776" --timeout 15 || true
-          rad node connect "${SEED_NODE}@seed.radicle.garden:8776" --timeout 15 || true
+          rad node connect "${SEED_NODE}@iris.radicle.network:8776" --timeout 15sec || true
           sleep 2
           rad node status
 
@@ -80,7 +78,7 @@ jobs:
             rad checkout "$RAD_RID" --no-confirm || true
             cd larp
           else
-            rad clone "$RAD_RID" larp --seed "$SEED_NODE" --timeout 180
+            rad clone "$RAD_RID" larp --seed "$SEED_NODE" --timeout 180sec
             cd larp
           fi
 
@@ -95,7 +93,7 @@ jobs:
             refs/remotes/github/stock-original:refs/heads/stock-original \
             --tags --force
 
-          rad sync --announce --timeout 60
+          rad sync --announce --timeout 60sec
           sleep 5
           rad sync status
           rad node stop || true
