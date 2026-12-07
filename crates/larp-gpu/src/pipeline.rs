@@ -998,6 +998,12 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();
