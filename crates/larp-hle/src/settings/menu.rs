@@ -388,8 +388,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if let Some((started, until)) = s.menu.dialog_release {
         let dialog_held = held != 0 || pad_buttons != 0 || !raw_vks.is_empty();
         s.menu.dialog_release = release_step_bounded(started, until, now, dialog_held).map(|next| (started, next));
-        // Whatever was down at the end counts as released: nothing fires from it.
-        s.menu.held = if s.menu.dialog_release.is_some() { held } else { 0 };
+        // The wait can end by the cap with a key still down: remember it as
+        // held, so the next poll does not take it for a fresh press.
+        s.menu.held = held;
         return true;
     }
     // While listening for a keybind press, capture the next keyboard key.
@@ -1500,5 +1501,50 @@ mod swallow_tests {
         let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
         assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
         assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
+}
+
+#[cfg(test)]
+mod dialog_cap_tests {
+    use super::*;
+
+    fn install(menu: Menu) {
+        *super::super::state() = Some(super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+        });
+    }
+
+    fn take_state() -> super::super::State {
+        let s = super::super::state().take().expect("the installed state");
+        super::super::set_menu_open(false);
+        s
+    }
+
+    /// The wait after the dialog ends at its cap while a key is still down:
+    /// that key was never released, so the polls after it must not read it as
+    /// a new press.
+    #[test]
+    fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
+            let mut menu = Menu::default();
+            let now = Instant::now();
+            let started = now - SWALLOW_MAX - Duration::from_millis(1);
+            menu.dialog_release = Some((started, now));
+            menu.held = action;
+            install(menu);
+            // Past the cap on the first poll, the key down through both.
+            input_with_state(action, 0, vks);
+            input_with_state(action, 0, vks);
+            let s = take_state();
+            assert_eq!(s.menu.held, action, "a held key was forgotten");
+            assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
+            assert!(s.menu.dialog_release.is_none());
+        }
     }
 }
