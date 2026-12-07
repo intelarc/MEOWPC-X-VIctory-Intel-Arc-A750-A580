@@ -680,7 +680,7 @@ fn scalar(code: u8, dwords: u8) -> Operand {
 
 fn vector(reg: u32, dwords: u8) -> Operand {
     Operand::Vector {
-        reg: reg as u16,
+        reg: (reg & 0xFF) as u16,
         dwords,
     }
 }
@@ -862,5 +862,16 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_masks_high_encoding_bits_from_vintrp_vdst() {
+        let w0 = (0x32u32 << 26) | (7u32 << 18);
+        assert_eq!(vector(w0 >> 18, 1), Operand::Vector { reg: 7, dwords: 1 });
     }
 }
