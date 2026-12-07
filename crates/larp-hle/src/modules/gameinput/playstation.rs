@@ -414,8 +414,10 @@ pub(super) fn set_levels(left: f32, right: f32) {
     };
 }
 
+/// `LARP_DS_TRIGGER_RUMBLE=wall`, as [`larp_core::switch::word`] reads it.
 fn parse_wall_mode(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("wall"))
+    let raw = raw.map(std::ffi::OsStr::new);
+    larp_core::switch::word_in("LARP_DS_TRIGGER_RUMBLE", raw, &["wall"]).is_some()
 }
 
 fn trigger_rumble_wall() -> bool {
