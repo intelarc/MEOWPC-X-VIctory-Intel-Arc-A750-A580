@@ -6,6 +6,17 @@ the Arc from hanging (`DXGI_ERROR_DEVICE_HUNG`, 0x887A0006) about two minutes in
 
 **No game files are included. You need your own dump of a game you own.**
 
+## Screenshots
+
+Running on an Arc A750 with this release (opening of the game, Series S profile, XeSS Performance):
+
+| | |
+|:-:|:-:|
+| ![Prison yard at sunset](docs/screenshots/01-prison-yard.jpg) | ![Cell block](docs/screenshots/02-cell-block.jpg) |
+| ![Character in the cell block](docs/screenshots/03-character.jpg) | ![Prison guard at the door](docs/screenshots/04-prison-guard.jpg) |
+
+The orange light spots on some walls are a known rendering glitch of the layer on Arc.
+
 ## Download
 
 Get the zip from **[Releases](../../releases/latest)**. No compiling needed.
