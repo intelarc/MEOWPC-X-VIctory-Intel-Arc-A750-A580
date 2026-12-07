@@ -357,19 +357,61 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Live PS5-style trigger effect intensity (`0xFF` = not overridden live; falls
+/// back to `LARP_DS_TRIGGER_STRENGTH` env var, defaulting to `Strong`).
+static LIVE_TRIGGER_INTENSITY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0xFF);
+
+fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
+    static INTENSITY: std::sync::LazyLock<super::ps5_trigger::Intensity> =
+        std::sync::LazyLock::new(|| {
+            let word = larp_core::switch::word(
+                "LARP_DS_TRIGGER_STRENGTH",
+                &["strong", "medium", "weak", "off"],
+            );
+            super::ps5_trigger::Intensity::parse(word)
+        });
+    *INTENSITY
+}
+
+pub(super) fn trigger_intensity() -> super::ps5_trigger::Intensity {
+    let raw = LIVE_TRIGGER_INTENSITY.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0xFF {
+        configured_trigger_intensity()
+    } else {
+        super::ps5_trigger::Intensity::from_raw(raw)
+    }
+}
+
+/// Updates the DualSense trigger effect intensity live from the F10 menu.
+pub(super) fn set_live_trigger_intensity(spec: &str) {
+    let intensity = super::ps5_trigger::Intensity::parse(Some(spec));
+    LIVE_TRIGGER_INTENSITY.store(intensity as u8, std::sync::atomic::Ordering::Release);
+}
+
 /// The effects to send: the title's own effects (from the hook) when it
 /// built any this frame, otherwise the trigger levels GameInput's
-/// `SetRumble` carries.
+/// `SetRumble` carries, scaled by the active [`trigger_intensity`].
 pub(super) fn triggers() -> Triggers {
     if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
         return Triggers::default();
     }
+    // Debug sanity modes (`LARP_DS_TRIGGERS=2` test, `3` demo) bypass intensity
+    // scaling so hardware checks stay deterministic even when strength is Off.
     match trigger_setting() {
         TriggerSetting::Test => return test_effect(),
         TriggerSetting::Demo => return title_demo_effect(),
         _ => {}
     }
-    per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
+    let intensity = trigger_intensity();
+    if intensity == super::ps5_trigger::Intensity::Off {
+        return Triggers::default();
+    }
+    let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
+    Triggers {
+        left: super::ps5_trigger::scale_encoded(raw.left, intensity),
+        right: super::ps5_trigger::scale_encoded(raw.right, intensity),
+    }
 }
 
 /// Each trigger's effect: the title's own (from the hook) when it has one on
@@ -2422,6 +2464,57 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             Some(title_presets::LIGHTBAR_RED);
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_trigger_intensity_scales_and_releases_active_effects() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
+                RELEASING.store(false, Ordering::Release);
+                CONNECTED_NOW.store(false, Ordering::Release);
+                sync_active_hooks();
+                clear_effects();
+            }
+        }
+        let _reset = Reset;
+
+        CONNECTED_NOW.store(true, Ordering::Release);
+        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        *HOOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
+            left: [0; 11],
+            right: weapon,
+        };
+
+        set_live_trigger_intensity("strong");
+        assert_eq!(triggers().right[3], 7);
+        set_live_trigger_intensity("medium");
+        assert_eq!(triggers().right[3], 4);
+        set_live_trigger_intensity("weak");
+        assert_eq!(triggers().right[3], 2);
+        set_live_trigger_intensity("off");
+        assert_eq!(triggers(), Triggers::default());
+        assert_eq!(
+            resolve_trigger_transition(Triggers { left: [0; 11], right: weapon }, triggers()).right,
+            effect_off()
+        );
+        // Switching back to strong restores the original full-strength effect immediately.
+        set_live_trigger_intensity("strong");
+        assert_eq!(triggers().right, weapon);
     }
 
     #[cfg(windows)]

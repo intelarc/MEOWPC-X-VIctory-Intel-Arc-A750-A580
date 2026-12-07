@@ -118,6 +118,12 @@ pub fn set_dualsense_haptics_gain_db(db: f32) {
     haptics::set_gain_db(db);
 }
 
+/// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
+/// (`"strong"`, `"medium"`, `"weak"`, or `"off"`).
+pub fn set_dualsense_trigger_intensity(spec: &str) {
+    playstation::set_live_trigger_intensity(spec);
+}
+
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
 /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
