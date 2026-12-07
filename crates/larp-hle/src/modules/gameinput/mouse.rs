@@ -762,6 +762,41 @@ struct LiveStore {
     profile: Profile,
 }
 
+/// The places a `controls.ini` is looked for, in order: `searched` (the
+/// environment's, the Larp folder's, the folder of `larp.exe`, the working
+/// folder), then the folder of the title's `settings.ini` (its data folder,
+/// by `LARP_DATA_DIR` or in the user's folder), each place once (the folder
+/// of `larp.exe` is often the working folder).
+/// The first of `candidates` that can be read, with its text (an empty
+/// file counts: it is the user's, and says "no custom keys"); and the
+/// places tried, in order, up to and with it.
+fn first_controls(candidates: &[PathBuf]) -> (Option<(PathBuf, String)>, Vec<String>) {
+    let mut tried = Vec::new();
+    for path in candidates {
+        tried.push(path.display().to_string());
+        if let Some(text) = read_controls(path) {
+            return (Some((path.clone(), text)), tried);
+        }
+    }
+    (None, tried)
+}
+
+fn controls_candidates(mut searched: Vec<PathBuf>, settings: &std::path::Path) -> Vec<PathBuf> {
+    if let Some(dir) = settings.parent().filter(|d| !d.as_os_str().is_empty()) {
+        searched.push(dir.join("controls.ini"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    searched.retain(|p| seen.insert(place_key(p)));
+    searched
+}
+
+/// What makes two candidate paths one place on Windows: its paths ignore
+/// case and take either slash, so `C:\Games\Larp` and `c:/games/larp` name
+/// the same folder.
+fn place_key(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('/', "\\").to_lowercase()
+}
+
 fn default_controls_save_path() -> PathBuf {
     if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
         let trimmed = explicit.trim();
@@ -1051,22 +1086,19 @@ fn store() -> &'static Mutex<LiveStore> {
         if let Ok(cwd) = std::env::current_dir() {
             candidates.push(cwd.join("controls.ini"));
         }
-        let mut tried: Vec<String> = Vec::new();
-        for path in &candidates {
-            tried.push(path.display().to_string());
-            if let Some(text) = read_controls(path) {
-                custom = parse_ini_text(&text);
-                raw_text = text;
-                loaded_path = Some(path.clone());
-                tracing::info!(
-                    path = %path.display(),
-                    entries = custom.len(),
-                    "loaded custom controls.ini"
-                );
-                break;
-            }
+        let candidates = controls_candidates(candidates, &crate::runtime::title().settings_file());
+        let (found, tried) = first_controls(&candidates);
+        if let Some((path, text)) = found {
+            custom = parse_ini_text(&text);
+            raw_text = text;
+            tracing::info!(
+                path = %path.display(),
+                entries = custom.len(),
+                "loaded custom controls.ini"
+            );
+            loaded_path = Some(path);
         }
-        if custom.is_empty() {
+        if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
                 "no controls.ini found (default keybinds in use). To customise keys, copy controls.example.ini to controls.ini in your Larp folder (next to options.ini), or set LARP_CONTROLS_INI to its full path"
@@ -3786,6 +3818,91 @@ mod tests {
         let d = default_bindings();
         assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn controls_candidates_add_the_data_folder_last_and_each_place_once() {
+        let bin = PathBuf::from("/larp/bin/controls.ini");
+        let got = controls_candidates(
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin.clone(),
+                bin.clone(),
+            ],
+            std::path::Path::new("/data/7952987A/settings.ini"),
+        );
+        assert_eq!(
+            got,
+            vec![
+                PathBuf::from("/larp/controls.ini"),
+                bin,
+                PathBuf::from("/data/7952987A/controls.ini"),
+            ]
+        );
+    }
+
+    #[test]
+    fn controls_candidates_take_a_folder_once_whatever_its_case_or_slashes() {
+        let got = controls_candidates(
+            vec![
+                PathBuf::from(r"C:\Games\Larp\controls.ini"),
+                PathBuf::from(r"c:\games\larp\CONTROLS.INI"),
+                PathBuf::from("c:/Games/Larp/controls.ini"),
+            ],
+            std::path::Path::new(r"C:\GAMES\LARP\settings.ini"),
+        );
+        // The first spelling met is the one kept.
+        assert_eq!(got, vec![PathBuf::from(r"C:\Games\Larp\controls.ini")]);
+    }
+
+    #[test]
+    fn first_controls_takes_the_first_readable_file_even_when_empty() {
+        let root = std::env::temp_dir().join(format!("larp-controls-first-{}", std::process::id()));
+        let (high, data) = (root.join("larp"), root.join("data").join("7952987A"));
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let missing = root.join("bin").join("controls.ini");
+        std::fs::write(data.join("controls.ini"), "sensitivity=2.5\n").unwrap();
+
+        // Only the title's data folder has one: it is loaded, its keys read.
+        let order = [
+            missing.clone(),
+            high.join("controls.ini"),
+            data.join("controls.ini"),
+        ];
+        let (found, tried) = first_controls(&order);
+        let (path, text) = found.unwrap();
+        assert_eq!(path, data.join("controls.ini"));
+        assert_eq!(
+            parse_ini_text(&text).get("sensitivity").map(String::as_str),
+            Some("2.5")
+        );
+        assert_eq!(tried.len(), 3);
+
+        // An empty file earlier in the order wins: loaded (no warning), no keys.
+        std::fs::write(high.join("controls.ini"), "").unwrap();
+        let (found, tried) = first_controls(&order);
+        let (path, text) = found.unwrap();
+        assert_eq!(path, high.join("controls.ini"));
+        assert!(parse_ini_text(&text).is_empty());
+        assert_eq!(tried.len(), 2);
+
+        // None anywhere: nothing loaded, every place tried.
+        let none = [missing.clone(), root.join("nowhere").join("controls.ini")];
+        assert_eq!(
+            first_controls(&none),
+            (None, none.iter().map(|p| p.display().to_string()).collect())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn controls_candidates_skip_a_settings_file_with_no_folder() {
+        let got = controls_candidates(
+            vec![PathBuf::from("controls.ini")],
+            std::path::Path::new("settings.ini"),
+        );
+        assert_eq!(got, vec![PathBuf::from("controls.ini")]);
     }
 
     #[cfg(windows)]
