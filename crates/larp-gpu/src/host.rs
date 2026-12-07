@@ -1974,8 +1974,20 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+    cell.get().and_then(Option::as_ref)
+}
+
+/// The host, if another caller has already created it. Telemetry must not
+/// initialize D3D12 just to read optional adapter counters.
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    initialized(&HOST)
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
@@ -13556,7 +13568,7 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
-            if let Some(groups) = host().and_then(|h| h.video_memory_groups()) {
+            if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
@@ -15647,3 +15659,19 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+
+#[cfg(test)]
+mod initialized_host_tests {
+    use super::initialized;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn optional_lookup_does_not_initialize_the_cell() {
+        let cell = OnceLock::<Option<u8>>::new();
+        assert_eq!(initialized(&cell), None);
+        assert!(cell.get().is_none());
+        cell.set(Some(7)).expect("set test host");
+        assert_eq!(initialized(&cell), Some(&7));
+    }
+}
