@@ -49,14 +49,13 @@ jobs:
 
             // GitHub returns at most 3,000 files, even with pagination.
             const filesComplete = files.length >= pr.changed_files;
-            const names = files.map(f => f.filename);
+            const reviewPaths = files.flatMap(f => f.previous_filename ? [f.filename, f.previous_filename] : [f.filename]);
             const isShaderPath = name => name.startsWith('crates/larp-shader/') ||
               name.startsWith('shaders/') || name === 'crates/larp-gpu/src/shader_cache.rs';
-            const touchesShader = files.some(f => isShaderPath(f.filename) ||
-              (f.previous_filename && isShaderPath(f.previous_filename)));
-            const touchesBlobs = names.some(n => n.includes('pipeline/blobs'));
-            const touchesLinux = names.some(n => n.startsWith('linux/'));
-            const touchesWorkflow = names.some(n => n.startsWith('.github/'));
+            const touchesShader = reviewPaths.some(isShaderPath);
+            const touchesBlobs = reviewPaths.some(n => n.includes('pipeline/blobs'));
+            const touchesLinux = files.some(f => f.filename.startsWith('linux/'));
+            const touchesWorkflow = reviewPaths.some(n => n.startsWith('.github/'));
             const totalLines = (pr.additions || 0) + (pr.deletions || 0);
 
             const toAdd = [];

@@ -59,3 +59,13 @@ test('a known shader change is sufficient even if more files are missing', async
   assert.equal(removed, 'cache:none');
   assert.match(summary, /\*\*PARTIAL or FULL\*\*/);
 });
+
+for (const [name, protectedPath, expectedGate] of [
+  ['pipeline blobs', 'crates/larp-gpu/src/pipeline/blobs.rs', '**Review gate:**'],
+  ['GitHub configuration', '.github/workflows/ci.yml', '**Security gate:**'],
+]) {
+  test(name + ' requires admin review when renamed away', async () => {
+    const { summary } = await classify([{ previous_filename: protectedPath, filename: 'moved.txt' }]);
+    assert.ok(summary.includes(expectedGate));
+  });
+}
