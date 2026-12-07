@@ -72,3 +72,8 @@ for (const [name, protectedPath, expectedGate] of [
     assert.ok(summary.includes(expectedGate));
   });
 }
+
+test('a file renamed out of linux keeps the linux-proton label', async () => {
+  const { added } = await classify([{ filename: 'scripts/setup.sh', previous_filename: 'linux/setup.sh' }]);
+  assert.ok(added.includes('linux-proton'));
+});

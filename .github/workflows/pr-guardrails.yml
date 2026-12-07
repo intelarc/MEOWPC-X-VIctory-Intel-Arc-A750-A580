@@ -54,7 +54,7 @@ jobs:
               name.startsWith('shaders/') || name === 'crates/larp-gpu/src/shader_cache.rs';
             const touchesShader = reviewPaths.some(isShaderPath);
             const touchesBlobs = reviewPaths.some(n => n.includes('pipeline/blobs'));
-            const touchesLinux = files.some(f => f.filename.startsWith('linux/'));
+            const touchesLinux = reviewPaths.some(n => n.startsWith('linux/'));
             const touchesWorkflow = reviewPaths.some(n => n.startsWith('.github/'));
             const totalLines = (pr.additions || 0) + (pr.deletions || 0);
 
