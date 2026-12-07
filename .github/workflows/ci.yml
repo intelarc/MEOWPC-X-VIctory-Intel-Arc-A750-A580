@@ -111,6 +111,7 @@ jobs:
 
   windows-build-test:
     name: Windows Build & Tests
+    needs: hygiene
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
@@ -162,8 +163,8 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --release -p larp
 
-      - name: Upload PR test binary (7-day artifact)
-        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true'
+      - name: Upload PR test binary (7-day artifact, trusted authors only)
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         uses: actions/upload-artifact@v4
         with:
           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
