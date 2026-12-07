@@ -13,7 +13,10 @@ async function classify(files, changedFiles = files.length) {
   const result = { added: [] };
   const context = {
     repo: { owner: 'owner', repo: 'repo' },
-    payload: { workflow_run: { pull_requests: [{ number: 1 }] } },
+    payload: {
+      repository: { id: 2 },
+      workflow_run: { pull_requests: [{ number: 1, base: { repo: { id: 2 } } }] },
+    },
   };
   const pr = { number: 1, base: { ref: 'main' }, changed_files: changedFiles };
   const pulls = { get: async () => ({ data: pr }), listFiles() {} };
