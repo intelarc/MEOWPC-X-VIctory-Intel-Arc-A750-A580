@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -72,7 +73,7 @@ impl Opt {
     fn when(&self, live: bool) -> When {
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") =>
+                && larp_gpu::hud_layout::virtual_hud() =>
             {
                 if larp_gpu::hud_layout::live() {
                     When::Reset
@@ -171,16 +172,38 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn output_size_alias(text: &str) -> &str {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
+        "3840x2160"
+    } else if t.eq_ignore_ascii_case("1440p") {
+        "2560x1440"
+    } else if t.eq_ignore_ascii_case("1080p") {
+        "1920x1080"
+    } else if t.eq_ignore_ascii_case("936p") {
+        "1664x936"
+    } else if t.eq_ignore_ascii_case("720p") {
+        "1280x720"
+    } else {
+        t
+    }
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    let lookup = if matches!(s.target, Target::OutputSize { .. }) {
+        output_size_alias(value)
+    } else {
+        value
+    };
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|c| c.text.eq_ignore_ascii_case(lookup))
     {
         return Some(Some(i));
     }
@@ -236,16 +259,21 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
+        // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" => Some(4.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
+        Target::OutputSize { .. } => {
+            let key = output_size_alias(&text);
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(key)).map(|c| c.value)
+        }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -385,7 +413,7 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -792,13 +820,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    let legacy = if std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").as_deref() == Ok("1") {
+                    let active = if larp_gpu::hud_layout::virtual_hud() {
                         larp_gpu::hud_layout::active_virtual_size()
-                            .or_else(|| larp_gpu::hud_layout::selected_virtual_size((w, h)))
-                            .unwrap_or((3840, 2160))
                     } else {
-                        (3840, 2160)
+                        None
                     };
+                    let legacy = legacy_ui_size(active);
                     write(block, 0x63C, Kind::U32, f64::from(legacy.0));
                     write(block, 0x640, Kind::U32, f64::from(legacy.1));
                 }
@@ -976,9 +1003,105 @@ pub unsafe fn asking(manager: usize) {
     drop(copy);
 }
 
+/// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
+/// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
+/// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
+/// use `(3840, 2160)` to match the patched UI memory pool.
+fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
+    active_virtual.unwrap_or((3840, 2160))
+}
+
 /// The calling thread, for the log.
 fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target, size_of};
+
+    use super::{Opt, Pick, State, applying, file, get, legacy_ui_size, menu, parse, put, state};
+
+    #[test]
+    fn output_size_parses_exact_and_shorthand_presets() {
+        let res = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        let parsed_dims = |raw: &str| {
+            parse(res, raw)
+                .flatten()
+                .map(|idx| size_of(res.choices[idx].value))
+        };
+        assert_eq!(parsed_dims("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("1440p"), Some((2560, 1440)));
+        assert_eq!(parsed_dims("1080P"), Some((1920, 1080)));
+        assert_eq!(parsed_dims("936p"), Some((1664, 936)));
+        assert_eq!(parsed_dims("720p"), Some((1280, 720)));
+        assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
+        assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
+        assert_eq!(parse(res, "default"), Some(None));
+        assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn legacy_ui_size_only_uses_active_virtual_hud() {
+        assert_eq!(legacy_ui_size(None), (3840, 2160));
+        assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
+    }
+
+    /// The title's first [`applying`] of a block holding its own `taa`:
+    /// with `taa` at default the block keeps the title's value (nothing of
+    /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
+    /// the title's value is read first. The only test of this module that
+    /// sets [`super::STATE`].
+    #[test]
+    fn taa_at_default_leaves_the_titles_value_untouched() {
+        let taa = SETTINGS
+            .iter()
+            .find(|s| s.key == "taa")
+            .expect("setting exists");
+        let values: Vec<f64> = taa.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [0.0, 1.0, 2.0]);
+        // Non-zero title value (`1` or `2` depending on profile).
+        const TITLE: f64 = 2.0;
+        // With `taa` at `pick`: the block's `taa` after the apply, and the
+        // title's value as read.
+        let apply = |pick: Pick| {
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![Opt {
+                    def: taa,
+                    wanted: pick,
+                    running: pick,
+                    queued: None,
+                    title: None,
+                    env: None,
+                }],
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let after = unsafe {
+                put(block, taa.target, TITLE);
+                applying(block);
+                get(block, taa.target)
+            };
+            let title = state().take().and_then(|s| s.opts[0].title);
+            (after, title)
+        };
+        assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
+        for (i, c) in taa.choices.iter().enumerate() {
+            assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
 }
