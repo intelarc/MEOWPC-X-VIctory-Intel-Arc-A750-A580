@@ -835,7 +835,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["map"], b'M', MENU);
     push_bind(&["a", "sprint"], 0x10, A);
     push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump", "melee"], 0x20, X);
+    push_bind(&["x", "jump"], 0x20, X);
     push_bind(&["b", "reload"], b'R', B);
     push_bind(&["cancel"], 0x08, B);
     push_bind(&["y", "enter_vehicle"], b'F', Y);
@@ -848,6 +848,12 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
     push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
     push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    // `melee`: more keys for X beside jump's, none by default.
+    for vk in key_for(&["melee"], 0) {
+        if vk != 0 {
+            buttons.push((vk, X));
+        }
+    }
     buttons.push((b'1', UP));
     buttons.push((b'2', DOWN));
     buttons.push((b'3', LEFT));
@@ -3225,6 +3231,25 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    }
+
+    #[test]
+    fn melee_adds_a_key_for_x_beside_jump() {
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        // controls.example.ini has `jump = SPACE` and suggests `melee = Mouse4`.
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Melee alone keeps jump's default key.
+        let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
+        assert_eq!(space(&b), X, "Space still jumps");
+        // Each is cleared on its own.
+        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
+        assert_eq!(mouse4(&b), X);
+        assert_eq!(space(&b), 0);
+        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
+        assert_eq!(space(&b), X);
     }
 
     #[test]
