@@ -316,11 +316,112 @@ impl Module {
         }
     }
 
+    pub fn eval_u32(&self, v: V) -> Option<u32> {
+        self.eval_u32_depth(v, 16)
+    }
+
+    pub fn known_i32(&self, v: V) -> Option<i32> {
+        self.eval_u32(v).map(|x| x as i32)
+    }
+
+    pub fn known_i32_when(&self, mut v: V, on: V) -> Option<i32> {
+        for _ in 0..4 {
+            if let V::Inst(i) = v
+                && let Op::Select(cond, t, _) = self.insts[i as usize].op
+                && cond == on
+            {
+                v = t;
+                continue;
+            }
+            break;
+        }
+        self.known_i32(v)
+    }
+
+    fn eval_u32_depth(&self, v: V, depth: u8) -> Option<u32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => Some(x as u32),
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => {
+                let d = depth - 1;
+                let inst = &self.insts[i as usize];
+                match inst.op {
+                    Op::Bin(op, a, b) => {
+                        let x = self.eval_u32_depth(a, d)?;
+                        let y = self.eval_u32_depth(b, d)?;
+                        match op {
+                            Bin::Add => Some(x.wrapping_add(y)),
+                            Bin::Sub => Some(x.wrapping_sub(y)),
+                            Bin::Mul => Some(x.wrapping_mul(y)),
+                            Bin::And => Some(x & y),
+                            Bin::Or => Some(x | y),
+                            Bin::Xor => Some(x ^ y),
+                            Bin::Shl if y < 32 => Some(x << y),
+                            Bin::LShr if y < 32 => Some(x >> y),
+                            Bin::AShr if y < 32 => Some(((x as i32) >> y) as u32),
+                            Bin::UDiv if y != 0 => Some(x / y),
+                            Bin::URem if y != 0 => Some(x % y),
+                            _ => None,
+                        }
+                    }
+                    Op::Cast(cast, src) => match cast {
+                        Cast::Bitcast => self.eval_u32_depth(src, d),
+                        Cast::ZExt => {
+                            let x = self.eval_u32_depth(src, d)?;
+                            match self.types[self.type_of(src).0 as usize] {
+                                TypeDef::Int(bits) if bits < 32 => Some(x & ((1u32 << bits) - 1)),
+                                TypeDef::Int(32) => Some(x),
+                                _ => None,
+                            }
+                        }
+                        Cast::SExt => {
+                            let x = self.eval_u32_depth(src, d)?;
+                            match self.types[self.type_of(src).0 as usize] {
+                                TypeDef::Int(bits) if bits > 0 && bits < 32 => {
+                                    let sh = 32 - bits;
+                                    Some((((x << sh) as i32) >> sh) as u32)
+                                }
+                                TypeDef::Int(32) => Some(x),
+                                _ => None,
+                            }
+                        }
+                        Cast::Trunc => {
+                            let x = self.eval_u32_depth(src, d)?;
+                            match self.types[inst.ty.0 as usize] {
+                                TypeDef::Int(bits) if bits < 32 => Some(x & ((1u32 << bits) - 1)),
+                                TypeDef::Int(32) => Some(x),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    },
+                    Op::Select(cond, t, f) => {
+                        let c = self.eval_u32_depth(cond, d)?;
+                        if c & 1 != 0 {
+                            self.eval_u32_depth(t, d)
+                        } else {
+                            self.eval_u32_depth(f, d)
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
+    }
+
+    pub(crate) fn last_inst(&self, block: usize) -> Option<u32> {
+        self.blocks[block].body.last().copied()
     }
 
     /// A function declaration (or `main` with `body`), found by name.

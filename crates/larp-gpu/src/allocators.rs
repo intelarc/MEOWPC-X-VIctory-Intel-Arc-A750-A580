@@ -113,6 +113,7 @@ fn free(pooled: Arc<Pooled>) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+    crate::profiler::add(crate::profiler::Metric::AllocReset, 1);
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
 }
@@ -182,6 +183,7 @@ fn open_with<T>(
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
+    crate::profiler::add(crate::profiler::Metric::AllocLists, 1);
     let made = with(&lease.pooled.allocator)?;
     Ok((lease, made))
 }
@@ -197,6 +199,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
+        crate::profiler::add(crate::profiler::Metric::AllocUsed, 1);
     }
     true
 }
@@ -261,6 +264,7 @@ static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// recorded since (a title list submitted again with no reset).
 pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
+    crate::profiler::add(crate::profiler::Metric::AllocSkipped, 1);
 }
 
 /// Since the last report (diagnostics): host lists sent that hold no work
@@ -274,6 +278,12 @@ static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
+}
+
+/// Live allocator count and reset-free allocator count for `crate::profiler`.
+pub(crate) fn stats() -> (u64, usize) {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    (COUNTS[ALIVE].load(Relaxed), free)
 }
 
 /// The report's line, per frame (every build, beside the host objects

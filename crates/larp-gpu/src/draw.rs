@@ -2985,6 +2985,15 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        struct BindTimer(Option<std::time::Instant>);
+        impl Drop for BindTimer {
+            fn drop(&mut self) {
+                if let Some(t) = self.0 {
+                    crate::profiler::add(crate::profiler::Metric::DrawBindUs, t.elapsed().as_micros() as u64);
+                }
+            }
+        }
+        let _prof = BindTimer(crate::profiler::enabled().then(std::time::Instant::now));
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -3037,8 +3046,12 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            if compute {
+                list.rest_mesh();
+            }
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
+            list.mark_mesh_bound(!compute && p.mesh);
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -3756,7 +3769,9 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        HEAP_BUFFER_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::HeapBufUs, elapsed_us);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -3927,7 +3942,10 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -3935,7 +3953,10 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -3949,7 +3970,10 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -3962,7 +3986,10 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             return;
         }
         let asked = [x, y, z];
@@ -4827,7 +4854,10 @@ impl State {
             };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6209,7 +6239,10 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6497,7 +6530,10 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6715,7 +6751,14 @@ impl State {
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                );
+                if kind == DISPATCH
+                    && max == 1
+                    && counter.is_none()
+                    && p.stages.first().is_some_and(|s| s.shader.hash == "2561af9577c47289")
+                {
+                    crate::cardzones::probe_indirect_dispatch(list, &bounded, at, arguments);
+                }
             }
         };
         #[cfg(feature = "diagnostics")]

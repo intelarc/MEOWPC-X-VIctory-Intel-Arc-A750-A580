@@ -119,6 +119,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Optional Intel Graphics Extensions (`igdext64.dll`) context on Intel Arc GPUs.
+    intel_ext: Option<crate::igdext::IntelExtContext>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1342,7 +1344,9 @@ fn worked() -> u64 {
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = since.elapsed().as_micros() as u64;
+    CARD_CLOCK_US[2].fetch_add(us, Ordering::Relaxed);
+    crate::profiler::add(crate::profiler::Metric::CardStoodUs, us);
 }
 
 /// What [`CARD_CLOCK_US`] is measured with.
@@ -1388,7 +1392,9 @@ fn clock_both(state: &mut ClockState) {
     if on {
         state.both.get_or_insert_with(std::time::Instant::now);
     } else if let Some(since) = state.both.take() {
-        CARD_CLOCK_US[3].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let us = since.elapsed().as_micros() as u64;
+        CARD_CLOCK_US[3].fetch_add(us, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::CardBothUs, us);
     }
 }
 
@@ -1434,7 +1440,16 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
         reached(&clock.host[other], value);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
-            CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let us = since.elapsed().as_micros() as u64;
+            CARD_CLOCK_US[4 + queue].fetch_add(us, Ordering::Relaxed);
+            crate::profiler::add(
+                if queue == 0 {
+                    crate::profiler::Metric::CardWaitGfxUs
+                } else {
+                    crate::profiler::Metric::CardWaitComputeUs
+                },
+                us,
+            );
         }
         clock_both(&mut state);
     }
@@ -1965,7 +1980,26 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+        }
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+        {
+            let bary = o3.BarycentricsSupported.as_bool();
+            tracing::info!(barycentrics = bary, "host device: barycentrics support");
+            larp_shader::emit::set_host_barycentrics(bary);
+        }
+        let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o0).cast(), size_of_val(&o0) as u32)
+            .is_ok()
+        {
+            let doubles = o0.DoublePrecisionFloatShaderOps.as_bool();
+            tracing::info!(doubles, "host device: double precision float shader ops");
+            larp_shader::emit::set_host_doubles(doubles);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -2023,6 +2057,11 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("host device: Intel Arc adapter detected (Xe-HPG guards enabled)");
             }
         }
+        let intel_ext = if is_intel {
+            crate::igdext::IntelExtContext::new(&device, 0x8086)
+        } else {
+            None
+        };
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -2049,6 +2088,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             presenter: Mutex::new(None),
             adapter,
+            intel_ext,
         })
     }
 }
@@ -2218,6 +2258,11 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// True while a mesh-shader PSO is currently bound on this command list.
+    /// Intel Windows D3D12 drivers hang (`0x887A0005`/`0x887A0006`) if a mesh
+    /// pipeline stays bound across copies, clears, compute dispatches, barriers,
+    /// or `Close()`; [`HostList::rest_mesh`] unbinds it via a trivial vertex PSO.
+    mesh_bound: std::sync::atomic::AtomicBool,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -2449,6 +2494,92 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 next: AtomicU32::new(0),
                 made: Mutex::default(),
             })
+        }
+    })
+    .as_ref()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeshRestMode {
+    Off,
+    Bind,
+    Draw,
+}
+
+fn mesh_rest_mode() -> MeshRestMode {
+    static MODE: OnceLock<MeshRestMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_MESH_REST")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "none") => MeshRestMode::Off,
+            Some("draw") => MeshRestMode::Draw,
+            Some("1" | "on" | "true" | "bind") => MeshRestMode::Bind,
+            _ => {
+                if host().is_some_and(|h| h.is_intel()) {
+                    MeshRestMode::Bind
+                } else {
+                    MeshRestMode::Off
+                }
+            }
+        };
+        if mode != MeshRestMode::Off {
+            let label = if mode == MeshRestMode::Draw { "draw" } else { "bind" };
+            tracing::info!(
+                mode = label,
+                "mesh rest: unbinding mesh PSOs before non-mesh work and Close() (LARP_MESH_REST=bind|draw|off)"
+            );
+        }
+        mode
+    })
+}
+
+fn mesh_rest_pipeline() -> Option<&'static (ID3D12RootSignature, ID3D12PipelineState)> {
+    static REST: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    REST.get_or_init(|| {
+        let h = host()?;
+        let vs = compile(
+            "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }",
+            windows::core::s!("main"),
+            windows::core::s!("vs_5_0"),
+        )
+        .ok()?;
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1::default(),
+            },
+        };
+        // SAFETY: plain empty root signature and trivial vertex-only PSO.
+        unsafe {
+            let mut blob = None;
+            D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, None).ok()?;
+            let blob = blob?;
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = h.device.CreateRootSignature(0, bytes).ok()?;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs.as_ptr().cast(),
+                    BytecodeLength: vs.len(),
+                },
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = h.device.CreateGraphicsPipelineState(&desc).ok()?;
+            Some((root, pso))
         }
     })
     .as_ref()
@@ -5822,6 +5953,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    crate::profiler::add(crate::profiler::Metric::GpuWaitUs, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -5951,6 +6083,7 @@ fn relay_hand_back(back: &[Declared]) {
             written += shadow.relay_merge(at, n, &mut now, &mut title);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::CopyBackBytes, written as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::compared(*from, to - from, written);
         let _ = (from, to);
@@ -6334,6 +6467,7 @@ fn hand_back(back: &[Declared]) {
     for ((shadow, from, to), found) in work.iter().zip(found) {
         let written = shadow.copy_back_with(*from, to - from, found);
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::CopyBackBytes, written as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::compared(*from, to - from, written);
     }
@@ -6546,6 +6680,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -7562,8 +7697,12 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-                CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+                let idle_us = since.elapsed().as_micros() as u64;
+                let behind_us = worked().saturating_sub(worked_then);
+                CARD_CLOCK_US[0].fetch_add(idle_us, Ordering::Relaxed);
+                CARD_CLOCK_US[1].fetch_add(behind_us, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::CardIdleUs, idle_us);
+                crate::profiler::add(crate::profiler::Metric::CardBehindUs, behind_us);
             }
             clock_both(&mut state);
         }
@@ -8425,6 +8564,7 @@ impl Host {
             written += merged;
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::CopyBackBytes, written as u64);
         // Sends up to `after` are of no use to any later merge; with the
         // fetch inside flights only those up to these plans' are
         // (`fallback_fetched_mark`).
@@ -8574,6 +8714,7 @@ impl Host {
             }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::CopyBackBytes, written as u64);
         INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
         INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
         // The next merge is of a later plan, or a fetch the old way sent now.
@@ -8646,7 +8787,9 @@ impl Host {
                 for flight in &flights {
                     release(flight);
                 }
-                COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let land_us = landing.elapsed().as_micros() as u64;
+                COPY_BACK[0].fetch_add(land_us, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::CopyBackUs, land_us);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
@@ -8844,6 +8987,7 @@ impl Host {
         }
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            crate::profiler::add(crate::profiler::Metric::CopyBackBytes, written as u64);
             let (from, to) = r.declared;
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -8928,6 +9072,13 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            let (m_lists, m_calls) = if queue == crate::queues::GRAPHICS {
+                (crate::profiler::Metric::ListsSentGfx, crate::profiler::Metric::ExecCallsGfx)
+            } else {
+                (crate::profiler::Metric::ListsSentCompute, crate::profiler::Metric::ExecCallsCompute)
+            };
+            crate::profiler::add(m_lists, lists.len() as u64);
+            crate::profiler::add(m_calls, 1);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -8963,6 +9114,13 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            let (m_lists, m_calls) = if queue == crate::queues::GRAPHICS {
+                (crate::profiler::Metric::ListsSentGfx, crate::profiler::Metric::ExecCallsGfx)
+            } else {
+                (crate::profiler::Metric::ListsSentCompute, crate::profiler::Metric::ExecCallsCompute)
+            };
+            crate::profiler::add(m_lists, (end - start) as u64);
+            crate::profiler::add(m_calls, 1);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -9834,7 +9992,9 @@ impl Host {
                     l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
                 })
                 .collect();
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            crate::profiler::add(crate::profiler::Metric::PrepUs, prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -9961,8 +10121,12 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        let gpu_us = gpu.as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::PrepUs, prep_us);
+        crate::profiler::add(crate::profiler::Metric::GpuWaitUs, gpu_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -10025,7 +10189,9 @@ impl Host {
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let copy_back_us = copying.elapsed().as_micros() as u64;
+        COPY_BACK[0].fetch_add(copy_back_us, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::CopyBackUs, copy_back_us);
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
@@ -10387,6 +10553,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.rest_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -10500,6 +10667,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
@@ -10801,6 +10969,37 @@ impl HostList {
     /// with the title's.
     pub(crate) fn pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn mark_mesh_bound(&self, bound: bool) {
+        self.mesh_bound.store(bound, Ordering::Relaxed);
+    }
+
+    /// Unbinds an active mesh shader PSO on Intel Arc before non-mesh commands or `Close()`
+    /// (`LARP_MESH_REST=bind|draw|off`, default `bind` on Intel, `off` on other vendors).
+    pub(crate) fn rest_mesh(&self) {
+        if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let mode = mesh_rest_mode();
+        if mode == MeshRestMode::Off {
+            return;
+        }
+        let Some((root, pso)) = mesh_rest_pipeline() else {
+            return;
+        };
+        // SAFETY: open direct command list; `root` and `pso` live in static `OnceLock`.
+        unsafe {
+            self.list.SetPipelineState(pso);
+            if mode == MeshRestMode::Draw {
+                self.list.SetGraphicsRootSignature(root);
+                self.list.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                );
+                self.list.DrawInstanced(0, 0, 0, 0);
+            }
+        }
+        self.pass_state.store(true, Ordering::Relaxed);
     }
 
     /// At submission: the list that runs just before this one with the
@@ -11952,8 +12151,11 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(since(), Ordering::Relaxed);
+            let copy_us = since();
+            PREPARING[0].fetch_add(copy_us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::profiler::add(crate::profiler::Metric::CopyUs, copy_us);
+            crate::profiler::add(crate::profiler::Metric::CopyBytes, copied as u64);
         }
     }
 }
@@ -12104,6 +12306,8 @@ impl Batch {
             crate::copystat::range(*from, to - from, us, 0);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::profiler::add(crate::profiler::Metric::CopyUs, us);
+            crate::profiler::add(crate::profiler::Metric::CopyBytes, copied as u64);
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
@@ -12121,6 +12325,8 @@ impl Batch {
             }
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::profiler::add(crate::profiler::Metric::CopyUs, us);
+            crate::profiler::add(crate::profiler::Metric::CopyBytes, copied as u64);
         }
     }
 
@@ -12150,7 +12356,9 @@ impl Batch {
                 .map(|r| (r.from, r.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let watch_us = started.elapsed().as_micros() as u64;
+            PREPARING[0].fetch_add(watch_us, Ordering::Relaxed);
+            crate::profiler::add(crate::profiler::Metric::CopyUs, watch_us);
         }
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
@@ -12189,7 +12397,9 @@ impl Batch {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            let excess = summed.saturating_sub(started.elapsed().as_micros() as u64);
+            PREPARING[0].fetch_sub(excess, Ordering::Relaxed);
+            crate::profiler::sub(crate::profiler::Metric::CopyUs, excess);
         } else {
             for gathered in self.refreshes.drain(..) {
                 Self::update(gathered);
@@ -12919,6 +13129,7 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    profiler: crate::profiler::FrameProfiler,
 }
 
 impl Meter {
@@ -12935,6 +13146,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            profiler: crate::profiler::FrameProfiler::new(),
         }
     }
 
@@ -12987,6 +13199,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        self.profiler.on_frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
@@ -13551,6 +13764,10 @@ impl Host {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
+                crate::profiler::add(
+                    crate::profiler::Metric::PresentSwapUs,
+                    called.elapsed().as_micros() as u64,
+                );
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -13889,6 +14106,10 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x8086)
     }
 
+    pub(crate) fn intel_ext(&self) -> Option<&crate::igdext::IntelExtContext> {
+        self.intel_ext.as_ref()
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -14079,6 +14300,7 @@ impl Host {
         #[derive(Clone, Copy)]
         enum Kind {
             GpuUpload,
+            IntelCvv,
             Cvv,
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
@@ -14096,6 +14318,18 @@ impl Host {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
+            } else if let Some(ext) = self.intel_ext.as_ref()
+                && ext.rebar_ready()
+            {
+                let mib = ext.cpu_visible_total_bytes() >> 20;
+                tracing::info!(
+                    supported = true,
+                    way = "Intel igdext CVV",
+                    cvv_mib = mib,
+                    "card memory the CPU maps"
+                );
+                crate::nvapi::note_status(format!("active: Intel igdext CVV ({mib} MiB ReBAR)"));
+                Some(Kind::IntelCvv)
             } else if self.is_discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
             {
@@ -14152,6 +14386,14 @@ impl Host {
                     None,
                     &mut buffer,
                 ),
+                Kind::IntelCvv => match self.intel_ext.as_ref() {
+                    Some(ext) => ext.create_cpu_visible_buffer(size, uav).map(|res| {
+                        buffer = Some(res);
+                    }),
+                    None => Err(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::E_FAIL,
+                    )),
+                },
                 Kind::Cvv => {
                     let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
                     match heap {

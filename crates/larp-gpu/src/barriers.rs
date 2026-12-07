@@ -773,13 +773,24 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        const FLAG_DISCARD: u32 = 1;
+        let acquire_undefined = crate::cardmem::share_pool()
+            && before.0 == LAYOUT_UNDEFINED
+            && after.0 != LAYOUT_UNDEFINED
+            && before.1 == ACCESS_NO_ACCESS;
+        let flags = if acquire_undefined { r.flags | FLAG_DISCARD } else { r.flags };
+        let sync_before = if acquire_undefined && before.2 == SYNC_NONE && after.2 != SYNC_NONE {
+            SYNC_ALL
+        } else {
+            before.2
+        };
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: [sync_before, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
-            flags: r.flags,
+            flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
     }
@@ -978,6 +989,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.rest_mesh();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1050,6 +1062,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            list.rest_mesh();
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1090,6 +1103,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.rest_mesh();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

@@ -338,6 +338,26 @@ impl Drop for Call {
     }
 }
 
+/// Non-blocking snapshot of in-flight pipeline creations for [`crate::stall`].
+pub(crate) fn active_note() -> Option<String> {
+    use std::fmt::Write;
+    let calls = CALLS.try_lock().ok()?;
+    if calls.is_empty() {
+        return None;
+    }
+    let now = crate::host::now_us();
+    let mut text = String::from("pipelines: ");
+    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
+        let _ = write!(
+            text,
+            "{}{what} of {name} running for {:.1} ms on thread {thread}",
+            if i == 0 { "" } else { ", " },
+            now.saturating_sub(*since) as f64 / 1000.0
+        );
+    }
+    Some(text)
+}
+
 /// For the report when the host device is removed: the pipeline creations
 /// running at that moment.
 pub(crate) fn removal_note() -> String {
@@ -391,9 +411,9 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
 }
 
 thread_local! {
-    /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
-    /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// Warm skip mode (0 = off, 1 = non-compute only, 2 = any pipeline including compute),
+    /// and whether [`pipeline`] passed one over because its blob was already on disk.
+    static WARMING: std::cell::Cell<(u8, bool)> = const { std::cell::Cell::new((0, false)) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -403,9 +423,18 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+    WARMING.set((u8::from(warming), false));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let (_, passed) = WARMING.replace((0, false));
+    (made, passed)
+}
+
+/// Like [`unless_on_disk`], but skips compute pipelines too when their cached
+/// blob is already on disk (used by offline sharded prebuilding).
+pub(crate) fn unless_on_disk_any<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    WARMING.set((2, false));
+    let made = make();
+    let (_, passed) = WARMING.replace((0, false));
     (made, passed)
 }
 
@@ -546,8 +575,10 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+    let mode = WARMING.get().0;
+    let skip_on_disk = mode == 2 || (mode == 1 && kind != "compute");
+    if skip_on_disk && store.is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((mode, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -604,6 +635,7 @@ fn pipeline_in<T>(
     };
     let created = Instant::now();
     let pso = {
+        let _igc = acquire_igc_gate();
         let _call = call("make", name);
         create(None)?
     };
@@ -636,7 +668,153 @@ fn pipeline_in<T>(
     Ok(pso)
 }
 
+static PREBUILD_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_prebuild_active(on: bool) {
+    PREBUILD_ACTIVE.store(on, Relaxed);
+}
+
+thread_local! {
+    static FOREGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn with_foreground<T>(fg: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FOREGROUND.set(self.0);
+        }
+    }
+    let _reset = Reset(FOREGROUND.replace(fg));
+    f()
+}
+
+struct IgcGateState {
+    active: usize,
+    bg_active: usize,
+    fg_waiters: usize,
+}
+
+struct IgcGateGuard {
+    gated: bool,
+    background: bool,
+}
+
+impl Drop for IgcGateGuard {
+    fn drop(&mut self) {
+        if self.gated {
+            let (lock, cv) = igc_gate();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.active = state.active.saturating_sub(1);
+            if self.background {
+                state.bg_active = state.bg_active.saturating_sub(1);
+            }
+            cv.notify_all();
+        }
+    }
+}
+
+fn igc_gate() -> &'static (Mutex<IgcGateState>, std::sync::Condvar) {
+    static GATE: OnceLock<(Mutex<IgcGateState>, std::sync::Condvar)> = OnceLock::new();
+    GATE.get_or_init(|| {
+        (
+            Mutex::new(IgcGateState { active: 0, bg_active: 0, fg_waiters: 0 }),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+fn igc_concurrency_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_IGC_CONCURRENCY")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n;
+        }
+        if crate::host::host().is_some_and(|h| h.is_intel()) {
+            tracing::info!(
+                limit = 3,
+                bg_limit = 1,
+                "pipeline blobs: capping concurrent runtime Intel IGC compiles (LARP_IGC_CONCURRENCY to override)"
+            );
+            3
+        } else {
+            0
+        }
+    })
+}
+
+fn acquire_igc_gate() -> IgcGateGuard {
+    if PREBUILD_ACTIVE.load(Relaxed) {
+        return IgcGateGuard { gated: false, background: false };
+    }
+    let limit = igc_concurrency_limit();
+    if limit == 0 {
+        return IgcGateGuard { gated: false, background: false };
+    }
+    let fg = FOREGROUND.get();
+    let bg_limit = if limit <= 1 { 1 } else { limit.saturating_sub(2).max(1) };
+    let (lock, cv) = igc_gate();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if fg {
+        state.fg_waiters += 1;
+        while state.active >= limit {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.fg_waiters -= 1;
+        state.active += 1;
+        IgcGateGuard { gated: true, background: false }
+    } else {
+        while state.fg_waiters > 0 || state.bg_active >= bg_limit || state.active >= limit {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.active += 1;
+        state.bg_active += 1;
+        IgcGateGuard { gated: true, background: true }
+    }
+}
+
+fn intel_blob_flags() -> Option<(u32, Option<u32>)> {
+    if std::env::var_os("LARP_INTEL_CACHED_BLOB").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let raw = std::env::var("LARP_INTEL_BLOB_STAGE2")
+        .unwrap_or_else(|_| "async".to_owned());
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "d3d12" | "standard" => None,
+        "0" | "off" | "false" | "stage1" | "s1" => {
+            Some((crate::igdext::INTC_CACHED_BLOB_FLAG_NONE, None))
+        }
+        "wait" | "sync" | "blocking" => Some((
+            crate::igdext::INTC_CACHED_BLOB_FLAG_STAGE_2
+                | crate::igdext::INTC_CACHED_BLOB_FLAG_WAIT_FOR_READY,
+            Some(crate::igdext::INTC_CACHED_BLOB_FLAG_NONE),
+        )),
+        _ => Some((
+            crate::igdext::INTC_CACHED_BLOB_FLAG_STAGE_2,
+            Some(crate::igdext::INTC_CACHED_BLOB_FLAG_NONE),
+        )),
+    }
+}
+
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
+    if let Some((primary, fallback)) = intel_blob_flags()
+        && let Some(ext) = crate::host::host().and_then(|h| h.intel_ext())
+        && ext.supports_cached_blob()
+    {
+        if let Ok(bytes) = ext.get_cached_blob(pso, primary)
+            && !bytes.is_empty()
+        {
+            return Ok(Arc::from(bytes));
+        }
+        if let Some(fb) = fallback
+            && let Ok(bytes) = ext.get_cached_blob(pso, fb)
+            && !bytes.is_empty()
+        {
+            return Ok(Arc::from(bytes));
+        }
+    }
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
     let size = unsafe { blob.GetBufferSize() };
@@ -677,6 +855,15 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
 
 /// The entries given to the writer and not written yet.
 pub(crate) fn queued_writes() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
+/// Waits up to `limit` for queued blob writes to finish; returns remaining count.
+pub(crate) fn flush_writes(limit: Duration) -> u64 {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     COUNTS.queue.load(Relaxed)
 }
 

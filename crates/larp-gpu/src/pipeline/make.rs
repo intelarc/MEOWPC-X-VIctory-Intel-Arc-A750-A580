@@ -125,7 +125,7 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
-        if let Some(why) = left_out(&self.shaders) {
+        if let Some(why) = left_out(&self.shaders).or_else(|| super::prebuild::bad_key_reason(&self.key)) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
@@ -890,7 +890,7 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
+    super::blobs::with_foreground(true, || p.make());
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1021,6 +1021,9 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
+    if on_demand_pipelines() {
+        return;
+    }
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
         return;
@@ -1052,8 +1055,51 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
+fn skip_menu_hold() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        let skip = std::env::var("LARP_SKIP_MENU_HOLD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+        if skip {
+            tracing::info!("pipelines: LARP_SKIP_MENU_HOLD=1 — title will not be held at the menu");
+        }
+        skip
+    })
+}
+
+fn parse_on_demand(value: Option<&str>, skip_hold: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => skip_hold,
+    }
+}
+
+fn on_demand_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_on_demand(
+            std::env::var("LARP_ON_DEMAND_PIPELINES").ok().as_deref(),
+            skip_menu_hold(),
+        );
+        if on {
+            tracing::info!(
+                "pipelines: on-demand mode — skipping background prewarm queue (only requested draws/dispatches are built; LARP_ON_DEMAND_PIPELINES=0 to restore)"
+            );
+        }
+        on
+    })
+}
+
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    if !skip_menu_hold() {
+        HOLD.store(true, Ordering::Relaxed);
+    }
+    if on_demand_pipelines() {
+        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        progress();
+        return;
+    }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -1134,6 +1180,13 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    if skip_menu_hold() {
+        tracing::info!(
+            waiting = WAITING.load(Ordering::Relaxed),
+            "pipelines: LARP_SKIP_MENU_HOLD=1 — skipping full queue drain at render-phase build"
+        );
+        return;
+    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
@@ -1385,22 +1438,28 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop_with_priority(&mut self) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, true));
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
+        let p = std::iter::from_fn(|| self.compute_queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             .or_else(|| {
                 std::iter::from_fn(|| self.queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, false))
+    }
+
+    #[cfg(test)]
+    fn pop(&mut self) -> Option<Arc<Pending>> {
+        self.pop_with_priority().map(|(p, _)| p)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1429,10 +1488,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop_with_priority() {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1571,7 +1630,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, requested) = next();
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]).
@@ -1588,7 +1647,7 @@ fn workers() -> bool {
                         }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        super::blobs::with_foreground(requested, || p.make());
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -1698,7 +1757,7 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
-fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+pub(super) fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
     }
@@ -1911,5 +1970,15 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn on_demand_defaults_to_skip_hold_with_override() {
+        assert!(!parse_on_demand(None, false));
+        assert!(parse_on_demand(None, true));
+        assert!(!parse_on_demand(Some("0"), true));
+        assert!(!parse_on_demand(Some("off"), true));
+        assert!(parse_on_demand(Some("1"), false));
+        assert!(parse_on_demand(Some("true"), false));
     }
 }

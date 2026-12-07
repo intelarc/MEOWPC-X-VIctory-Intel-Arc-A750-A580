@@ -123,7 +123,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_is_intel, host_uses_wave32, set_host_intel, set_host_max_wave};
+pub use lower::{
+    host_barycentrics, host_doubles, host_is_intel, host_min_wave, host_uses_wave32, nan_guard_on,
+    set_host_barycentrics, set_host_doubles, set_host_intel, set_host_max_wave, set_host_min_wave,
+    wave_unpin_on,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -423,12 +427,31 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Whether killed pixel lanes stay alive with their quad (`structure::live_quad_sources`).
+/// Disabled by default on Intel GPUs because `isHelperLane` + `quadReadLaneAt` + `discard`
+/// in mesh+pixel pipelines triggers a deterministic null-deref crash in `igc-default64.dll`
+/// (`DXGI_ERROR_DRIVER_INTERNAL_ERROR` / `0x887A0020`) and spurious `0x80070057` refusals.
+/// Override via `LARP_LIVE_QUADS=1|0`.
+pub fn live_quads_on() -> bool {
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_LIVE_QUADS").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => Some(true),
+                "0" | "false" | "off" | "no" => Some(false),
+                _ => None,
+            }
+        })
+    });
+    explicit.unwrap_or_else(|| !host_is_intel())
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
-    if native.stage != HwStage::Ps {
+    if native.stage != HwStage::Ps || !live_quads_on() {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
@@ -612,7 +635,19 @@ fn emit_forms(
         // lane the console keeps out of a region stays out of it), the per-lane branches
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+        // On Intel Arc, `Rule::WaveWide` / `Rule::WaveWideMade` on four massive shaders
+        // (`6f225b64` with 121 barriers, plus `0a5ecfee`, `b7953a05`, `be14e72d`) hangs IGC >90s;
+        // let `6f225b64` take exact `without_skips(true)` (~23 barriers) and defer the others to
+        // barrier-free local waves so none are dropped into `warm-bad.txt`.
+        let skip_intel_wide = host_is_intel()
+            && (by_hash::hash(c) == 0x6f22_5b64_1c5b_0708
+                || (!exact_only
+                    && matches!(
+                        by_hash::hash(c),
+                        0x0a5e_cfee_6b79_e13b | 0xb795_3a05_b189_dfc1 | 0xbe14_e72d_8636_2031
+                    )));
+        let mut deep_heavy: Option<HostShader> = None;
+        if !skip_intel_wide && by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -623,7 +658,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), the two host waves
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
+        if !skip_intel_wide && by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -649,8 +684,21 @@ fn emit_forms(
                 let deep = form(ir::without_skips(p, true));
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
-                    if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                    if let Ok((shader, wave)) = again
+                        && wave != Some(64)
+                    {
+                        // Deep-flattened DXIL (>135 KB or >=100 stripped skips, e.g.
+                        // CS_ShadowRenderTiled* with 145–316 stripped branches + cross-half
+                        // barriers) hangs Intel IGC or spills heavily at SIMD32; prefer
+                        // barrier-free local waves and keep this exact form as fallback.
+                        if host_is_intel()
+                            && !exact_only
+                            && (shader.dxil.len() > 135_000 || crate::ir::left(p).len() >= 100)
+                        {
+                            deep_heavy = Some(shader);
+                        } else {
+                            return Ok(shader);
+                        }
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -706,6 +754,9 @@ fn emit_forms(
             if done(&local) {
                 return local.map(|(shader, _)| shader);
             }
+        }
+        if let Some(shader) = deep_heavy {
+            return Ok(shader);
         }
         // Last of all: the per-lane branches around the places still stopped taken as the
         // console takes them, by the whole wave at once ([`widen`]), at two group barriers per
@@ -927,6 +978,9 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && !lower::host_barycentrics() {
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read

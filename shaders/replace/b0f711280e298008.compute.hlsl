@@ -1022,6 +1022,7 @@ void comp_main()
                     float _1675;
                     float _1679;
                     bool _1681;
+                    GroupMemoryBarrier();
                     for (;;)
                     {
                         _1494 = _57[(_1474 << 2u) >> 2u];

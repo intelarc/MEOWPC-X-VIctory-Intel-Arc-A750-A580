@@ -182,8 +182,25 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+fn skip_replace(hash: &str) -> bool {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let list = SKIP.get_or_init(|| {
+        std::env::var("LARP_SKIP_REPLACE")
+            .unwrap_or_default()
+            .split([',', ';', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    });
+    !list.is_empty() && list.iter().any(|h| h == hash)
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    if skip_replace(hash) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash.to_owned(), stage))?;
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {

@@ -36,3 +36,14 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
         .iter()
         .find(|b| b.blake3.eq_ignore_ascii_case(blake3_hex))
 }
+
+/// Built-in early pipeline keys (loading screen through first mission) for
+/// `--early-only` prebuilding.
+pub fn early_pipeline_keys() -> std::collections::HashSet<String> {
+    include_str!("early_pipelines/b99f876b74d4a77f.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}

@@ -951,6 +951,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub mod prebuild;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -962,6 +963,11 @@ pub(crate) fn save_lists_soon() {
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {
     blobs::removal_note()
+}
+
+/// Non-blocking snapshot of in-flight pipeline creations (`blobs::active_note`).
+pub(crate) fn active_note() -> Option<String> {
+    blobs::active_note()
 }
 
 /// `dump` prints every thread's stack (`larp_loader::dump_stacks`); the

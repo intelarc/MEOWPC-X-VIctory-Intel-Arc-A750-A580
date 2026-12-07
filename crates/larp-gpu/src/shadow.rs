@@ -250,6 +250,17 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_SMALL_CARD: u64 = 512 << 20;
+
+fn card_most_bytes() -> u64 {
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(mb) = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_CARD_COPIES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+    }) {
+        return mb << 20;
+    }
+    if crate::cardmem::small_card() { CARD_MOST_SMALL_CARD } else { CARD_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -287,7 +298,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most_bytes());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -334,6 +345,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_MOST_SMALL_CARD: u64 = 192 << 20;
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -397,7 +409,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let most = if crate::cardmem::small_card() { WINDOW_MAPPED_MOST_SMALL_CARD } else { WINDOW_MAPPED_MOST };
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1661,10 +1674,21 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    let vram = match crate::host::host().and_then(|h| h.video_memory()) {
+        Some([budget, used, shared_budget, shared_used]) => format!(
+            "VRAM {}/{} MB (shared {}/{} MB); ",
+            used >> 20,
+            budget >> 20,
+            shared_used >> 20,
+            shared_budget >> 20,
+        ),
+        None => String::new(),
+    };
     tracing::info!(
-        "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+        "memory: process {} MB private and resident; {}host copies of title memory {} alive {} MB; placed textures kept \
          {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
         crate::host::private_resident() >> 20,
+        vram,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
         crate::resource::placed_textures(),
@@ -1674,7 +1698,8 @@ pub(crate) fn memory_line() {
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
-         held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB",
+         held beside their table, {} of them {} MB shown by a view slot, {} let go so far {} MB; card copies {} MB, \
+         GPU-owned {} MB, uploaded {} MB",
         windows[0],
         windows[1] >> 20,
         MAPPED[0].load(Ordering::Relaxed) >> 20,
@@ -1684,6 +1709,9 @@ pub(crate) fn memory_line() {
         windows[5] >> 20,
         LET_GO[0].load(Ordering::Relaxed),
         LET_GO[1].load(Ordering::Relaxed) >> 20,
+        CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+        OWNED_LIVE[1].load(Ordering::Relaxed) >> 20,
+        UPLOADED_LIVE[1].load(Ordering::Relaxed) >> 20,
     );
     tracing::info!(
         "  copies numbered for shaders that read title memory by address {} alive {} MB, {} of them {} MB named by \
@@ -3960,6 +3988,33 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     // under the lock).
     if let Some(entry) = map.remove(&(start, resource)) {
         crate::descriptor::stage::changed(start, entry.end);
+    }
+}
+
+/// Drops cached owned buffer shadows inside an alias pool range released at a frame reset
+/// so placed buffers do not keep the previous alias pool heap alive.
+pub(crate) fn pool_released(from: u64, to: u64) {
+    let mut dropped: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        for (&(_, _), entry) in map.range_mut((from, 0)..(to, 0)) {
+            if entry.shadow.as_ref().is_some_and(|s| s.owned())
+                && let Some(s) = entry.shadow.take()
+            {
+                dropped.push(s);
+            }
+        }
+        if !dropped.is_empty() {
+            crate::descriptor::stage::changed(from, to);
+        }
+    }
+    if !dropped.is_empty() {
+        tracing::info!(
+            count = dropped.len(),
+            range = format_args!("{from:#x}+{:#x}", to.saturating_sub(from)),
+            "alias pool: released cached buffer shadows from previous pool"
+        );
+        drop(dropped);
     }
 }
 
