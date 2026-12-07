@@ -3,9 +3,9 @@
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\larp.exe`,
-//! and the build compiles the replacements into `target\shader-replace`).
+//! folder (a distribution's layout), then the build tree's
+//! `target\shader-replace`, where the build compiles the replacements
+//! ([`candidates`] lists them).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
@@ -257,8 +257,7 @@ pub(super) fn missing_wide_variants() -> usize {
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
-/// first that exists of `<executable's folder>\shader-replace` and
-/// `<executable's folder>\..\..\shader-replace`.
+/// first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
         return Ok(PathBuf::from(dir));
@@ -266,8 +265,7 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked = candidates(at);
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -275,6 +273,20 @@ fn folder() -> Result<PathBuf, String> {
             looked.join(", ")
         )
     })
+}
+
+/// Where the replacements' folder is looked for, in order, from the
+/// executable's folder `at`: beside the executable (a distribution's
+/// layout), then the build tree's `target\shader-replace`, which `build.rs`
+/// writes: one level up from `target\<profile>\` (a plain `cargo build`,
+/// as the README builds) and two levels up from `target\<target>\<profile>\`
+/// (a build with `--target`).
+fn candidates(at: &Path) -> Vec<PathBuf> {
+    [Some(at), at.parent(), at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect()
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -1049,6 +1061,28 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
+        use std::path::Path;
+        let repo = Path::new("repo");
+        let target = repo.join("target");
+        // `cargo build --release -p larp`: target\release\larp.exe, and build.rs
+        // writes target\shader-replace, one level up.
+        let plain = target.join("release");
+        assert_eq!(
+            super::candidates(&plain),
+            vec![
+                plain.join("shader-replace"),
+                target.join("shader-replace"),
+                repo.join("shader-replace"),
+            ]
+        );
+        // `--target x86_64-pc-windows-msvc`: target\<target>\release\larp.exe,
+        // two levels up, as before.
+        let explicit = target.join("x86_64-pc-windows-msvc").join("release");
+        assert_eq!(super::candidates(&explicit)[2], target.join("shader-replace"));
+    }
 
     #[test]
     fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
