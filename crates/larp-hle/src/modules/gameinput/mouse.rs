@@ -516,10 +516,10 @@ struct Bindings {
     focus_vks: Vec<u8>,
     left_trigger_vk: u8,
     right_trigger_vk: u8,
-    move_up: u8,
-    move_down: u8,
-    move_left: u8,
-    move_right: u8,
+    move_up: Vec<u8>,
+    move_down: Vec<u8>,
+    move_left: Vec<u8>,
+    move_right: Vec<u8>,
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
@@ -809,6 +809,29 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
+fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Vec<u8> {
+    for &name in names {
+        if let Some(raw) = custom.get(name) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+                return Vec::new();
+            }
+            let mut parsed = Vec::new();
+            for part in trimmed.split(',') {
+                if let Some(vk) = parse_vk(part.trim())
+                    && !parsed.contains(&vk)
+                {
+                    parsed.push(vk);
+                }
+            }
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    vec![default]
+}
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
@@ -897,10 +920,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
         right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: single_key(&["moveup", "move_up"], b'W'),
-        move_down: single_key(&["movedown", "move_down"], b'S'),
-        move_left: single_key(&["moveleft", "move_left"], b'A'),
-        move_right: single_key(&["moveright", "move_right"], b'D'),
+        move_up: key_list(custom, &["moveup", "move_up"], b'W'),
+        move_down: key_list(custom, &["movedown", "move_down"], b'S'),
+        move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
+        move_right: key_list(custom, &["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
@@ -1855,7 +1878,6 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         }
         first
     };
-    let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
@@ -1888,10 +1910,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
         (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
         (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
-        (C::LeftStickUp, one(cfg.move_up)),
-        (C::LeftStickDown, one(cfg.move_down)),
-        (C::LeftStickLeft, one(cfg.move_left)),
-        (C::LeftStickRight, one(cfg.move_right)),
+        (C::LeftStickUp, cfg.move_up.clone()),
+        (C::LeftStickDown, cfg.move_down.clone()),
+        (C::LeftStickLeft, cfg.move_left.clone()),
+        (C::LeftStickRight, cfg.move_right.clone()),
     ]
 }
 
@@ -2564,16 +2586,23 @@ fn apply_driving_overrides(
             0.0
         }
     };
+    let on_any = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
+    };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
     if cinematic {
-        *left_trigger = (*left_trigger).max(on(cfg.move_down));
-        *right_trigger = (*right_trigger).max(on(cfg.move_up));
+        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on(cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on(cfg.move_up));
+        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -2681,8 +2710,8 @@ fn apply_flight_overrides(
     let free = |vks: &[u8]| -> f32 {
         if vks.iter().any(|&vk| !f.claims(vk) && bound_vk_held(keys, mb, vk)) { 1.0 } else { 0.0 }
     };
-    *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&[cfg.move_right]) - free(&[cfg.move_left])).clamp(-1.0, 1.0);
-    *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
+    *left_x = (held(&f.roll_right) - held(&f.roll_left) + free(&cfg.move_right) - free(&cfg.move_left)).clamp(-1.0, 1.0);
+    *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&cfg.move_up) - free(&cfg.move_down)).clamp(-1.0, 1.0);
     *right_trigger = right_trigger.max(held(&f.throttle_up));
     *left_trigger = left_trigger.max(held(&f.throttle_down));
     // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
@@ -2728,6 +2757,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
+    };
+    let on_any = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
     };
 
     // Where the player sits, read only when a seat feature is on.
@@ -2791,8 +2827,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
     let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
-    let mut left_y = on(cfg.move_up) - on(cfg.move_down);
-    let mut left_x = on(cfg.move_right) - on(cfg.move_left);
+    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
+    let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
         apply_driving_overrides(
             &cfg,
@@ -2965,6 +3001,31 @@ mod tests {
         }
         assert_eq!(read_controls(&dir.join("missing.ini")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directional_controls_accept_comma_separated_alternatives() {
+        use larp_core::pad::PadControl as C;
+        let custom = parse_ini_text(
+            "move_up = W, Up, W\nmove_down = S, Down\nmove_left = A, Left\nmove_right = D, Right\n",
+        );
+        let cfg = build_bindings(&custom);
+        assert_eq!(cfg.move_up, vec![b'W', 0x26]);
+        assert_eq!(cfg.move_down, vec![b'S', 0x28]);
+        assert_eq!(cfg.move_left, vec![b'A', 0x25]);
+        assert_eq!(cfg.move_right, vec![b'D', 0x27]);
+
+        let bound = bound_keys_of(&cfg);
+        assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W', 0x26]);
+        assert_eq!(keys_of(&bound, C::LeftStickDown), vec![b'S', 0x28]);
+        assert_eq!(keys_of(&bound, C::LeftStickLeft), vec![b'A', 0x25]);
+        assert_eq!(keys_of(&bound, C::LeftStickRight), vec![b'D', 0x27]);
+        assert!(any_bound_vk_held(&[ks(0x26)], 0, &cfg.move_up));
+        assert!(any_bound_vk_held(&[ks(b'W')], 0, &cfg.move_up));
+        assert!(!any_bound_vk_held(&[ks(b'X')], 0, &cfg.move_up));
+
+        let unbound = build_bindings(&parse_ini_text("move_up = none\n"));
+        assert!(unbound.move_up.is_empty());
     }
 
     #[test]
@@ -3269,10 +3330,10 @@ mod tests {
             focus_vks: vec![0x14],
             left_trigger_vk: b'Z',
             right_trigger_vk: b'X',
-            move_up: b'W',
-            move_down: b'S',
-            move_left: b'A',
-            move_right: b'D',
+            move_up: vec![b'W'],
+            move_down: vec![b'S'],
+            move_left: vec![b'A'],
+            move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
