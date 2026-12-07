@@ -86,20 +86,45 @@ fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
 /// `u32::MAX`, cannot be represented in a 32-bit zip, instead of silently
 /// truncating them in the headers. Pure: takes `(name, len)` pairs, no data.
 fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
+    // The EOCD entry counts are 16-bit fields.
+    if entries.len() > usize::from(u16::MAX) {
+        anyhow::bail!(
+            "zip has {} entries, more than the u16::MAX ({}) a classic zip can hold",
+            entries.len(),
+            u16::MAX
+        );
+    }
     let mut offset: u64 = 0;
+    // Central directory bytes: 46-byte header + name, per entry. The EOCD
+    // central-directory size is a 32-bit field.
+    let mut central: u64 = 0;
     for (name, len) in entries {
         let len = u64::try_from(*len).unwrap_or(u64::MAX);
+        let name_len = u64::try_from(name.len()).unwrap_or(u64::MAX);
+        // The local and central headers write the name length as u16.
+        if name_len > u64::from(u16::MAX) {
+            anyhow::bail!(
+                "zip entry {name:?} has a name of {name_len} bytes, longer than u16::MAX ({})",
+                u16::MAX
+            );
+        }
         // Local header (30 bytes) + name + data, the bytes this entry adds.
         // Saturating: a fabricated len near usize::MAX must not overflow here.
-        let entry = 30u64
-            .saturating_add(u64::try_from(name.len()).unwrap_or(u64::MAX))
-            .saturating_add(len);
+        let entry = 30u64.saturating_add(name_len).saturating_add(len);
         offset = offset.saturating_add(entry);
+        central = central.saturating_add(46u64.saturating_add(name_len));
         if len > u32::MAX as u64 || offset > u32::MAX as u64 {
             anyhow::bail!(
                 "zip entry {name:?} does not fit in a 32-bit zip (size {len} bytes, running offset {offset})"
             );
         }
+    }
+    // The EOCD central-directory size is a 32-bit field.
+    if central > u32::MAX as u64 {
+        anyhow::bail!(
+            "zip central directory would be {central} bytes, larger than u32::MAX ({})",
+            u32::MAX
+        );
     }
     Ok(())
 }
@@ -166,11 +191,13 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     }
 
     let cd_offset = offset;
-    let cd_size = central.len() as u32;
+    // Checked above by validate_zip_sizes: fits in u32.
+    let cd_size = u32::try_from(central.len()).expect("central directory size validated before writing");
     f.write_all(&central)?;
 
     // End of central directory record
-    let count = entries.len() as u16;
+    // Checked above by validate_zip_sizes: fits in u16.
+    let count = u16::try_from(entries.len()).expect("entry count validated before writing");
     f.write_all(&0x0605_4B50u32.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
     f.write_all(&0u16.to_le_bytes())?;
@@ -416,6 +443,53 @@ mod zip_path_tests {
         assert!(validate_zip_sizes(&[("max.log", fits)]).is_ok());
         // u32::MAX alone pushes the running offset past u32::MAX: rejected.
         assert!(validate_zip_sizes(&[("max.log", u32::MAX as usize)]).is_err());
+    }
+
+    /// The 16-bit name-length field (`name_bytes.len() as u16`) must not
+    /// truncate: names longer than u16::MAX bytes are rejected.
+    #[test]
+    fn oversized_names_are_rejected_instead_of_truncated() {
+        // u16::MAX bytes of 'a': the largest name that fits, ok.
+        let max_name = "a".repeat(u16::MAX as usize);
+        let max_data = u32::MAX as usize - 30 - max_name.len();
+        assert!(validate_zip_sizes(&[(&max_name, max_data)]).is_ok());
+        // One byte longer: the header's u16 name length would wrap to 0.
+        let over_name = "a".repeat(u16::MAX as usize + 1);
+        let error = validate_zip_sizes(&[(&over_name, 1)]).unwrap_err();
+        assert!(error.to_string().contains("u16::MAX"), "{error}");
+    }
+
+    /// The EOCD entry counts are 16-bit: more than u16::MAX entries are
+    /// rejected instead of wrapping the count.
+    #[test]
+    fn too_many_entries_are_rejected_instead_of_truncated() {
+        // u16::MAX tiny entries: the count still fits, ok.
+        let max_entries: Vec<(&str, usize)> =
+            (0..u16::MAX).map(|_| ("e", 0)).collect();
+        assert_eq!(max_entries.len(), usize::from(u16::MAX));
+        assert!(validate_zip_sizes(&max_entries).is_ok());
+        // One entry more: `entries.len() as u16` would wrap to 0.
+        let over_entries: Vec<(&str, usize)> =
+            (0..=u16::MAX).map(|_| ("e", 0)).collect();
+        let error = validate_zip_sizes(&over_entries).unwrap_err();
+        assert!(error.to_string().contains("u16::MAX"), "{error}");
+    }
+
+    /// The EOCD central-directory size is 32-bit: a directory past u32::MAX
+    /// bytes is rejected instead of truncating `central.len() as u32`.
+    #[test]
+    fn oversized_central_directory_is_rejected_instead_of_truncated() {
+        // u16::MAX entries whose running local offset (65535 * 65530 ≈
+        // 4.2945 GB) stays within u32::MAX, but whose central directory
+        // (65535 * 65546 bytes) does not: only the central check can catch
+        // this, so the message must name the central directory.
+        let big_name = "b".repeat(65_500);
+        let entries: Vec<(&str, usize)> = vec![(&big_name, 0); u16::MAX as usize];
+        let error = validate_zip_sizes(&entries).unwrap_err();
+        assert!(
+            error.to_string().contains("central directory"),
+            "{error}"
+        );
     }
 
     #[test]
