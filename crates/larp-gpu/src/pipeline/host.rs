@@ -35,6 +35,12 @@ pub(crate) struct GraphicsState {
     samples: DXGI_SAMPLE_DESC,
 }
 
+// SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
+// `names`; after construction the state is only read.
+unsafe impl Send for GraphicsState {}
+// SAFETY: as above.
+unsafe impl Sync for GraphicsState {}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -232,6 +238,31 @@ impl GraphicsState {
             }
         }
         true
+    }
+
+    /// Installs input layout elements directly from owned semantic names and
+    /// `[semantic_index, format, input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`
+    /// records (matching `read(12, ...)` without an intermediate copy).
+    pub(crate) fn set_input_layout(
+        &mut self,
+        names: Vec<CString>,
+        fields: impl IntoIterator<Item = [u32; 6]>,
+    ) {
+        self.names = names;
+        self.inputs = self
+            .names
+            .iter()
+            .zip(fields)
+            .map(|(name, f)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: f[0],
+                Format: DXGI_FORMAT(crate::resource::pc_format(f[1]) as i32),
+                InputSlot: f[2],
+                AlignedByteOffset: f[3],
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
+                InstanceDataStepRate: f[5],
+            })
+            .collect();
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
