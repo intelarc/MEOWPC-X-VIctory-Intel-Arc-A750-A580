@@ -124,9 +124,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_barycentrics, host_doubles, host_is_intel, host_min_wave, host_uses_wave32, nan_guard_on,
-    set_host_barycentrics, set_host_doubles, set_host_intel, set_host_max_wave, set_host_min_wave,
-    wave_unpin_on,
+    host_barycentrics, host_doubles, host_is_intel, host_min_wave, host_uses_wave32,
+    intel_barrier_group_on, intel_size_uniform_on, nan_guard_on, set_host_barycentrics,
+    set_host_doubles, set_host_intel, set_host_max_wave, set_host_min_wave, wave_unpin_on,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -540,6 +540,7 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
+    lower::note_intel_program(c.raw);
     ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
@@ -637,8 +638,8 @@ fn emit_forms(
         // waves exchange there.
         // On Intel Arc, `Rule::WaveWide` / `Rule::WaveWideMade` on massive shaders with many
         // cross-half barriers hangs IGC >60-90s; let `6f225b64` take exact `without_skips(true)`
-        // (~23 barriers) and defer the others to barrier-free local waves so none hang world
-        // entry or drop into `warm-bad.txt`.
+        // (~23 barriers) and try exact barrier-free wave64->wave32 folding (`crate::fold`) for
+        // the others before falling back to local waves so none hang world entry.
         let skip_intel_wide = host_is_intel()
             && (by_hash::hash(c) == 0x6f22_5b64_1c5b_0708
                 || (!exact_only
@@ -655,6 +656,12 @@ fn emit_forms(
                             | 0x0903_8027_4598_5664
                             | 0xa893_b565_f109_94b2
                     )));
+        if crate::fold::enabled()
+            && crate::fold::fits_host_regs(native.vgprs)
+            && let Ok(shader) = folded(c, native)
+        {
+            return Ok(shader);
+        }
         let mut deep_heavy: Option<HostShader> = None;
         if !skip_intel_wide && by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
@@ -770,6 +777,11 @@ fn emit_forms(
         if let Some(shader) = deep_heavy {
             return Ok(shader);
         }
+        if crate::fold::last_resort()
+            && let Ok(shader) = folded(c, native)
+        {
+            return Ok(shader);
+        }
         // Last of all: the per-lane branches around the places still stopped taken as the
         // console takes them, by the whole wave at once ([`widen`]), at two group barriers per
         // such branch, for a program every other form left at 64 lanes. It comes after every
@@ -867,6 +879,92 @@ fn emit_forms(
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Translates a console wave64 compute program folded to 32-lane waves (`crate::fold`):
+/// two console lanes (`t`, `t+32`) per host lane, zero cross-half barriers.
+fn folded(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    let (f, _info) = crate::fold::fold(native)
+        .map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    let p = crate::spill::build(&f)?;
+    let exec_branches: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts
+                    .last()
+                    .is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let wide_exec = || match structure::structure_wide(&p, &exec_branches) {
+        Ok(st) => {
+            let more = fold_wide_branches(&p, &st);
+            if more.is_subset(&exec_branches) {
+                Ok(st)
+            } else {
+                let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                structure::structure_wide(&p, &all)
+            }
+        }
+        e => e,
+    };
+    let st = if widens_exec(native) {
+        wide_exec()
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec(),
+            Ok(st) => {
+                let wide = fold_wide_branches(&p, &st);
+                if wide.is_empty() {
+                    Ok(st)
+                } else {
+                    structure::structure_wide(&p, &wide)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &f)?;
+    let st = st?;
+    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+}
+
+fn fold_shares_lanes(i: &ir::Inst) -> bool {
+    let n = i.name();
+    n == "s_barrier"
+        || matches!(i.fields, crate::gfx10::Fields::Ds { .. })
+            && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+}
+
+fn fold_wide_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(fold_shares_lanes) {
+        return std::collections::HashSet::new();
+    }
+    (0..p.blocks.len())
+        .filter(|&b| st.wave_any.get(b).copied().flatten().is_some())
+        .collect()
+}
+
+fn widens_exec(native: &NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let code = native.patched_code();
+    let Ok(list) = crate::gfx10::decode(&code) else {
+        return false;
+    };
+    list.iter().any(|i| {
+        let Some(name) = i.name() else {
+            return false;
+        };
+        let Fields::Sop { dst, src, .. } = i.fields(true) else {
+            return false;
+        };
+        src.iter().any(|s| matches!(s, Operand::Const(193)))
+            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    })
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

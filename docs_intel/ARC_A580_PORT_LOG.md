@@ -326,8 +326,31 @@
 
 ---
 
+### Phase 2D — Intel IGC Compiler Optimizations, Wave64→Wave32 Folding & Intel XeSS 3 Frame Generation
+Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `v1.2.4+` `intel-arc` branch:
+1. **Intel IGC Shader Optimizations & Surgical LDS Fence Control (`crates/larp-shader/src/emit/{lower.rs,mod.rs}`, `lib.rs`, `crates/larp-gpu/src/shader_cache.rs`):**
+   - `LARP_INTEL_SIZE_UNIFORM` (default ON on Intel): bypasses the AMD `amdxc64` non-uniform `GetDimensions` handle workaround in `size_view_handle`, keeping uniform descriptor handles directly on Intel IGC.
+   - `LARP_INTEL_BARRIER_GROUP` (default ON on Intel): downgrades `s_barrier` UAV fence from global (`2`, `UAVFenceGlobal`) to thread-group (`4`, `UAVFenceThreadGroup`) when `!between_groups && !uav_written_before(p, b, i)`, avoiding unnecessary Xe-core L1 cache flushes.
+   - `LARP_INTEL_WAVE16` (opt-in: `all|1|<hash/name list>`, default OFF): emits `[WaveSize(16)]` on unpinned wave-agnostic compute shaders in `Lower::finish`.
+   - `LARP_INTEL_LDS_FENCE` (`auto|shadow|0`, default `auto`): `auto` preserves our exact `has_unbarriered_lds_rw` detector, `shadow` restricts intra-wave LDS fences to the 17 shadow-mask hashes, and `0` disables them for A/B testing.
+   - All 5 new switches registered in `larp_shader::SWITCHES` and hashed in `shader_cache.rs`.
+2. **Wave64 → Wave32 Folding (`crates/larp-shader/src/fold.rs`, `gfx10/{mod.rs,fields.rs}`, `ir.rs`, `emit/{mod.rs,lower.rs,by_hash.rs,intersect.rs,rayquery.rs,sites.rs}`):**
+   - Ported barrier-free Wave64→Wave32 2-lane-per-thread folding (`fold.rs`, registered in `larp_shader::sources()`), widened `Reg::V(u16)` / `MAX_VGPRS = 512` / `Operand::Vector { reg: u16, dwords: u8 }`, added `vgpr_base: (u16, u16)` and `every_lane` masking (`with_folded`).
+   - Kept opt-in (`LARP_WAVE_FOLDED=1`) plus automatic `last_resort()` fallback (live Arc A580 testing caught that forcing folding ahead of local waves on giant RT shaders like `12b0005a30bc18a9` hangs IGC >25 s).
+3. **Intel XeSS 3 Frame Generation (`libxess_fg.dll` ≥ 1.3 + `libxell.dll` ≥ 1.3, 2x/3x/4x):**
+   - Added [`crates/larp-gpu/src/xess/fg_abi.rs`](../crates/larp-gpu/src/xess/fg_abi.rs) (exact XeSS SDK 3.0.2 `#[repr(C)]` ABI + compile-time size/offset assertions) and [`crates/larp-gpu/src/xess/fg.rs`](../crates/larp-gpu/src/xess/fg.rs).
+   - Wired proxy swapchain creation (`host.rs::presenter`), pre-close `RV_ONLY_NOW` depth+MV tagging + left-handed camera matrices + XeLL markers (`host.rs` before `copy.close()` & after `Present`), resize/window-destroy hooks, `dlssfg::dispatched` / `ForStreamline` / `status()`, F9 HUD (`overlay/perf.rs`), `copystat.rs`, and `frame_generator = xess` (`5`) in `larp-game` & `larp-hle` settings (`LARP_XESS_FG`, `LARP_XELL_SLEEP`, `LARP_XESS_FG_FLAGS`).
+   - Standalone `xess::xell` automatically yields (`will_own_xell()`) when XeSS-FG owns the XeLL context; auto-activates proxy swapchain in passthrough mode on Intel Arc when `libxess_fg.dll` (≥ 1.3) + `libxell.dll` (≥ 1.3) are present so 2x/3x/4x can be toggled live in F10 without restarting.
+   - Staged `libxess_fg.dll` `1.3.1` alongside `libxess.dll` `2.0.2` and `libxell.dll` `1.3.2` in gitignored local `xess/`.
+- **Verification:**
+  - `cargo test --locked -p larp-shader --lib -- --skip ::gpu::` (`33 passed`) + `--test sources` (`1 passed`), `larp-gpu` (`398 passed`, 0 warnings), `larp-hle`, `larp-game` (`63 passed`), `larp-pipeline` (`3 passed`).
+  - `cargo build --release --locked -p larp`: clean (`0` `larp-gpu` / `larp-shader` warnings).
+  - Live Arc A580 `larp prebuild --compute-only --jobs 1 --igc-timeout 25` on all 17 key compute shaders (7 Sprint 2 + 10 `skip_intel_wide` / `3782be1`): `16/16` (`21.4 s`) + `12b0005a30bc18a9` (`7.5 s`), `failed=0`, `unwritten_blobs=0`; unaffected shaders retained cached PSO blobs via identical DXIL hashes.
+
+---
+
 ## Upcoming Backlog
 
-1. Re-warm updated compute/graphics blobs (`--prebuild-compute` / `--prebuild-fast`) and test live Arc A580 run after raising local `menu_style.ini` `stream_budget` (was `2000`, starving bridge/LOD streaming) and `settings.ini` `texture_detail` (was `2 levels down`).
-2. Verify whether prison blocky shadows & indoor volumetric rays are resolved by upstream `3782be1` + `0d2f75b`, or A/B test `LARP_ALIAS_SHARE=0` and `LARP_SKIP_REPLACE=d3e5b737ea7cc150,2f03a2df10503cef`.
-3. Optional Sprint 3 hand-written `Wave=NONE` HLSL replacements for IGC-heavy shadow/GI passes (`bc76c37f` `CS_GenerateShadowMasks`, `12b0005a` `_Raytraced`, `b2711644` `CS_Gather`) to get exact 64-lane quality with fast SIMD16 compile & runtime.
+1. Run `--prebuild-compute` (~15 s) to pre-warm only the compute shaders whose DXIL changed from `LARP_INTEL_SIZE_UNIFORM` / `LARP_INTEL_BARRIER_GROUP`, then live-test gameplay with XeSS-SR + XeSS-FG (`2x`/`3x`/`4x`) in F10.
+2. Verify whether prison blocky shadows & indoor volumetric rays are resolved by upstream `3782be1` + `0d2f75b`, and check streaming speed after raising `stream_budget = 3000` / `texture_detail = 1 level down`.
+3. Optional A/B test of `LARP_INTEL_WAVE16=all` and `LARP_INTEL_LDS_FENCE=shadow` on live open-world FPS/visuals.

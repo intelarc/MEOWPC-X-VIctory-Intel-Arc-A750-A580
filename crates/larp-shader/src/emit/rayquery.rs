@@ -75,7 +75,7 @@ impl<'a> Lower<'a> {
             Kind::Init => {
                 let zero = self.s.m.i32(0);
                 for k in 0..SPARES {
-                    self.write_placed(inst, Reg::V(s.spare + k), zero, None);
+                    self.write_placed(inst, Reg::V(u16::from(s.spare + k)), zero, None);
                 }
                 Ok(())
             }
@@ -84,7 +84,7 @@ impl<'a> Lower<'a> {
                 let q = self.ray_query(inst, s, site, guard)?;
                 for &(reg, meaning) in site.outputs {
                     let v = self.output(inst, reg, meaning, q.hit, q.t)?;
-                    self.write_placed(inst, Reg::V(reg), v, guard);
+                    self.write_placed(inst, Reg::V(u16::from(reg)), v, guard);
                 }
                 Ok(())
             }
@@ -104,7 +104,7 @@ impl<'a> Lower<'a> {
             Meaning::Hit => self.s.m.select(self.cur, hit, one, zero),
             Meaning::Zero => zero,
             Meaning::CommittedTOrEntry => {
-                let entry = inst.read(Reg::V(reg)).ok_or("an unread committed-t output")?;
+                let entry = inst.read(Reg::V(u16::from(reg))).ok_or("an unread committed-t output")?;
                 let entry = self.i32_of(entry)?;
                 let t = t.ok_or("a committed-t output without the query's t")?;
                 let t = self.as_int(t);
@@ -173,13 +173,13 @@ impl<'a> Lower<'a> {
         let handle = self.s.rtas_handle(SLOT_RTAS + k as u8);
         let mut bits = Vec::with_capacity(8);
         for &r in &site.ray {
-            let v = inst.read(Reg::V(r)).ok_or("an unread ray register")?;
+            let v = inst.read(Reg::V(u16::from(r))).ok_or("an unread ray register")?;
             bits.push(self.i32_of(v)?);
         }
         let tmin_bits = match site.tmin {
             Tmin::Const(f) => self.s.m.i32(f.to_bits()),
             Tmin::Reg { reg, .. } => {
-                let v = inst.read(Reg::V(reg)).ok_or("an unread t min register")?;
+                let v = inst.read(Reg::V(u16::from(reg))).ok_or("an unread t min register")?;
                 self.i32_of(v)?
             }
         };
@@ -360,7 +360,7 @@ impl<'a> Lower<'a> {
                 Meaning::Zero => zero,
                 Meaning::CommittedTOrEntry => return Err("a candidate register the query cannot give"),
             };
-            regs.push(Reg::V(reg));
+            regs.push(Reg::V(u16::from(reg)));
             values.push((v, zero));
         }
         for (reg, v) in s.candidate_fields().into_iter().zip(self.query_fields(c, rq, false)) {
@@ -381,7 +381,7 @@ impl<'a> Lower<'a> {
         let (rq, _, _) = self.open_query(s)?;
         let void = self.s.t.void;
         let guard = self.guard(b, i)?;
-        let d = inst.read(Reg::V(body.decision)).ok_or("an unread decision register")?;
+        let d = inst.read(Reg::V(u16::from(body.decision))).ok_or("an unread decision register")?;
         let d = self.i32_of(d)?;
         let c = self.cur;
         let (p, value) = match body.commit {
@@ -443,7 +443,7 @@ impl<'a> Lower<'a> {
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
             let at_e = |l: &mut Self| -> Result<V, Why> {
-                let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
+                let v = inst.read(Reg::V(u16::from(reg))).ok_or("an unread output register")?;
                 l.i32_of(v)
             };
             let v = match meaning {
@@ -464,7 +464,7 @@ impl<'a> Lower<'a> {
                 }
                 Meaning::T => return Err("an output the committed hit cannot give"),
             };
-            regs.push(Reg::V(reg));
+            regs.push(Reg::V(u16::from(reg)));
             vals.push(v);
         }
         regs.extend(s.committed_fields());

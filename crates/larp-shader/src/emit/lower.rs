@@ -562,6 +562,8 @@ struct Lower<'a> {
     tail: Vec<Option<usize>>,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
+    /// Program contains cross-group UAV atomics or cache invalidations (`intel_barrier_group_on`).
+    between_groups: bool,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -621,6 +623,8 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -1226,6 +1230,8 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
 thread_local! {
     /// [`with_split_joins`].
     static SPLIT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`with_folded`].
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with a descriptor joined where lanes that took a per-lane branch meet again made
@@ -1470,7 +1476,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
                 if sections[b].iter().any(|(s, sec)| i > *s && i < sec.end) {
                     continue;
                 }
-                let made_at = |reg: u8, sites: &HashMap<Value, Vec<(usize, usize)>>, covers: &dyn Fn(&[(usize, usize)], (usize, usize)) -> bool| {
+                let made_at = |reg: u16, sites: &HashMap<Value, Vec<(usize, usize)>>, covers: &dyn Fn(&[(usize, usize)], (usize, usize)) -> bool| {
                     inst.read(Reg::V(reg)).is_some_and(|y| sites.get(&y).is_some_and(|s| covers(s, (b, i))))
                 };
                 if name == "v_readfirstlane_b32" {
@@ -1512,7 +1518,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
                             && matches!(soffset, Operand::Scalar { .. } | Operand::Const(_))
                             && match *addr {
                                 Operand::Vector { reg, dwords } if *offen || *idxen => {
-                                    (0..dwords).all(|k| made_at(reg + k, &sites, &covers))
+                                    (0..u16::from(dwords)).all(|k| made_at(reg + k, &sites, &covers))
                                 }
                                 _ => true,
                             }
@@ -1520,7 +1526,7 @@ fn scalar_made(p: &Program, st: &Structured, all: &[bool], per_lane: &[Value]) -
                     Fields::Image { addr, .. } => {
                         matches!(name, "image_load" | "image_load_mip")
                             && addr.iter().all(|op| match *op {
-                                Operand::Vector { reg, dwords } => (0..dwords).all(|k| made_at(reg + k, &sites, &covers)),
+                                Operand::Vector { reg, dwords } => (0..u16::from(dwords)).all(|k| made_at(reg + k, &sites, &covers)),
                                 _ => false,
                             })
                     }
@@ -2653,6 +2659,158 @@ pub fn wave_unpin_on() -> bool {
     explicit.unwrap_or_else(|| host_is_intel() && (8..32).contains(&host_min_wave()))
 }
 
+/// On Intel Arc, skip the AMD `amdxc64` non-uniform `GetDimensions` handle workaround
+/// (`LARP_INTEL_SIZE_UNIFORM=0|1`, default ON on Intel). A non-uniform handle forces IGC
+/// to emit per-lane waterfall loops and per-lane scalar-load bounds checks.
+pub fn intel_size_uniform_on() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *ENV.get_or_init(|| {
+        std::env::var("LARP_INTEL_SIZE_UNIFORM").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(false),
+                "1" | "on" | "true" | "yes" => Some(true),
+                _ => None,
+            }
+        })
+    });
+    explicit.unwrap_or_else(host_is_intel)
+}
+
+/// On Intel Arc, downgrade `s_barrier` UAV fence from global (`2`, flushes Xe-core L1)
+/// to thread-group (`4`) when no UAV write can precede the barrier and the shader has no
+/// cross-group atomics or cache invalidations (`LARP_INTEL_BARRIER_GROUP=0|1`, default ON on Intel).
+pub fn intel_barrier_group_on() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *ENV.get_or_init(|| {
+        std::env::var("LARP_INTEL_BARRIER_GROUP").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(false),
+                "1" | "on" | "true" | "yes" => Some(true),
+                _ => None,
+            }
+        })
+    });
+    explicit.unwrap_or_else(host_is_intel)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsFenceMode {
+    Auto,
+    ShadowOnly,
+    Off,
+}
+
+fn intel_lds_fence_mode() -> LdsFenceMode {
+    static MODE: std::sync::OnceLock<LdsFenceMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_INTEL_LDS_FENCE").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no") => LdsFenceMode::Off,
+        Some("shadow") => LdsFenceMode::ShadowOnly,
+        _ => LdsFenceMode::Auto,
+    })
+}
+
+const INTEL_SHADOW_LDS_FENCE_HASHES: [&str; 17] = [
+    "0a5ecfee6b79e13b",
+    "5cf00dc39042edaf",
+    "559d9f0184e15fe3",
+    "12b0005a30bc18a9",
+    "2889c21328c69e58",
+    "888af37a584acf98",
+    "bc76c37f9fa3672b",
+    "eb9a057a81d18c42",
+    "208e39fafbdf639d",
+    "47608b6c13152cd1",
+    "b53dd5baea7ac7da",
+    "e6ac855a4cddb16d",
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "4e816e1ef600ddcf",
+];
+
+thread_local! {
+    static WAVE16_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SHADOW_LDS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn note_intel_program(container: &[u8]) {
+    static WAVE16_ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let w16_asked = WAVE16_ENV.get_or_init(|| {
+        std::env::var("LARP_INTEL_WAVE16")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+    });
+    let need_hash = (host_is_intel() && w16_asked.is_some())
+        || intel_lds_fence_mode() == LdsFenceMode::ShadowOnly;
+    if !need_hash {
+        WAVE16_HERE.set(false);
+        SHADOW_LDS_HERE.set(false);
+        return;
+    }
+    let hex = blake3::hash(container).to_hex();
+    let short = &hex[..16];
+    let w16 = host_is_intel()
+        && match w16_asked.as_deref() {
+            None => false,
+            Some("1" | "all") => true,
+            Some(list) => list
+                .split([',', ' ', ';'])
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .any(|t| {
+                    if t.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        short.starts_with(&t.to_ascii_lowercase())
+                    } else {
+                        container.windows(t.len()).any(|w| w == t.as_bytes())
+                    }
+                }),
+        };
+    WAVE16_HERE.set(w16);
+    SHADOW_LDS_HERE.set(
+        intel_lds_fence_mode() == LdsFenceMode::ShadowOnly
+            && INTEL_SHADOW_LDS_FENCE_HASHES.iter().any(|h| short.starts_with(h)),
+    );
+}
+
+fn wave16_here() -> bool {
+    WAVE16_HERE.get()
+}
+
+fn writes_uav_inst(i: &Inst) -> bool {
+    match i.fields {
+        Fields::Image { .. } | Fields::Buffer { .. } => i.name().contains("store") || i.name().contains("atomic"),
+        Fields::Flat { .. } => i.name().starts_with("global_") && !i.name().starts_with("global_load_"),
+        _ => false,
+    }
+}
+
+fn between_groups_inst(i: &Inst) -> bool {
+    let name = i.name();
+    let atomic =
+        matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }) && name.contains("atomic");
+    atomic || name.contains("_inv") || name.contains("wbinv") || name.starts_with("s_dcache") || name.contains("_wb")
+}
+
+fn uav_written_before(p: &Program, b: usize, i: usize) -> bool {
+    if p.blocks[b].insts[..i].iter().any(writes_uav_inst) {
+        return true;
+    }
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack: Vec<usize> = p.blocks[b].preds.clone();
+    while let Some(q) = stack.pop() {
+        if std::mem::replace(&mut seen[q], true) {
+            continue;
+        }
+        if p.blocks[q].insts.iter().any(writes_uav_inst) {
+            return true;
+        }
+        stack.extend(p.blocks[q].preds.iter().copied());
+    }
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LdsFenceState {
     Entry,
@@ -2742,6 +2900,13 @@ pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
     let was = MADE.replace(true);
     let r = f();
     MADE.set(was);
+    r
+}
+
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLDED.replace(true);
+    let r = f();
+    FOLDED.set(was);
     r
 }
 
@@ -3462,7 +3627,14 @@ impl<'a> Lower<'a> {
         let intra_wave_lds = !split_lds
             && split_lds_plan.is_none()
             && program_lds_dwords > 0
-            && has_unbarriered_lds_rw(p, x.st, &no_barrier);
+            && match intel_lds_fence_mode() {
+                LdsFenceMode::Off => false,
+                LdsFenceMode::ShadowOnly => SHADOW_LDS_HERE.get() && has_unbarriered_lds_rw(p, x.st, &no_barrier),
+                LdsFenceMode::Auto => has_unbarriered_lds_rw(p, x.st, &no_barrier),
+            };
+        let between_groups = fixed.writes_uavs
+            && intel_barrier_group_on()
+            && p.blocks.iter().flat_map(|b| &b.insts).any(between_groups_inst);
         Lower {
             s,
             x,
@@ -3506,6 +3678,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
+            between_groups,
             src0: None,
             console_lanes,
             split_lds,
@@ -3539,6 +3712,7 @@ impl<'a> Lower<'a> {
             non_program_lds: HashSet::new(),
             split_lds_barriers: Vec::new(),
             zext_guard: HashMap::new(),
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             clane: None,
             pair: None,
             halves,
@@ -3771,7 +3945,7 @@ impl<'a> Lower<'a> {
                         .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left)
                 }
             };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -4857,6 +5031,9 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        if self.s.wave_size.is_none() && self.x.native.stage == HwStage::Cs && wave16_here() {
+            self.s.wave_size = Some(16);
+        }
         let wave_size = self.s.wave_size;
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
@@ -5605,7 +5782,7 @@ impl<'a> Lower<'a> {
             return Err("a global address not in VGPRs");
         };
         let word = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a global address")?;
             l.i32_of(v)
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
@@ -5629,7 +5806,7 @@ impl<'a> Lower<'a> {
             };
             let words = self.memory_load(lo, hi, guard, n);
             for (k, x) in (0..n).zip(words) {
-                self.write(inst, Reg::V(reg + k), x, guard);
+                self.write(inst, Reg::V(reg + u16::from(k)), x, guard);
             }
             return Ok(());
         }
@@ -5819,7 +5996,8 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = (self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b)))
+            || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole && !(self.local && self.local_any) {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
@@ -5953,15 +6131,18 @@ impl<'a> Lower<'a> {
                 let x = self.src0.expect("checked");
                 self.as_float(x)
             }
-            Operand::Vector { reg, .. } | Operand::Scalar { code: reg, .. }
-                if !matches!(op, Operand::Scalar { code: NULL, .. }) =>
-            {
-                let r = if matches!(op, Operand::Vector { .. }) {
-                    Reg::V(reg)
-                } else {
-                    Reg::S(reg)
-                };
-                let val = inst.read(r).ok_or("an unread operand")?;
+            Operand::Vector { reg, .. } => {
+                let val = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
+                match self.floats.get(&val) {
+                    Some(&f) => f,
+                    None => {
+                        let x = self.i32_of(val)?;
+                        self.as_float(x)
+                    }
+                }
+            }
+            Operand::Scalar { code, .. } if code != NULL => {
+                let val = inst.read(Reg::S(code)).ok_or("an unread operand")?;
                 match self.floats.get(&val) {
                     Some(&f) => f,
                     None => {
@@ -8062,7 +8243,7 @@ impl<'a> Lower<'a> {
                             st.guards[b][i].is_none()
                                 && inst.writes.iter().any(|w| w.0 == Reg::V(vr))
                                 && !v.src.iter().any(|op| {
-                                    matches!(*op, Operand::Vector { reg, dwords } if vr >= reg && vr < reg.saturating_add(dwords))
+                                    matches!(*op, Operand::Vector { reg, dwords } if vr >= reg && vr < reg.saturating_add(u16::from(dwords)))
                                 })
                         };
                         let reads_or = inst
@@ -8872,7 +9053,7 @@ impl<'a> Lower<'a> {
         };
         (0..n)
             .map(|k| {
-                let v = inst.read(Reg::V(reg + k)).ok_or("an unread operand")?;
+                let v = inst.read(Reg::V(reg + u16::from(k))).ok_or("an unread operand")?;
                 self.i32_of(v)
             })
             .collect()
@@ -9565,7 +9746,12 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let group_only = self.writes_uavs
+                    && intel_barrier_group_on()
+                    && !self.between_groups
+                    && !uav_written_before(self.x.p, b, i);
+                let uav = if group_only { 4 } else { 2 };
+                let mode = if self.writes_uavs { 1 | uav | 8 } else { 1 | 8 };
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -9644,7 +9830,7 @@ impl<'a> Lower<'a> {
     /// EXEC, which hold exactly those operands, and keeps its value in the others.
     fn make(&mut self, inst: &'a Inst, b: usize, i: usize) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let operands: Vec<u8> = match &inst.fields {
+        let operands: Vec<u16> = match &inst.fields {
             Fields::Valu(v) => v
                 .src
                 .iter()
@@ -9654,12 +9840,12 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             Fields::Buffer { addr: Operand::Vector { reg, dwords }, offen, idxen, .. } if *offen || *idxen => {
-                (*reg..*reg + *dwords).collect()
+                (*reg..*reg + u16::from(*dwords)).collect()
             }
             Fields::Image { addr, .. } => addr
                 .iter()
                 .flat_map(|op| match *op {
-                    Operand::Vector { reg, dwords } => reg..reg + dwords,
+                    Operand::Vector { reg, dwords } => reg..reg + u16::from(dwords),
                     _ => 0..0,
                 })
                 .collect(),
@@ -11345,7 +11531,7 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
         buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+        if !buffer || self.x.res.waterfall.loads.contains(&site) || intel_size_uniform_on() {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
@@ -12600,7 +12786,7 @@ impl<'a> Lower<'a> {
                 let indexed_src = name != "v_movreld_b32";
                 let value = if indexed_src {
                     let mut regs = Vec::new();
-                    for k in 0..=255u8.saturating_sub(sreg) {
+                    for k in 0..=crate::ir::MAX_VGPRS.saturating_sub(1).saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
                             break;
                         };
@@ -12613,7 +12799,7 @@ impl<'a> Lower<'a> {
                 if name == "v_movrels_b32" {
                     return int(self, value);
                 }
-                for k in 0..=255u8.saturating_sub(dreg) {
+                for k in 0..=crate::ir::MAX_VGPRS.saturating_sub(1).saturating_sub(dreg) {
                     let Some(_) = inst.write(Reg::V(dreg + k)) else {
                         break;
                     };
@@ -14985,7 +15171,7 @@ impl<'a> Lower<'a> {
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
     /// results keep the register's high half (GFX10).
-    fn low_half(&mut self, inst: &Inst, reg: u8, x: V) -> V {
+    fn low_half(&mut self, inst: &Inst, reg: u16, x: V) -> V {
         let c = self.cur;
         let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
             Some(Ok(o)) => o,
@@ -15042,7 +15228,7 @@ impl<'a> Lower<'a> {
         let mut regs = Vec::new();
         for a in addr {
             if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
+                regs.extend((0..u16::from(dwords)).map(|k| reg + k));
             }
         }
         // Full 32-bit address VGPR at `reg_idx` (offset, bias, z-compare).
@@ -15198,7 +15384,7 @@ impl<'a> Lower<'a> {
             for k in 0..4u8 {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
-                let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
+                let v = inst.read(Reg::V(reg + u16::from(r))).ok_or("image store data")?;
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
@@ -15279,7 +15465,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -15417,7 +15603,7 @@ impl<'a> Lower<'a> {
                         &[h, sh, cs[0], cs[1], cs[2], clamped],
                     );
                     let x = self.as_int(lod);
-                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    self.write(inst, Reg::V(reg + k as u16), x, guard);
                 }
                 return Ok(());
             }
@@ -15799,7 +15985,7 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -15837,7 +16023,7 @@ impl<'a> Lower<'a> {
         let mut seen = HashSet::new();
         let mut work = Vec::new();
         for k in 0..count {
-            if let Some(v) = inst.write(Reg::V(reg + k))
+            if let Some(v) = inst.write(Reg::V(reg + u16::from(k)))
                 && seen.insert(v)
             {
                 work.push(v);
@@ -16017,7 +16203,7 @@ impl<'a> Lower<'a> {
             return Err("a buffer address");
         };
         let vaddr = |l: &mut Self, k: u8| -> Result<V, Why> {
-            let v = inst.read(Reg::V(areg + k)).ok_or("a buffer address")?;
+            let v = inst.read(Reg::V(areg + u16::from(k))).ok_or("a buffer address")?;
             l.i32_of(v)
         };
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
@@ -16123,7 +16309,7 @@ impl<'a> Lower<'a> {
                     Some((_, at)) => self.constants_dword(h, at, a),
                     None => self.cbuffer_dword(h, a),
                 };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -16417,7 +16603,7 @@ impl<'a> Lower<'a> {
                 return Err("a buffer result");
             };
             for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+                self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());
         }
@@ -16506,14 +16692,14 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                self.write(inst, Reg::V(reg + k as u16), x.expect("a channel"), guard);
             }
             return Ok(());
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
             let x = if scalar_uint || halves { x } else { self.as_int(x) };
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            self.write(inst, Reg::V(reg + k as u16), x, guard);
         }
         Ok(())
     }
@@ -17389,7 +17575,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 fn operand_has_reg(op: Operand, r: Reg) -> bool {
     match (op, r) {
         (Operand::Vector { reg, dwords }, Reg::V(v)) => {
-            v >= reg && v < reg.saturating_add(dwords)
+            v >= reg && v < reg.saturating_add(u16::from(dwords))
         }
         (Operand::Scalar { code, dwords }, Reg::S(s)) => {
             s >= code && s < code.saturating_add(dwords)

@@ -309,7 +309,7 @@ fn register_dll_directory(dir: &Path) {
     seen.push(norm);
 }
 
-fn load_xess_dll(dll_name: &str) -> Option<(HMODULE, PathBuf)> {
+pub(super) fn load_xess_dll(dll_name: &str) -> Option<(HMODULE, PathBuf)> {
     const SEARCH_FLAGS: u32 = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
     for dir in discover_xess_dirs() {
         let candidate = dir.join(dll_name);
@@ -347,7 +347,7 @@ fn load_xess_dll(dll_name: &str) -> Option<(HMODULE, PathBuf)> {
     None
 }
 
-unsafe fn proc_addr<T>(module: HMODULE, symbol: &'static CStr) -> Option<T> {
+pub(super) unsafe fn proc_addr<T>(module: HMODULE, symbol: &'static CStr) -> Option<T> {
     // SAFETY: live module and valid C symbol string; `T` is a pointer-sized fn pointer.
     let raw = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) }?;
     Some(unsafe { std::mem::transmute_copy::<_, T>(&raw) })

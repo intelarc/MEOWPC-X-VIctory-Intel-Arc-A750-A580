@@ -16985,10 +16985,12 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::xess::fg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
+            crate::xess::fg::window_destroyed();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -17005,6 +17007,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::xess::fg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -17033,10 +17036,16 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; larp's own stays out.
+        // Streamline (`crate::slfg`) and Intel XeSS-FG (`crate::xess::fg`) own
+        // proxy swap chains and generate at our present; larp's pacer stays out.
         let streamline = crate::slfg::live();
+        let xess_fg = crate::xess::fg::live();
+        let xess_fg_selected = xess_fg && crate::xess::fg::selected();
+        if xess_fg && !xess_fg_selected {
+            crate::xess::fg::disable();
+        }
         if !streamline
+            && !xess_fg_selected
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -17130,6 +17139,9 @@ impl Host {
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
+            if xess_fg {
+                crate::xess::fg::before_present(copy);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -17167,6 +17179,8 @@ impl Host {
                 );
                 if streamline {
                     crate::slfg::after_present();
+                } else if xess_fg {
+                    crate::xess::fg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -17266,9 +17280,18 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => match crate::xess::fg::swap_chain(
+                    &factory,
+                    &self.device,
+                    &self.queues[crate::queues::GRAPHICS],
+                    hwnd,
+                    &desc,
+                ) {
+                    Some(swap_chain) => swap_chain,
+                    None => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                },
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen

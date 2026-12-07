@@ -180,8 +180,13 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 XeSS-FG (proxy swapchain), 0 the default.
+pub(crate) const GENERATOR_XESS: u32 = 5;
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn asked_generator() -> u32 {
+    ASKED_GENERATOR.load(Relaxed)
+}
 
 /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
 /// each generates to one of the title's, or why it is not there.
@@ -266,7 +271,7 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
@@ -281,6 +286,9 @@ pub fn status() -> String {
         return String::new();
     }
     if let Some(said) = crate::slfg::status() {
+        return said;
+    }
+    if let Some(said) = crate::xess::fg::status() {
         return said;
     }
     let (generator, most) = match offered() {
@@ -408,6 +416,7 @@ pub fn prepare() -> Vec<String> {
             Err(why) => format!("frame generation by {name} not there: {why}"),
         });
     }
+    lines.push(crate::xess::fg::prepare_line());
     let ((generator, start), asked) = (wanted(), asked());
     let name = generator.name();
     lines.push(format!(
@@ -891,8 +900,11 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline (`crate::slfg`) and XeSS-FG (`crate::xess::fg`) tag the same copies.
+    if generated_each() == 0
+        && !(crate::slfg::live() && asked() != 0)
+        && !(crate::xess::fg::active_for_inputs() && asked() != 0)
+    {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -2607,6 +2619,34 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
+    pub(crate) fn view_axes(&self) -> Option<[[f32; 3]; 4]> {
+        self.camera.then(|| self.view.axes())
+    }
+
+    pub(crate) fn projection_params(&self) -> (f32, f32, f32, f32) {
+        (self.view.near, self.view.far, self.view.fov, self.view.aspect)
+    }
+
+    pub(crate) fn jitter(&self) -> [f32; 2] {
+        self.jitter
+    }
+
+    pub(crate) fn vectors_scale(&self) -> [f32; 2] {
+        self.vectors_scale
+    }
+
+    pub(crate) fn reset(&self) -> bool {
+        self.reset
+    }
+
+    pub(crate) fn depth_inverted(&self) -> bool {
+        self.depth_inverted
+    }
+
+    pub(crate) fn vectors_jittered(&self) -> bool {
+        self.vectors_jittered
+    }
+
     /// Streamline's common constants of the frame. As Darner gives them
     /// (which shows generated frames under Proton): the jitter in render
     /// pixels as the title's upscaler takes it, and the motion vector scale

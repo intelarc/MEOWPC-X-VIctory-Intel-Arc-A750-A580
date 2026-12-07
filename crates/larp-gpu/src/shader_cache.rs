@@ -81,6 +81,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_barycentrics()),
             u8::from(larp_shader::emit::host_doubles()),
             u8::from(larp_shader::emit::nan_guard_on()),
+            u8::from(larp_shader::emit::intel_size_uniform_on()),
+            u8::from(larp_shader::emit::intel_barrier_group_on()),
         ]);
         hash.update(&larp_shader::emit::host_min_wave().to_le_bytes());
         // So are the switches a translation reads: without them here a

@@ -49,7 +49,7 @@ fn configured_min_interval_us() -> u32 {
 }
 
 fn runtime() -> Option<&'static Mutex<XeLLRuntime>> {
-    if !super::xell_enabled() {
+    if !super::xell_enabled() || super::fg::will_own_xell() {
         return None;
     }
     RUNTIME
