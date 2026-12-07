@@ -646,6 +646,7 @@ fn emit_forms(
                     && matches!(
                         by_hash::hash(c),
                         0x0a5e_cfee_6b79_e13b
+                            | 0xa53a_7977_fe76_2268
                             | 0xb795_3a05_b189_dfc1
                             | 0xbe14_e72d_8636_2031
                             | 0xbc76_c37f_9fa3_672b
