@@ -383,8 +383,6 @@
         "setting.texture_distance_all.label": "Distanza texture, tutte",
         "setting.texture_distance_buildings.about": "Scala di distanza del dettaglio delle texture, edifici.",
         "setting.texture_distance_buildings.label": "Distanza texture, edifici",
-        "setting.texture_distance_all.about": "Scala di distanza del dettaglio delle texture, tutte le texture.",
-        "setting.texture_distance_all.label": "Distanza texture, tutte",
         "setting.texture_distance_hd_models.about": "Scala di distanza del dettaglio delle texture, modelli ad alto dettaglio.",
         "setting.texture_distance_hd_models.label": "Distanza texture, modelli HD",
         "setting.texture_distance_distant.about": "Scala di distanza del dettaglio delle texture, modelli lontani.",
