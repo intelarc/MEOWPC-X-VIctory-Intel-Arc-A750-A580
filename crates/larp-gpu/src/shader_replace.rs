@@ -239,7 +239,27 @@ pub fn open() -> Result<(), String> {
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
 fn switched_off() -> bool {
-    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
+}
+
+/// Whether a `LARP_SHADER_REPLACE` value is an off value: `0`, `off` or
+/// `none`, in any case, the spaces around it left out. (`OFF` was taken
+/// for a folder of that name, and `larp run` stopped at the start.)
+fn off_value(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// The folder a `LARP_SHADER_REPLACE` value names, the spaces around it
+/// left out: a cmd line's `set X=<folder> && ...` keeps the one before
+/// `&&`, no Windows name ends in a space, and the folder with it could not
+/// be read, which stopped `larp run` at the start. Spaces alone name none
+/// (the default folders are looked for, as when it is unset).
+fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    match value.to_str() {
+        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
+        None => Some(PathBuf::from(value)),
+    }
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -259,8 +279,8 @@ pub(super) fn missing_wide_variants() -> usize {
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
+        return Ok(dir);
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
@@ -1123,5 +1143,32 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::{named_folder, off_value};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_off_values_are_read_whatever_their_case_and_spaces() {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+            assert!(off_value(v), "{v:?} turns the replacements off");
+        }
+        for v in ["1", r"D:\shaders", "offline"] {
+            assert!(!off_value(v), "{v:?} is not an off value");
+        }
+    }
+
+    #[test]
+    fn a_named_folder_is_taken_without_the_spaces_around_it() {
+        // `set LARP_SHADER_REPLACE=D:\x && larp ...` in cmd keeps the space
+        // before `&&`; Windows names never end in a space.
+        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
+        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
+        // Only spaces: as if unset, the default folders are looked for.
+        assert_eq!(named_folder(OsStr::new("  ")), None);
     }
 }
