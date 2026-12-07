@@ -395,14 +395,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_yaw_left",
         aliases: &[],
         label: "Aircraft: yaw left (X)",
-        about: "Pilot seat only: yaw / rudder left (sends X, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
+        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_right",
         aliases: &[],
         label: "Aircraft: yaw right (B)",
-        about: "Pilot seat only: yaw / rudder right (sends B, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
+        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
         default_text: "none",
     },
     ControlMeta {
@@ -437,7 +437,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_fire",
         aliases: &[],
         label: "Aircraft: fire (RB)",
-        about: "Pilot seat only: fire the aircraft's weapons (sends RB, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
+        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
         default_text: "none",
     },
     ControlMeta {
@@ -1598,12 +1598,12 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("radio_wheel", "Q"),
     ("headlights", "H"),
     // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
-    // on the mouse's side buttons, and GTA V PC's flight keys (pilot seat only).
+    // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "MOUSE5"),
-    // GTA VI's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
+    // The game's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
     // Q / E yaw, Space fire; LMB / RMB stay the throttle triggers), plus the
-    // numpad as GTA V PC has it (NumLock on). No key is bound twice.
+    // numpad as classic PC games have it (NumLock on). No key is bound twice.
     ("flight_throttle_up", "NUMADD"),
     ("flight_throttle_down", "NUMSUBTRACT"),
     ("flight_yaw_left", "Q, NUM7"),
@@ -2549,7 +2549,7 @@ const DEFAULT_DRAG_RANGE: f32 = 400.0;
 static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
 /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
-/// instead of turning the camera, as GTA V's "mouse control for flying".
+/// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
 /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
@@ -2617,7 +2617,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
     eval_buttons(&free, keys, mb_free, false, false, direct_active)
 }
 
-/// The pilot's-seat keys on the pad GTA VI's aircraft read (RT / LT throttle
+/// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
 /// keys still move the left stick; LMB / RMB stay RT / LT.
@@ -2641,7 +2641,7 @@ fn apply_flight_overrides(
     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
     *right_trigger = right_trigger.max(held(&f.throttle_up));
     *left_trigger = left_trigger.max(held(&f.throttle_down));
-    // GTA VI's aircraft scheme (as documented in upstream PRs #482 and #794):
+    // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
     // yaw left / right are X / B, fire is RB, the landing gear is L3.
     if held(&f.yaw_left) > 0.0 {
         *buttons |= X;
