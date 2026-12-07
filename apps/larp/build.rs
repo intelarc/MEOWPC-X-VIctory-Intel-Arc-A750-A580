@@ -204,40 +204,31 @@ fn replacements() {
     }
     if !jobs.is_empty() {
         let compiler = dxc();
-        // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
-        // serialized so peak compiler RAM never stacks across parallel workers (#249).
-        const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
-        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
-            .into_iter()
-            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-        for (from, to, profile, heap_size, opt_flag) in serial_jobs {
-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
-                failed.push(e);
-            }
-        }
-        if !parallel_jobs_list.is_empty() {
-            let workers = parallel_jobs().min(parallel_jobs_list.len());
-            let next = AtomicUsize::new(0);
-            let compile_failed = Mutex::new(Vec::new());
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
-                                break;
-                            };
-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
-                                compile_failed.lock().unwrap().push((index, e));
-                            }
+        // Every job runs in the pool: dxc stays near 260 MB even on the 3 MiB
+        // sources, so large ones need no serial pass. Largest first, so the
+        // longest compiles never start last and run alone.
+        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
+        let workers = parallel_jobs().min(jobs.len());
+        let next = AtomicUsize::new(0);
+        let compile_failed = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                            break;
+                        };
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                            compile_failed.lock().unwrap().push((index, e));
                         }
-                    });
-                }
-            });
-            let mut compile_failed = compile_failed.into_inner().unwrap();
-            compile_failed.sort_by_key(|(index, _)| *index);
-            failed.extend(compile_failed.into_iter().map(|(_, e)| e));
-        }
+                    }
+                });
+            }
+        });
+        let mut compile_failed = compile_failed.into_inner().unwrap();
+        compile_failed.sort_by_key(|(index, _)| *index);
+        failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
