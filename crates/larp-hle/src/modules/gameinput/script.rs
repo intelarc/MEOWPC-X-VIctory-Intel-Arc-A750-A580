@@ -153,9 +153,10 @@ fn what(words: &[&str]) -> Result<What, String> {
 }
 
 /// The steps of a script, or the first bad line (from 1) and what is wrong.
+/// A UTF-8 byte order mark before the first line is skipped.
 fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
     let mut steps = Vec::new();
-    for (i, line) in text.lines().enumerate() {
+    for (i, line) in text.trim_start_matches('\u{FEFF}').lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default();
         let words: Vec<&str> = line.split_whitespace().collect();
         let Some((first, rest)) = words.split_first() else {
@@ -165,6 +166,25 @@ fn parse(text: &str) -> Result<Vec<Step>, (usize, String)> {
         steps.push(step.map_err(|e| (i + 1, e))?);
     }
     Ok(steps)
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::{What, When, X, parse};
+    use std::time::Duration;
+
+    /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
+    /// with a byte order mark; the first step is still read.
+    #[test]
+    fn a_byte_order_mark_does_not_refuse_the_script() {
+        let steps = parse("\u{FEFF}1s press X\r\nf10 down X\r\n").expect("the script is read");
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
+        assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
+        assert_eq!(steps[1].when, When::Frame(10));
+        // A bad line is still named by its number.
+        assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
+    }
 }
 
 /// The host's input with the script's pad on host slot 0.
