@@ -27,6 +27,14 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
+/// A `key = value` line's inline comment, from its `;` or `#` on (what
+/// [`entry`] leaves out of the value), trailing spaces left out.
+fn inline_comment(line: &str) -> Option<&str> {
+    let (_, value) = line.split_once('=')?;
+    let at = value.find([';', '#'])?;
+    Some(value[at..].trim_end())
+}
+
 /// The section a page's options are in.
 pub(super) fn section(page: Page) -> &'static str {
     match page {
@@ -40,7 +48,15 @@ impl File {
         // A byte order mark (an editor's "UTF-8 with BOM") would otherwise
         // stay on the first line and hide its key, as `controls.ini` skips it.
         File {
-            lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
+            lines: text
+                .trim_start_matches('\u{FEFF}')
+                .lines()
+                .map(|l| match entry(l).and_then(|(k, _)| larp_game::settings::renamed_key(k).map(|new| (k, new))) {
+                    // An option's old key is read, and saved again, as its current one.
+                    Some((old, new)) => l.replacen(old, new, 1),
+                    None => l.to_owned(),
+                })
+                .collect(),
         }
     }
 
@@ -67,7 +83,8 @@ impl File {
 
     /// `key = value` in place of the key's last line; a key the file does
     /// not have goes at the end of its section, a section it does not have
-    /// at the end of the file.
+    /// at the end of the file. The replaced line's inline comment stays
+    /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
         let line = format!("{key} = {value}");
         if let Some(i) = self
@@ -75,7 +92,10 @@ impl File {
             .iter()
             .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
         {
-            self.lines[i] = line;
+            self.lines[i] = match inline_comment(&self.lines[i]) {
+                Some(comment) => format!("{line} {comment}"),
+                None => line,
+            };
             return;
         }
         let header = format!("[{}]", section(page));
@@ -231,5 +251,32 @@ mod tests {
 
         let commented = File::parse("\u{FEFF}; The settings\n[picture]\n");
         assert_eq!(commented.strays().count(), 0);
+    }
+
+    #[test]
+    fn an_old_key_is_read_and_saved_as_the_current_one() {
+        let mut file = File::parse("[untested]\ntex_lod_scale_buildings = 0.75 ; mine\nlod_scale = 2\n");
+        let keys: Vec<(String, String)> = file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
+        assert_eq!(keys[0], ("texture_distance_buildings".to_owned(), "0.75".to_owned()));
+        assert_eq!(keys[1], ("object_detail_distance".to_owned(), "2".to_owned()));
+        file.set("texture_distance_buildings", "1", Page::Untested);
+        assert_eq!(
+            file.text(),
+            "[untested]\ntexture_distance_buildings = 1 ; mine\nobject_detail_distance = 2\n"
+        );
+    }
+
+    #[test]
+    fn a_value_changed_from_the_menu_keeps_its_lines_comment() {
+        let mut file = File::parse("[picture]\nupscaler = fsr ; best on my card\nreflex = on # boost stutters\nsharpening = 0.5\n");
+        file.set("upscaler", "dlss", Page::Picture);
+        file.set("reflex", "off", Page::Picture);
+        file.set("sharpening", "0.2", Page::Picture);
+        assert_eq!(
+            file.text(),
+            "[picture]\nupscaler = dlss ; best on my card\nreflex = off # boost stutters\nsharpening = 0.2\n"
+        );
+        let entries: Vec<(&str, &str)> = file.entries().map(|e| (e.key, e.value)).collect();
+        assert_eq!(entries, [("upscaler", "dlss"), ("reflex", "off"), ("sharpening", "0.2")]);
     }
 }

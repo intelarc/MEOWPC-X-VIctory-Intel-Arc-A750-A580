@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::host::HostPipeline;
+use super::host::{GraphicsState, HostPipeline};
 use super::{Shader, blobs, created, make};
 
 /// Pipelines that hung Intel IGC (`<key> <shaders> <reason>`, one per line).
@@ -91,7 +91,7 @@ struct Job {
     is_compute: bool,
     quad: bool,
     shaders: Vec<Arc<Shader>>,
-    listed_idx: usize,
+    graphics: Option<Arc<GraphicsState>>,
 }
 
 pub fn parse_shard(spec: &str) -> Result<(usize, usize), String> {
@@ -133,15 +133,10 @@ pub fn run_prebuild(opts: PrebuildOptions) -> Result<PrebuildSummary, String> {
     crate::host::host().ok_or_else(|| "failed to initialize host D3D12 device".to_owned())?;
     crate::descriptor::host::probe_view_limit();
 
-    let catalog = created::list();
-    if catalog.is_empty() {
-        return Err(format!(
-            "no pipelines found in {} (launch the game once to the menu for ~5s so larp records created-pipelines.bin)",
-            dir.join("created-pipelines.bin").display()
-        ));
-    }
-    let container_bytes = created::container_bytes();
-    let mut stored = created::ListedShaders::new(&container_bytes);
+    let list_bytes = std::fs::read(dir.join("created-pipelines.bin")).unwrap_or_default();
+    let container_bytes = std::fs::read(dir.join("created-shaders.bin")).unwrap_or_default();
+    let (mut stored, _) = created::ListedShaders::new(&container_bytes);
+    let mut states = created::GraphicsStates::default();
     let quad_keys = created::quads();
     let drawn_keys = created::drawn();
 
@@ -173,57 +168,60 @@ pub fn run_prebuild(opts: PrebuildOptions) -> Result<PrebuildSummary, String> {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let mut all_jobs: Vec<Job> = Vec::with_capacity(catalog.len());
-    let mut seen_keys: HashSet<String> = HashSet::with_capacity(catalog.len());
+    let mut all_jobs: Vec<Job> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut catalog_total = 0usize;
     let mut skipped_bad = 0usize;
     let mut missing_shader = 0usize;
 
-    for (listed_idx, item) in catalog.iter().enumerate() {
+    created::visit_listed(&list_bytes, |item| {
+        catalog_total += 1;
         let shaders: Option<Vec<Arc<Shader>>> = item
-            .shaders
+            .shaders()
             .iter()
-            .map(|(stage, hash)| stored.resolve(stage, hash))
+            .map(|&(stage, hash)| stored.resolve(stage, hash))
             .collect();
         let Some(shaders) = shaders else {
             missing_shader += 1;
-            continue;
+            return;
         };
         if shaders.is_empty()
             || super::skipped_shader(&shaders).is_some()
             || make::left_out(&shaders).is_some()
         {
-            continue;
+            return;
         }
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         if opts.compute_only && !is_compute {
-            continue;
+            return;
         }
-        let key = item.key();
+        let key = item.key_cached(&mut states);
         if !filter_tokens.is_empty()
             && !filter_tokens.iter().any(|tok| {
                 key.eq_ignore_ascii_case(tok)
                     || shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(tok) || s.stage.eq_ignore_ascii_case(tok))
             })
         {
-            continue;
+            return;
         }
         if !seen_keys.insert(key.clone()) {
-            continue;
+            return;
         }
         if bad.contains(&key) || crashed.contains(&key) {
             skipped_bad += 1;
-            continue;
+            return;
         }
         let wants_quad = !is_compute && quad_keys.contains(&key);
         if opts.early_only && !opts.early_keys.contains(&key) && !drawn_keys.contains(&key) {
-            continue;
+            return;
         }
+        let (graphics, _) = item.graphics_cached(&mut states);
         all_jobs.push(Job {
             key: key.clone(),
             is_compute,
             quad: false,
             shaders: shaders.clone(),
-            listed_idx,
+            graphics: graphics.clone(),
         });
         if wants_quad {
             let qkey = blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned();
@@ -233,10 +231,16 @@ pub fn run_prebuild(opts: PrebuildOptions) -> Result<PrebuildSummary, String> {
                     is_compute: false,
                     quad: true,
                     shaders,
-                    listed_idx,
+                    graphics,
                 });
             }
         }
+    });
+    if catalog_total == 0 {
+        return Err(format!(
+            "no pipelines found in {} (launch the game once to the menu for ~5s so larp records created-pipelines.bin)",
+            dir.join("created-pipelines.bin").display()
+        ));
     }
 
     // Deterministic order: compute first, then key. Strided sharding distributes
@@ -264,7 +268,7 @@ pub fn run_prebuild(opts: PrebuildOptions) -> Result<PrebuildSummary, String> {
     let threads = opts.jobs.max(1);
     eprintln!(
         "{shard_label}pipelines    {} catalog ({} missing shader) -> {} selected, {} in shard on {} threads (igc_timeout={}s)",
-        catalog.len(),
+        catalog_total,
         missing_shader,
         filtered_total,
         shard_total,
@@ -306,9 +310,8 @@ pub fn run_prebuild(opts: PrebuildOptions) -> Result<PrebuildSummary, String> {
             g.insert(job.key.clone(), (Instant::now(), label));
             write_inflight(&inflight_path, &g);
         }
-        let graphics = catalog[job.listed_idx].graphics();
         let (made, passed) = blobs::unless_on_disk_any(|| {
-            HostPipeline::new(&job.shaders, graphics.as_deref(), job.quad)
+            HostPipeline::new(&job.shaders, job.graphics.as_deref(), job.quad)
         });
         let ok = made.is_some();
         drop(made);
@@ -382,7 +385,7 @@ pub fn run_prebuild(opts: PrebuildOptions) -> Result<PrebuildSummary, String> {
 
     let elapsed_s = started.elapsed().as_secs_f64();
     let summary = PrebuildSummary {
-        catalog_total: catalog.len(),
+        catalog_total,
         filtered_total,
         shard_total,
         skipped_on_disk: skipped_on_disk.load(Ordering::Relaxed),

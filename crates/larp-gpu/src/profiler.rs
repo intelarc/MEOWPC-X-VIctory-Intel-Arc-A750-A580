@@ -688,7 +688,7 @@ fn emit_report(
     let single_sample = matches!(gpu_prof_mode(), GpuProfMode::Sample(n) if n > 1);
     match gpu_win.and_then(|w| collapse_gpu_window(w, single_sample)) {
         Some((win, sample_div, sample_tag)) => {
-            let host = crate::host::host();
+            let host = crate::host::host_if_initialized();
             let mut q_ms = [0.0f64; 2];
             let mut q_kinds = [0usize; 2];
             let mut q_gaps_txt = [String::new(), String::new()];
@@ -788,7 +788,7 @@ fn emit_report(
         }
     }
 
-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
+    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let acct = crate::hostmem::now();
     let kept_mb = crate::mips::kept_bytes() >> 20;
     let card_mb = acct.total(crate::hostmem::Place::Card) >> 20;

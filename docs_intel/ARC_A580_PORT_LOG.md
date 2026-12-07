@@ -306,7 +306,28 @@
 
 ---
 
+### Upstream Sync — Merged `larpcity/larp` `main` (`ab2b8f9..7c24b49`, 280 commits, `v1.1.11` → `v1.2.4+`)
+- **Backup:** Pre-sync Intel Arc snapshot committed as `09be426` and tagged on branch `backup/intel-arc-pre-upstream-sync`.
+- **Key Upstream Fixes Pulled In:**
+  - **Shader & RT accuracy/speed:** `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`7e0a7f0`), UINT tile/cascade views (`eae4837`, `b7a19c6`, `1903165`, `11db1ac`, `4e4e005`), wave-wide descriptor joins (`0d2f75b`, `214411c`, `8f45a5c`), wave32 reflection/probe/shadow/volumetric fixes (`3782be1`), 27% faster wave32 translation (`dc8fb7b`, `2d63cd7`), and 3 new replacement shaders (`07c93bfb77fecebb`, `191ecaed66eea3b1`, `1aa247ed3653b616`).
+  - **GPU / VRAM / Pipeline perf:** Tiered WDDM residency priorities (`6308c71`, extended to `Kind::CardTransient` = `Priority::Elevated`), zero-copy catalog + warm manifest + cached root signatures + worker priority boosting (`111bb0d`, `ecbd66e`), faster mip/upload return (`e159429`), 64 MiB shadow snapshot pool cap (`ed3d31d`), small GPU-owned host copies in shared heaps (`45ea36c`), auto `<10 GiB` stream budget (`a086408`), lock-free `regions`/`bufobj`/`heapfeed` fast paths (`9a11900`, `e81f3a0`, `73c684b`), and macro-tile detile/tile (`bc0ba8d`).
+- **Intel Arc A580 Integration & Regression Fixes:**
+  - Resolved all 12 merge conflicts (`heaps.rs`, `host.rs`, `pipeline.rs`, `pipeline/blobs.rs`, `pipeline/make.rs`, `regions.rs`, `shader_replace.rs`, `d3d12x.rs`, `bitcode.rs`, `bitcode/opt.rs`, `lower.rs`, `emit/mod.rs`) while preserving every Arc A580 invariant (Agility SDK 1.620, `igdext64.dll` CVV + stage1 blobs, XeSS-SR XMX, 1M view heap, sharded prebuilder, `IgcGate`, Sprint 1–2 HLSL replacements, Phase 2C VRAM).
+  - Updated [`crates/larp-gpu/src/pipeline/prebuild.rs`](../crates/larp-gpu/src/pipeline/prebuild.rs) to upstream's zero-copy `created::visit_listed` + `GraphicsStates` deduplication API, and fixed `larp-pipeline/src/cache.rs` borrow with upstream's `Flight` coalescer.
+  - Fixed [`crates/larp-gpu/src/host.rs`](../crates/larp-gpu/src/host.rs) (`require_shader_caps` from upstream `de9b7f4`): exempted Intel Arc (`is_intel()`) from `exit(78)` on `BarycentricsSupported == false` since `larp-shader` already provides the standard attribute interpolation fallback, while keeping the SM 6.6 mesh-shader gate intact.
+  - Switched telemetry reads in `shadow::memory_line`, `profiler.rs`, and `cardzones.rs` to `host_if_initialized()` so debug telemetry never creates a D3D12 device (`a_debug_second_leaves_the_host_uncreated`).
+  - Live-profiled all 9 newly added `3782be1` `WaveWide` compute shaders on Arc A580: `40bc5fd0` (`CS_DeferredFallback_Fallback`) and `55d2bce9` (`CS_ClusterLightsWorldSpaceIntensityBased`) compile cleanly in `7.5 s`, while 7 (`bc76c37f`, `12b0005a`, `f8f71293`, `294e7cdd`, `b2711644`, `09038027`, `a893b565`) hang IGC >25 s and were added to `skip_intel_wide` in [`crates/larp-shader/src/emit/mod.rs`](../crates/larp-shader/src/emit/mod.rs).
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`394 passed; 0 failed`**.
+  - `cargo test --locked -p larp-shader --lib -- --skip ::gpu::` + `--test sources`: **`33 + 1 passed; 0 failed`**.
+  - `cargo test --locked -p larp-pipeline`: passed.
+  - `cargo build --release --locked -p larp`: clean (`usable=94`, `refused=0`, `missing_wide_variants=0`).
+  - Live Arc A580 `larp prebuild --compute-only` on all 16 targeted shaders (7 Sprint 2 + 9 `3782be1`): **`16/16 in 25.4 s` (`compiled=7`, `cached=9`, `bad=0`, `failed=0`, `unwritten_blobs=0`)**.
+
+---
+
 ## Upcoming Backlog
 
-1. Live Arc A580 A/B verification of Phase 2C VRAM reduction (`--profile`: confirm Dedicated `<6.4 GiB`, `Shared` dropped by ~400 MiB, `alias pool` buffer heap savings, zero artifacts, and FPS delta).
-2. Optional Sprint 3 Tier-2 compute shaders if still top bottlenecks (`919bafe0` `CS_Gather_Classified_11`, `5cf00dc3` `CS_GenerateShadowMasks_NoHair`, `bba90b2f`, `2809db6c`).
+1. Re-warm updated compute/graphics blobs (`--prebuild-compute` / `--prebuild-fast`) and test live Arc A580 run after raising local `menu_style.ini` `stream_budget` (was `2000`, starving bridge/LOD streaming) and `settings.ini` `texture_detail` (was `2 levels down`).
+2. Verify whether prison blocky shadows & indoor volumetric rays are resolved by upstream `3782be1` + `0d2f75b`, or A/B test `LARP_ALIAS_SHARE=0` and `LARP_SKIP_REPLACE=d3e5b737ea7cc150,2f03a2df10503cef`.
+3. Optional Sprint 3 hand-written `Wave=NONE` HLSL replacements for IGC-heavy shadow/GI passes (`bc76c37f` `CS_GenerateShadowMasks`, `12b0005a` `_Raytraced`, `b2711644` `CS_Gather`) to get exact 64-lane quality with fast SIMD16 compile & runtime.
