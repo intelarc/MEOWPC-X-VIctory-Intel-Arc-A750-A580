@@ -212,10 +212,18 @@ const PARAMS: [(u32, &str); 199] = [
     (0xf000, "INVALID_SOURCE"),
 ];
 
-static PARAM_NAMES: LazyLock<HashMap<u32, &'static str>> =
-    LazyLock::new(|| PARAMS.iter().copied().collect());
+/// Each parameter's first name in the title's table (an alias later in the
+/// table does not replace it).
+static PARAM_NAMES: LazyLock<HashMap<u32, &'static str>> = LazyLock::new(|| {
+    let mut names = HashMap::with_capacity(PARAMS.len());
+    for &(param, name) in &PARAMS {
+        names.entry(param).or_insert(name);
+    }
+    names
+});
 
-/// The source parameter's name (`KEY_W`, `MOUSE_LEFT`, `PAD_RDOWN`...).
+/// The source parameter's name (`KEY_W`, `MOUSE_LEFT`, `PAD_RDOWN`...): the
+/// first the title's table gives it, as [`first_name`].
 pub fn param_name(param: u32) -> Option<&'static str> {
     PARAM_NAMES.get(&param).copied()
 }
@@ -237,7 +245,7 @@ pub fn param_by_name(name: &str) -> Option<u32> {
 /// The first name the title's table gives a parameter (`KEY_PAGEUP`, not
 /// `KEY_PRIOR`): the one the key mappings file uses.
 pub fn first_name(param: u32) -> Option<&'static str> {
-    PARAMS.iter().find(|&&(p, _)| p == param).map(|&(_, n)| n)
+    param_name(param)
 }
 
 #[cfg(test)]
@@ -262,7 +270,8 @@ mod tests {
         assert_eq!(param_by_name("KEY_PAGEUP"), Some(0x21));
         assert_eq!(param_by_name("KEY_PRIOR"), Some(0x21));
         assert_eq!(first_name(0x21), Some("KEY_PAGEUP"));
-        assert!(param_name(0x21).is_some());
+        assert_eq!(param_name(0x21), Some("KEY_PAGEUP"), "logs use the same spelling");
+        assert_eq!(Some(param_label(0x22).as_str()), first_name(0x22));
     }
 
     #[test]
@@ -278,6 +287,8 @@ mod tests {
         for &(param, name) in &PARAMS {
             assert_eq!(param_by_name(name), Some(param), "{name}");
             assert_eq!(param_by_name(first_name(param).unwrap()), Some(param), "{name}");
+            let first = PARAMS.iter().find(|&&(p, _)| p == param).map(|&(_, n)| n);
+            assert_eq!(param_name(param), first, "{name}: the label is the table's first spelling");
         }
     }
 }
