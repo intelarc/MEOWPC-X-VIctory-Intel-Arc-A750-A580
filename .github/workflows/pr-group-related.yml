@@ -1,0 +1,168 @@
+name: Related PR Grouper
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: related-prs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  group-related:
+    if: github.repository == 'larpcity/larp'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find and list overlapping open PRs (API-only)
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const pr = context.payload.pull_request;
+            const prNum = pr.number;
+            const MARKER = '<!-- larp-related-prs -->';
+
+            const HUB_RE = /(^|\/)(Cargo\.toml|Cargo\.lock|README\.md|AGENTS\.md|CONTRIBUTING\.md|lib\.rs|mod\.rs)$|^locales\/|^docs\/releases\.md$/;
+
+            const extractIssues = (text) => {
+              const set = new Set();
+              const re = /#(\d{2,6})\b/g;
+              let m;
+              while ((m = re.exec(text || '')) !== null) {
+                const n = Number(m[1]);
+                if (n !== prNum) set.add(n);
+              }
+              return set;
+            };
+
+            const myIssues = extractIssues(`${pr.title || ''}\n${pr.body || ''}`);
+            const myGoals = new Set(
+              (pr.labels || []).map((l) => l.name).filter((n) => n.startsWith('goal:'))
+            );
+
+            const myFilesResp = await github.rest.pulls.listFiles({
+              owner,
+              repo,
+              pull_number: prNum,
+              per_page: 100,
+            });
+            const myFiles = new Set(
+              myFilesResp.data.map((f) => f.filename).filter((f) => !HUB_RE.test(f))
+            );
+
+            // Fetch up to 200 most recently updated open PRs (lightweight API-only)
+            const openPrs = [];
+            for (let page = 1; page <= 2; page++) {
+              const res = await github.rest.pulls.list({
+                owner,
+                repo,
+                state: 'open',
+                sort: 'updated',
+                direction: 'desc',
+                per_page: 100,
+                page,
+              });
+              openPrs.push(...res.data);
+              if (res.data.length < 100) break;
+            }
+
+            const matches = [];
+            // First pass: issue & goal overlap (zero extra API calls)
+            const candidateForFileCheck = [];
+            for (const other of openPrs) {
+              if (other.number === prNum) continue;
+              const reasons = [];
+              const oIssues = extractIssues(`${other.title || ''}\n${other.body || ''}`);
+              const sharedIssues = [...myIssues].filter((x) => oIssues.has(x));
+              if (sharedIssues.length) reasons.push(`issues: ${sharedIssues.map((x) => '#' + x).join(', ')}`);
+
+              const oGoals = (other.labels || []).map((l) => l.name).filter((n) => n.startsWith('goal:'));
+              const sharedGoals = oGoals.filter((g) => myGoals.has(g));
+              if (sharedGoals.length) reasons.push(`goal: ${sharedGoals.join(', ')}`);
+
+              if (reasons.length) {
+                matches.push({ pr: other, reasons, score: sharedIssues.length * 3 + sharedGoals.length });
+              } else if (myFiles.size > 0 && candidateForFileCheck.length < 25) {
+                // Check file overlap on the 25 most recently active non-draft PRs
+                if (!other.draft) candidateForFileCheck.push(other);
+              }
+            }
+
+            for (const other of candidateForFileCheck) {
+              const fResp = await github.rest.pulls.listFiles({
+                owner,
+                repo,
+                pull_number: other.number,
+                per_page: 100,
+              });
+              const sharedFiles = fResp.data
+                .map((f) => f.filename)
+                .filter((f) => myFiles.has(f));
+              if (sharedFiles.length) {
+                const preview = sharedFiles.slice(0, 3).map((f) => `\`${f}\``).join(', ');
+                const extra = sharedFiles.length > 3 ? ` (+${sharedFiles.length - 3} more)` : '';
+                matches.push({
+                  pr: other,
+                  reasons: [`shared files: ${preview}${extra}`],
+                  score: sharedFiles.length * 2,
+                });
+              }
+            }
+
+            matches.sort((a, b) => b.score - a.score);
+            const top = matches.slice(0, 12);
+
+            const comments = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: prNum,
+              per_page: 100,
+            });
+            const existing = comments.data.find((c) => (c.body || '').includes(MARKER));
+
+            if (top.length === 0) {
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner,
+                  repo,
+                  comment_id: existing.id,
+                  body: `${MARKER}\n### Related Open PRs\nNo overlapping open PRs detected by issue number, \`goal:*\` label, or non-hub files.`,
+                });
+              }
+              return;
+            }
+
+            const lines = [
+              MARKER,
+              '### Related Open PRs (Review Together, Merge Separately)',
+              '> Per `AGENTS.md` §4: review overlapping PRs as a group, pick one merge order, and `PARK` / `DECLINE` duplicates rather than bundling unrelated PRs into one mega-PR.',
+              '',
+              '| PR | Author | Status | Overlap |',
+              '|---|---|---|---|',
+              ...top.map(({ pr: o, reasons }) => {
+                const status = o.draft ? 'Draft' : 'Open';
+                const safeTitle = (o.title || '').replace(/\|/g, '\\|').slice(0, 70);
+                return `| #${o.number} — ${safeTitle} | @${o.user.login} | ${status} | ${reasons.join('; ')} |`;
+              }),
+            ];
+            const body = lines.join('\n');
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: prNum,
+                body,
+              });
+            }
