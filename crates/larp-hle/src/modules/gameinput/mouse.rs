@@ -178,14 +178,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "move_up",
         aliases: &["moveup"],
         label: "Move forward / Gas",
-        about: "Move forward on foot, or accelerate in a vehicle.",
+        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
         label: "Move backward / Brake",
-        about: "Move backward on foot, or brake/reverse in a vehicle.",
+        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
@@ -3073,6 +3073,15 @@ mod tests {
         // On foot H does nothing; driving, H is headlights (B).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
+    }
+
+    /// W / S drive only with keyboard_driving on (#2278); their help says so.
+    #[test]
+    fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
+        for key in ["move_up", "move_down"] {
+            let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
+            assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
+        }
     }
 
     #[test]
