@@ -77,3 +77,14 @@ test('a file renamed out of linux keeps the linux-proton label', async () => {
   const { added } = await classify([{ filename: 'scripts/setup.sh', previous_filename: 'linux/setup.sh' }]);
   assert.ok(added.includes('linux-proton'));
 });
+
+test('an incomplete file list requires both admin reviews for unreported paths', async () => {
+  const changes = [
+    { filename: 'README.md' },
+    { filename: 'crates/larp-gpu/src/pipeline/blobs.rs' },
+    { filename: '.github/workflows/ci.yml' },
+  ];
+  const { summary } = await classify(changes.slice(0, 1), changes.length);
+  assert.match(summary, /\*\*Review gate:\*\*.*admin review.*pipeline\/blobs/);
+  assert.match(summary, /\*\*Security gate:\*\*.*admin review.*\.github\//);
+});
