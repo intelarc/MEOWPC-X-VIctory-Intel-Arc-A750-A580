@@ -42,7 +42,8 @@ SUPERSEDES_RE = re.compile(r"\b(?:supersede[sd]?|replace[sd]?)\s*:?\s*(?:PR\s*)?
 
 
 def gh(*args, stdin=None):
-    out = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True)
+    # gh speaks UTF-8; the default would be the locale's code page (cp1252 on Windows).
+    out = subprocess.run(["gh", *args], input=stdin, capture_output=True, encoding="utf-8")
     if out.returncode != 0:
         sys.exit(f"gh {' '.join(args[:2])} failed: {out.stderr.strip()}")
     return out.stdout
