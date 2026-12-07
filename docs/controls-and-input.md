@@ -31,6 +31,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
 | **Crouch / Stealth** | `Left Ctrl` | Left Stick Click (`L3`) |
 | **Look Behind** | `C` / **Middle Mouse Click** | Right Stick Click (`R3`) |
+| **Focus / Special** | `CapsLock` *(default; configurable as `focus` in `controls.ini`)* | Left + Right Stick Click (`LS+RS`) |
 | **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
 | **Camera Mode / View** | `V` | View / Select |
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
