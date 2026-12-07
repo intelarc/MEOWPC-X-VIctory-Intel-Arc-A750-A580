@@ -129,6 +129,10 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
+/// near 260 MB on the largest (3 MiB) source and near 110 MB on
+/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
+/// driver's compiler at runtime, not dxc.)
 fn parallel_jobs() -> usize {
     if let Ok(val) = std::env::var("LARP_DXC_JOBS")
         && let Ok(n) = val.trim().parse::<usize>()
@@ -204,9 +208,8 @@ fn replacements() {
     }
     if !jobs.is_empty() {
         let compiler = dxc();
-        // Every job runs in the pool: dxc stays near 260 MB even on the 3 MiB
-        // sources, so large ones need no serial pass. Largest first, so the
-        // longest compiles never start last and run alone.
+        // Every job runs in the pool (see `parallel_jobs`), largest first, so
+        // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
         let workers = parallel_jobs().min(jobs.len());
         let next = AtomicUsize::new(0);
