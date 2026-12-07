@@ -2650,16 +2650,42 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     };
     // SAFETY: the header starts a writable packet of its declared size.
     let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
-    if status != 0 {
-        tracing::debug!(status, "host adapter: no display device interface path");
-        return None;
+    let display_path = (status == 0).then_some(name.adapterDevicePath.as_slice());
+    let (identity_name, used_description) = adapter_identity_name(&desc, display_path);
+    if used_description {
+        tracing::debug!(
+            status,
+            "host adapter: using DXGI description for native pipeline identity"
+        );
     }
     // SAFETY: DXGI accepts this IID to report the selected adapter's driver
     // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
-    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+    adapter_identity(&desc, &identity_name, driver, pix)
+}
+
+// A display-less adapter still has a stable DXGI description. Prefix it so
+// it cannot collide with a display path; the identity also hashes its PCI IDs.
+fn adapter_identity_name(
+    desc: &DXGI_ADAPTER_DESC1,
+    display_path: Option<&[u16]>,
+) -> (Vec<u16>, bool) {
+    if let Some(path) = display_path
+        && let Some(end) = path.iter().position(|&unit| unit == 0).filter(|&end| end != 0)
+    {
+        return (path[..=end].to_vec(), false);
+    }
+    let mut name: Vec<u16> = "desc:".encode_utf16().collect();
+    name.extend(
+        desc.Description
+            .iter()
+            .copied()
+            .take_while(|&unit| unit != 0),
+    );
+    name.push(0);
+    (name, true)
 }
 
 fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
@@ -2698,6 +2724,49 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[0], 1, false).is_none());
     assert!(adapter_identity(&desc, &[65], 1, false).is_none());
     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn headless_adapters_are_named_by_their_description() {
+    let mut desc = DXGI_ADAPTER_DESC1 {
+        VendorId: 0x10de,
+        DeviceId: 0x1f0b,
+        ..Default::default()
+    };
+    desc.Description[..4].copy_from_slice(&[78, 86, 73, 0]);
+
+    let (fallback, used_description) = adapter_identity_name(&desc, None);
+    let expected: Vec<u16> = "desc:NVI".encode_utf16().chain([0]).collect();
+    assert!(used_description);
+    assert_eq!(fallback, expected);
+    let (empty_path, used_description) = adapter_identity_name(&desc, Some(&[0, 0]));
+    assert!(used_description);
+    assert_eq!(empty_path, fallback);
+    let (unterminated_path, used_description) = adapter_identity_name(&desc, Some(&[65]));
+    assert!(used_description);
+    assert_eq!(unterminated_path, fallback);
+    let path = [65, 0];
+    let (display_name, used_description) = adapter_identity_name(&desc, Some(&path));
+    assert!(!used_description);
+    assert_eq!(display_name, path);
+
+    let identity = adapter_identity(&desc, &fallback, 1, false).unwrap();
+    desc.AdapterLuid.LowPart = 3;
+    desc.AdapterLuid.HighPart = 4;
+    let (restarted_name, _) = adapter_identity_name(&desc, None);
+    let restarted = adapter_identity(&desc, &restarted_name, 1, false).unwrap();
+    assert_eq!(identity.adapter, restarted.adapter);
+
+    desc.Description[0] = 110;
+    let (recased_name, _) = adapter_identity_name(&desc, None);
+    let recased = adapter_identity(&desc, &recased_name, 1, false).unwrap();
+    assert_eq!(identity.adapter, recased.adapter);
+
+    let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
+    let (other_name, _) = adapter_identity_name(&other, None);
+    let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
+    assert_ne!(identity.adapter, other_identity.adapter);
 }
 
 fn create() -> windows::core::Result<Host> {
