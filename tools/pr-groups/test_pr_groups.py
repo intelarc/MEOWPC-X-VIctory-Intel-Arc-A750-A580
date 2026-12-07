@@ -80,6 +80,27 @@ class GroupTests(unittest.TestCase):
         self.assertIsNone(pr_groups.render_neighbours(self.prs[3], self.prs, self.links))
 
 
+class RedirectedOutputTests(unittest.TestCase):
+    def test_report_redirected_to_a_file_is_utf8_whatever_the_code_page(self):
+        import os
+        import subprocess
+        import sys
+
+        # cell() itself puts U+200B after "@"; neither it nor the title is in cp1252.
+        title = "修复 @team"
+        prs = [pr(1, files=["a.rs", "b.rs"], title=title), pr(2, files=["a.rs", "b.rs"])]
+        # What Windows gives a redirected stdout by default, here on every platform.
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+        env.pop("PYTHONUTF8", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "prs.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(prs, f)
+            out = subprocess.run([sys.executable, pr_groups.__file__, "--from-json", path], capture_output=True, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr.decode(errors="replace"))
+        self.assertIn(pr_groups.cell(title), out.stdout.decode("utf-8"))
+
+
 class RenderTests(unittest.TestCase):
     def test_cells_cannot_mention_or_break_the_table(self):
         self.assertEqual(pr_groups.cell("a|b @team <x>"), "a\\|b @​team &lt;x>")

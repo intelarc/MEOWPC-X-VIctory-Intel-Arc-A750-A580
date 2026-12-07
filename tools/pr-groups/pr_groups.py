@@ -357,4 +357,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # A redirected stdout takes the locale's code page (cp1252 on Windows), which has neither the
+    # zero-width space cell() writes after "@" nor most non-Latin titles.
+    sys.stdout.reconfigure(encoding="utf-8")
     sys.exit(main())
