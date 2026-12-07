@@ -161,6 +161,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether a draw can set the quad sample mask with this pipeline (the
+    /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
+    /// depth format 20, triangles, one sample. Every quad mask variant seen
+    /// in a catalog was of such a pipeline, but most pipelines of that kind
+    /// never get one asked for.
+    pub(crate) fn takes_quad_mask(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -1374,5 +1383,57 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod quad_mask_tests {
+    use super::*;
+
+    /// A state that takes the quad mask: depth test on, depth format 20
+    /// (`DXGI_FORMAT_D32_FLOAT_S8X24_UINT`), triangles, one sample.
+    fn eligible() -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = true.into();
+        g.depth_format = DXGI_FORMAT(20);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(3);
+        g.samples.Count = 1;
+        g
+    }
+
+    #[test]
+    fn takes_quad_mask_accepts_depth_tested_single_sample_triangles() {
+        assert!(eligible().takes_quad_mask());
+    }
+
+    #[test]
+    fn takes_quad_mask_rejects_each_other_case() {
+        let mut g = eligible();
+        g.depth.DepthEnable = false.into();
+        assert!(!g.takes_quad_mask(), "depth test off");
+
+        let mut g = eligible();
+        g.depth_format = DXGI_FORMAT(40); // D32_FLOAT
+        assert!(!g.takes_quad_mask(), "other depth format");
+        g.depth_format = DXGI_FORMAT(0);
+        assert!(!g.takes_quad_mask(), "no depth format");
+
+        for topology in [0, 1, 2, 4] {
+            let mut g = eligible();
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology);
+            assert!(!g.takes_quad_mask(), "topology type {topology}");
+        }
+
+        for count in [2, 4, 8] {
+            let mut g = eligible();
+            g.samples.Count = count;
+            assert!(!g.takes_quad_mask(), "{count} samples");
+        }
+    }
+
+    #[test]
+    fn the_default_state_does_not_take_the_quad_mask() {
+        // Topology undefined and no depth format: not prewarmed.
+        assert!(!GraphicsState::default().takes_quad_mask());
     }
 }
