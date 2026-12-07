@@ -152,7 +152,9 @@ fn replacements() {
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     let mut files = source_files(&sources).unwrap_or_else(|e| {
-        panic!("{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build")
+        panic!(
+            "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
+        )
     });
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
