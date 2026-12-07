@@ -990,7 +990,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let preset = preset();
-    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1009,6 +1009,10 @@ pub fn prepare() -> Result<String, String> {
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
+}
+
+fn parse_negate_jitter(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "negate")
 }
 
 /// The title's mode pick went through the detour: `picked` is what the
@@ -1757,10 +1761,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::History;
+    use super::{History, parse_negate_jitter};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn negate_jitter_flag_trims_environment_whitespace() {
+        assert!(parse_negate_jitter(Some("negate")));
+        assert!(parse_negate_jitter(Some(" negate \r\n")));
+        assert!(!parse_negate_jitter(None));
+        assert!(!parse_negate_jitter(Some("")));
+        assert!(!parse_negate_jitter(Some("on")));
+        assert!(!parse_negate_jitter(Some("NEGATE")));
+    }
 
     #[test]
     fn a_missed_dispatch_resets_history_once() {
