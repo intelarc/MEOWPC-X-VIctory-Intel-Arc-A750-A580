@@ -121,6 +121,10 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo check --workspace --features diagnostics
 
+      - name: Run shader tests with diagnostics
+        if: steps.filter.outputs.code_changed == 'true'
+        run: cargo test -p larp-shader --features diagnostics
+
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --release -p larp
