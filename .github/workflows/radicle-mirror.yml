@@ -54,10 +54,19 @@ jobs:
         run: |
           set -euo pipefail
           rad node start
-          sleep 5
+          sleep 3
+
+          # Connect explicitly to public Radicle seeds so fresh runners find peers immediately
+          rad node connect z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7@seed.radicle.garden:8776 || true
+          rad node connect z6MksmpU5b1dS7oaqF2bHXhQi1DWy2hB7Mh9CuN7y1DN6QSz@iris.radicle.xyz:8776 || true
+          rad node connect z6Mkmqogy2qEM2ummccUthFEaaHvyYmYBYh3dbe9W4ebScxo@rosa.radicle.xyz:8776 || true
+          sleep 3
+          rad node status
 
           # Clone existing Radicle repo from public seeds
-          rad clone "$RAD_RID" mirror-repo
+          rad clone "$RAD_RID" mirror-repo --seed z6MkrLMMsiPWUcNPHcRajuMi9mDfYckSoJyPwwnknocNYPm7 \
+            || rad clone "$RAD_RID" mirror-repo --seed z6MksmpU5b1dS7oaqF2bHXhQi1DWy2hB7Mh9CuN7y1DN6QSz \
+            || rad clone "$RAD_RID" mirror-repo --seed z6Mkmqogy2qEM2ummccUthFEaaHvyYmYBYh3dbe9W4ebScxo
           cd mirror-repo
 
           git remote add github "https://github.com/${{ github.repository }}.git"
