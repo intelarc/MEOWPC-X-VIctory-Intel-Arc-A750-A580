@@ -100,7 +100,7 @@ enum Command {
         list: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
-        jobs: Option<usize>,
+        jobs: Option<std::num::NonZeroUsize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -219,7 +219,7 @@ fn main() -> Result<()> {
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
         Command::Run {
             exe,
@@ -329,6 +329,15 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn translate_requires_a_positive_worker_count() {
+    let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
+    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+    assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
+    assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
