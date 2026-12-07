@@ -47,8 +47,13 @@ jobs:
               per_page: 100,
             });
 
+            // GitHub returns at most 3,000 files, even with pagination.
+            const filesComplete = files.length >= pr.changed_files;
             const names = files.map(f => f.filename);
-            const touchesShader = names.some(n => n.startsWith('crates/larp-shader/') || n.startsWith('shaders/'));
+            const isShaderPath = name => name.startsWith('crates/larp-shader/') ||
+              name.startsWith('shaders/') || name === 'crates/larp-gpu/src/shader_cache.rs';
+            const touchesShader = files.some(f => isShaderPath(f.filename) ||
+              (f.previous_filename && isShaderPath(f.previous_filename)));
             const touchesBlobs = names.some(n => n.includes('pipeline/blobs'));
             const touchesLinux = names.some(n => n.startsWith('linux/'));
             const touchesWorkflow = names.some(n => n.startsWith('.github/'));
@@ -59,9 +64,11 @@ jobs:
             if (touchesShader) {
               toAdd.push('cache:shader-change');
               toRemove.push('cache:none');
-            } else {
+            } else if (filesComplete) {
               toAdd.push('cache:none');
               toRemove.push('cache:shader-change');
+            } else {
+              toRemove.push('cache:none');
             }
             if (touchesLinux || pr.base.ref === 'linux-test') toAdd.push('linux-proton');
             if (pr.base.ref === 'amd-test') toAdd.push('amd');
@@ -81,8 +88,9 @@ jobs:
             }
 
             const notes = [];
-            if (touchesShader) notes.push('- **Cache impact:** modifies `larp-shader/` or `shaders/` — will trigger a **PARTIAL or FULL** shader/pipeline recompile (target Milestone `v1.2.0`).');
-            else notes.push('- **Cache impact:** `NONE` (no shader-translator or replacement-shader files modified).');
+            if (touchesShader) notes.push('- **Cache impact:** changes the shader translator, replacement shaders, or `crates/larp-gpu/src/shader_cache.rs`. Classify as **PARTIAL or FULL** for milestone batching.');
+            else if (filesComplete) notes.push('- **Cache impact:** `NONE` (no shader translator, replacement shader, or GPU shader cache files changed).');
+            else notes.push('- **Cache impact:** the changed-file list is incomplete. Please classify the cache impact manually.');
             if (touchesBlobs) notes.push('- **Review gate:** modifies `pipeline/blobs*` — requires admin review to preserve PR #376 scoping.');
             if (touchesWorkflow) notes.push('- **Security gate:** modifies `.github/` workflows — requires admin review.');
             if (totalLines > 800) notes.push(`- **Large PR (${totalLines} lines across ${files.length} files):** please consider splitting into focused PRs for faster review and clean bisecting.`);
