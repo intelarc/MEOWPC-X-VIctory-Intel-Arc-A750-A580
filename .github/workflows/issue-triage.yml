@@ -31,8 +31,10 @@ jobs:
             const hardware = field('Hardware');
             const amdGpu = /\bRadeon\b|\bRX\s*[5679]\d{2,3}|\bRDNA\s*[1234]/i;
             const linux = /Linux|SteamOS|Proton/i;
+            // Only trust the form when its answer names an OS; "Built from source" alone falls back to the scan.
+            const named = linux.test(platform) || /Windows/i.test(platform);
 
-            if (platform) {
+            if (named) {
               if (linux.test(platform)) labels.push('linux-proton');
               if (/AMD|Radeon/i.test(platform) || (linux.test(platform) && amdGpu.test(hardware))) labels.push('amd');
               if (/Windows/i.test(platform) && /NVIDIA/i.test(platform)) labels.push('windows-nvidia');
