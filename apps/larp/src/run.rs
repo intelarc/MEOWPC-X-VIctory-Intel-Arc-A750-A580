@@ -384,7 +384,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
     Ok(())
 }
 
-/// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
+/// Unless `LARP_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
 /// by DLSS, FSR, DittoSR or XeSS (`larp_gpu::dlss`, `larp_gpu::fsr`,
 /// `larp_gpu::xess`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
