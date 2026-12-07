@@ -52,7 +52,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        pool.BlockSize = block;
+        // Smaller 2 MiB blocks for the 4 KiB small-texture pool on small VRAM cards so empty heaps
+        // return to WDDM 4x faster instead of trapping hundreds of MiB in fragmented 8 MiB blocks.
+        pool.BlockSize = (i == 2 && block <= (4ull << 20)) ? (2ull << 20) : block;
+        pool.MinBlockCount = 0;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {

@@ -59,7 +59,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
-const HEAP_SMALL_CARD: u64 = 8 << 20;
+const HEAP_SMALL_CARD: u64 = 4 << 20;
 const HEAP_PC_SMALL_CARD: u64 = 16 << 20;
 const MOST: u64 = 32 << 20;
 

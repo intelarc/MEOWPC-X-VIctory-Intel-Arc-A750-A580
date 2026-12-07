@@ -5290,10 +5290,14 @@ impl State {
                 Described::Transient(_) => At::Slot(slot),
                 Described::Persistent(i) => At::Persistent(i),
             };
+            let raw_tables_here = !table_plan.raw_only.is_empty() && crate::resource::raw_tables_on();
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
-            // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
+            // range of several views names only its first), and Intel raw-only table entries.
+            let picks: &[u32] = if table_plan.indexed.is_empty()
+                && !raw_tables_here
+                && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST)
+            {
                 &table_plan.halves
             } else {
                 selected.clear();
@@ -5303,6 +5307,9 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 }));
                 selected.extend_from_slice(&table_plan.halves);
+                if raw_tables_here {
+                    selected.extend_from_slice(&table_plan.raw_only);
+                }
                 selected.sort_unstable();
                 selected.dedup();
                 if selected.last().is_some_and(|&k| k >= LIST_MOST) {
@@ -5319,12 +5326,20 @@ impl State {
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
-            // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
+            // a 16-bit float or signed view (`crate::halves`), plus RAW twins
+            // for Intel `raw_tables` on raw-only typed buffer slots.
+            let mut twins = if table_plan.half_dwords.is_empty() {
                 Vec::new()
             } else {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
             };
+            if raw_tables_here {
+                for raw in raw_twins(heap, &self.live, table, &table_plan.raw_only) {
+                    if !twins.iter().any(|w| w.0 == raw.0) {
+                        twins.push(raw);
+                    }
+                }
+            }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -7154,6 +7169,36 @@ fn half_twins(
         };
         if let Some(twin) = crate::halves::looked(view.as_ref())
             && let Some(view) = view
+            && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
+        {
+            twins.push((k, view, twin));
+        }
+    }
+    twins
+}
+
+/// For Intel `raw_tables`: entries read ONLY as raw buffers whose view is a typed buffer view,
+/// converted into an equivalent `R32_TYPELESS` RAW buffer view (`crate::halves::raw_twin`).
+fn raw_twins(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    entries: &[u32],
+) -> Vec<(u32, View, View)> {
+    let mut twins = Vec::new();
+    for &k in entries {
+        let handle = table + u64::from(k) * 32;
+        let view = if heap.index(handle).is_none() {
+            None
+        } else if let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(taken) = crate::descriptor::stage::find(&r, live)
+        {
+            Some(taken.view().clone())
+        } else {
+            crate::descriptor::view(handle)
+        };
+        if let Some(view) = view
+            && let Some(twin) = crate::halves::raw_twin(&view)
             && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
         {
             twins.push((k, view, twin));

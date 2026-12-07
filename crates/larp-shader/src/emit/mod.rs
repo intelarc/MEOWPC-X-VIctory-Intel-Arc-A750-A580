@@ -1238,7 +1238,21 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
-        root_indexed_views: res.root_indexed_views.clone(),
+        root_indexed_views: res
+            .root_indexed_views
+            .iter()
+            .copied()
+            .chain(
+                l.raw_tables
+                    .iter()
+                    .map(|&(slot, descriptor)| crate::resource::RootIndexedView::raw_read(slot, descriptor)),
+            )
+            .chain(
+                l.raw_both
+                    .iter()
+                    .map(|&(slot, descriptor)| crate::resource::RootIndexedView::raw_both(slot, descriptor)),
+            )
+            .collect(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,

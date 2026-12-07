@@ -64,7 +64,7 @@ unsafe extern "C" {
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
-const BLOCK_SMALL_CARD: u64 = 8 << 20;
+const BLOCK_SMALL_CARD: u64 = 4 << 20;
 
 static BLOCK_USED: OnceLock<u64> = OnceLock::new();
 

@@ -173,6 +173,22 @@ pub(crate) fn wide_typed_views() -> bool {
         .unwrap_or_else(|| crate::host::host_if_initialized().is_some_and(|h| h.is_intel()))
 }
 
+/// Whether raw-only table entries holding a typed buffer view are presented through a RAW twin
+/// (`R32_TYPELESS` + `RAW` flag) on Intel GPUs so raw loads/stores/atomics reach all bytes even
+/// on large buffers (2–25 MB) with no spare room behind them for `wide_typed_views`.
+/// Slots read both raw and typed (`raw_both`) keep their widened typed view (`raw_both_typed`).
+/// `LARP_RAW_TABLES=0` disables; defaults to ON on Intel GPUs.
+pub(crate) fn raw_tables_on() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            std::env::var("LARP_RAW_TABLES").ok().map(|v| {
+                !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            })
+        })
+        .unwrap_or_else(wide_typed_views)
+}
+
 pub(crate) fn wide_typed(format: u32, first: u64, count: u32, width: u64) -> u32 {
     let Some((bytes, 1)) = element(format) else {
         return count;

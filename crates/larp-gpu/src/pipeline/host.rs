@@ -436,6 +436,8 @@ pub(crate) struct TablePlan {
     /// each once; and their dwords as the shader gives them.
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
+    /// Fixed table entries read ONLY as raw buffers (never typed) for Intel `raw_tables`.
+    pub(crate) raw_only: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
     /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
@@ -496,14 +498,37 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
+                let mut raw_both: Vec<u32> = host
+                    .root_indexed_views
+                    .iter()
+                    .filter(|v| v.table_slot == slot)
+                    .filter_map(larp_shader::resource::RootIndexedView::as_raw_both)
+                    .collect();
+                raw_both.sort_unstable();
+                raw_both.dedup();
+                let mut raw_only: Vec<u32> = host
+                    .root_indexed_views
+                    .iter()
+                    .filter(|v| v.table_slot == slot)
+                    .filter_map(larp_shader::resource::RootIndexedView::as_raw_read)
+                    .filter(|d| raw_both.binary_search(d).is_err())
+                    .collect();
+                raw_only.sort_unstable();
+                raw_only.dedup();
                 TablePlan {
                     slot,
                     used,
                     named,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    indexed: host
+                        .root_indexed_views
+                        .iter()
+                        .filter(|v| v.table_slot == slot && !v.is_marker())
+                        .copied()
+                        .collect(),
                     halves,
                     half_dwords,
+                    raw_only,
                     slot_bits: {
                         let mut bits = Vec::new();
                         for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {

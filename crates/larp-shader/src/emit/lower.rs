@@ -74,6 +74,10 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// Fixed table descriptors accessed as RAW buffers (`(table_slot, descriptor_index)`).
+    pub raw_tables: Vec<(u8, u32)>,
+    /// Subset of `raw_tables` also accessed as TYPED buffers.
+    pub raw_both: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -535,6 +539,8 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    raw_tables: std::collections::BTreeSet<(u8, u32)>,
+    typed_tables: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -3663,6 +3669,8 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            raw_tables: Default::default(),
+            typed_tables: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: &fixed.descriptors,
@@ -5056,6 +5064,13 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            raw_both: self
+                .raw_tables
+                .iter()
+                .copied()
+                .filter(|k| self.typed_tables.contains(k))
+                .collect(),
+            raw_tables: std::mem::take(&mut self.raw_tables).into_iter().collect(),
             dxil,
             user_data,
             samplers: self.samplers,
@@ -11755,6 +11770,28 @@ impl<'a> Lower<'a> {
     fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
         if sampler {
             return index;
+        }
+        // Record fixed table descriptors read as RAW (11) or TYPED (10) buffers for Intel raw_tables.
+        if matches!(props.0 & 0xFF, 10 | 11) {
+            let typed = (props.0 & 0xFF) == 10;
+            for leaf in src.leaves() {
+                let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
+                    continue;
+                };
+                if let Some(a) = self.scalar.get(load)
+                    && a.dynamic.is_none()
+                    && !self.x.res.waterfall.loads.contains(load)
+                    && let Some(rp) = self.x.native.layout.get(a.param)
+                    && rp.root == RootType::Table
+                {
+                    let entry = (a.offset / 4 + u32::from(*first)) / 8;
+                    if typed {
+                        self.typed_tables.insert((rp.slot, entry));
+                    } else {
+                        self.raw_tables.insert((rp.slot, entry));
+                    }
+                }
+            }
         }
         if props != (11, 0) {
             self.note_slot(src);
