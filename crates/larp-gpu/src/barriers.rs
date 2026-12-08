@@ -939,6 +939,34 @@ fn buffer_copy_sync(rt_on: bool) -> u32 {
     sync
 }
 
+/// D3D12 `BARRIER_ACCESS` bits corresponding to [`buffer_copy_sync`]: explicit
+/// buffer-compatible accesses are required because `ACCESS_COMMON` is only valid
+/// with `SYNC_ALL` / `SYNC_NONE` in D3D12 Enhanced Barriers.
+fn buffer_copy_access(rt_on: bool) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_INDEX_BUFFER,
+        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS_VERTEX_BUFFER,
+    };
+    let mut access = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+        | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+        | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32;
+    if rt_on {
+        access |= (D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0) as u32;
+    }
+    access
+}
+
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
@@ -982,14 +1010,28 @@ impl Wait {
             },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::BufferCopyBefore => {
-                let before = if scoped_copy_barrier_on() { buffer_copy_sync(crate::rt::pool().is_some()) } else { SYNC_ALL };
-                Global { sync: [before, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+                if scoped_copy_barrier_on() {
+                    let rt_on = crate::rt::pool().is_some();
+                    Global {
+                        sync: [buffer_copy_sync(rt_on), SYNC_COPY],
+                        access: [buffer_copy_access(rt_on), ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+                    }
+                } else {
+                    Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+                }
             }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             Wait::BufferCopyAfter => {
-                let after = if scoped_copy_barrier_on() { buffer_copy_sync(crate::rt::pool().is_some()) } else { SYNC_ALL };
-                Global { sync: [SYNC_COPY, after], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+                if scoped_copy_barrier_on() {
+                    let rt_on = crate::rt::pool().is_some();
+                    Global {
+                        sync: [SYNC_COPY, buffer_copy_sync(rt_on)],
+                        access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, buffer_copy_access(rt_on)],
+                    }
+                } else {
+                    Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+                }
             }
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
@@ -1698,5 +1740,7 @@ mod scoped_copy_barrier_tests {
             with_rt & (D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0 as u32),
             0
         );
+        assert_ne!(buffer_copy_access(false), ACCESS_COMMON);
+        assert_ne!(buffer_copy_access(true), buffer_copy_access(false));
     }
 }
