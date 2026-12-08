@@ -654,6 +654,40 @@ fn with_rect_fallback<T>(
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
+/// Mesh shaders the Alchemist driver refuses to make a pipeline of
+/// (`0x80070057`, A750, driver 32.0.101.9175, every one the game made in
+/// its prebuild and play logs of 8 Dec). Battlemage's driver makes them,
+/// and a B580 lost its device (`0x887A0006`) in an indirect dispatch of
+/// a list that drew three of them (4ef35022, 736b337d, e135eaf3), twice
+/// two minutes into the loading screen, on two PCs. Left out on Intel
+/// under Windows, a B580 draws what an A750 draws.
+const INTEL_LEFT_OUT_MESH: &[&str] = &[
+    "0943e7ae3cade7a9", "0c6c5a3a58e6616b", "0cbe6b2ee9a43fc6", "12c1f0c692c4bd3a",
+    "190b97af9168d89f", "1a68ef5cc0c1583c", "244ca58c13650317", "26308057e187c810",
+    "27169f320f17185b", "27a2d27f76cc5b15", "3ca04b547dcb4960", "3fe3bd9622ef16b2",
+    "45b59cf5905ce5ea", "4ee95a55be9efb2f", "4ef35022ff26c5bb", "59d93f8afd1d59fc",
+    "692cb535fafd8de9", "6cacda74294c643f", "6e039e012a6bc9fb", "70c4f59493d78540",
+    "736b337d48bc0c57", "7cee7c6ff5849172", "7d3d2b08c42b24b4", "8c94e549ea97d392",
+    "93c2e75531df8081", "9c21ed0b8e1a3435", "a0669b30ea1ce181", "a26422c01dcf5612",
+    "a449e8c47a442875", "aa017fca6b1feb21", "b296476093fcf4ae", "bce4f2509bbace8a",
+    "c07f3f551c2e4dbc", "c7ede3ef60c9fa72", "cf8988a972ec5441", "d04087a4bd8de86b",
+    "dcaeffba207fac33", "e135eaf39576263a", "e6fa69d4e90a75f8", "e9d8e635bbc4a944",
+    "f186652ca89d233f", "f5e50eb2108c425b", "f698acc9d4fa6bba", "fc771261a157cb70",
+    "fdd457cb5a6f39a8",
+];
+
+/// Whether the mesh shader `hash` is left out ([`INTEL_LEFT_OUT_MESH`]):
+/// on Intel under Windows, unless `LARP_INTEL_MESH_SKIP=0`.
+fn intel_left_out_mesh(hash: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("LARP_INTEL_MESH_SKIP").is_none_or(|v| v != "0")
+            && !crate::host::on_wine()
+            && host().is_some_and(|h| h.is_intel())
+    });
+    on && INTEL_LEFT_OUT_MESH.contains(&hash)
+}
+
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,6 +747,11 @@ impl HostPipeline {
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        }
+        if let Some(ms) = mesh
+            && intel_left_out_mesh(&ms.hash)
+        {
+            return refuse("an Intel-hanging mesh shader (LARP_INTEL_MESH_SKIP=0 makes it)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
