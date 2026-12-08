@@ -2602,8 +2602,14 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
+///
+/// larp-on-arc: a host without barycentrics (Intel Arc Alchemist) is not
+/// refused while `LARP_BARY_FALLBACK` computes them (`exact`, the default, or
+/// `approx`; see `create`). Only `LARP_BARY_FALLBACK=off` leaves the pipelines
+/// to the driver's refusal, and then the startup refusal stands.
 fn require_shader_caps(device: &ID3D12Device) {
-    let barycentrics = barycentrics_supported(device);
+    let fallback_off = std::env::var("LARP_BARY_FALLBACK").is_ok_and(|v| v.trim() == "off");
+    let barycentrics = barycentrics_supported(device).map(|has| has || !fallback_off);
     let mesh_shaders = mesh_shaders_supported(device);
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
