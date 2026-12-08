@@ -377,6 +377,17 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2G — Compute `±Inf -> 0` Scrubbing (RGB Window Flare Fix) & Heavy Settings Tuning
+
+- **Problem:** Mission 1 playthrough (`090443.log`, ~38 min, 0 crashes, 0 streamer refusals, `14.0 fps` median at `720p` + XeSS `Quality` + RT ON) revealed (a) intense pure-red/green/blue bloom/GI halos around bright sunlit windows/cracks caused by `nan_guard` clamping `±Inf -> ±64512.0` instead of `0.0`, and (b) 76 non-compile spikes (`961–5149 ms`) when VRAM overflowed to `8.9–9.3 / 7.25 GiB (123–127%)`.
+- **Changes:**
+  - `crates/larp-shader/src/emit/lower.rs` (`Lower::nan_guard`): on compute shaders (`self.s.threads.is_some() && self.s.mesh.is_none()`), scrub both `NaN` and `±Inf` to `0.0` (matching Darner's `scrub_nan` and saving 2 DXIL ops/channel) while keeping vertex/pixel/mesh exports bit-identical so 0 warmed graphics PSO blobs are invalidated.
+  - `launch_larp_arc_a580.cmd`: defaulted `LARP_KEEP_DRAWN_PIPELINES=0` to avoid preloading unused graphics PSOs from prior sessions on 8 GB VRAM.
+  - Local `settings.ini` / `menu_style.ini`: lowered heavy secondary VRAM/GPU settings (`volumetrics_quality`, `volumetrics_lighting_quality`, `reflection_quality`, `local_shadow_quality`, `shadow_soft_shadows`, `water_quality`, `water_lighting_quality`, `mirror_quality`, `particle_quality`, `decal_quality`, `subsurface_scatter_quality` → `low`; `water_reflection_res_x/y = 256/128`) while keeping `1280x720 + XeSS Quality + RTGI`; tuned `stream_budget = 3000`.
+- **Verification:** `cargo test --locked -p larp-shader --lib -- --skip ::gpu::` (`34 passed; 0 failed`), `cargo build --release --locked -p larp` clean.
+
+---
+
 ## Upcoming Backlog
 
 1. Live-test prison room & cutscenes to confirm exact folded `CS_IrradianceCache_Shade` + `CS_GenerateShadowMasks*` + paired `CS_ShadowRenderTiledMiscCB` eliminate the world-space dark blotches, and check VRAM (<7.0 GiB) + frame pacing with `twin_cache` + `stream_budget = 2400` and XeSS-FG `2x`.

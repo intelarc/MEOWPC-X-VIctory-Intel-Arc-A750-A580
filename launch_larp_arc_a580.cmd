@@ -139,7 +139,7 @@ if not exist "%ROOT%\mods"      mkdir "%ROOT%\mods"
 :: Keep mip cache bounded on 8 GB cards; disable D3D12 background shader work (prevents IGC stalls/TDR).
 if not defined LARP_KEPT_MIPS_MB         set "LARP_KEPT_MIPS_MB=64"
 if not defined LARP_D3D12_BACKGROUND     set "LARP_D3D12_BACKGROUND=0"
-if not defined LARP_KEEP_DRAWN_PIPELINES set "LARP_KEEP_DRAWN_PIPELINES=1"
+if not defined LARP_KEEP_DRAWN_PIPELINES set "LARP_KEEP_DRAWN_PIPELINES=0"
 if not defined LARP_NO_ADVISOR           set "LARP_NO_ADVISOR=1"
 if not defined LARP_SKIP_INTRO           set "LARP_SKIP_INTRO=1"
 if not defined LARP_CONTROLS             set "LARP_CONTROLS=auto"

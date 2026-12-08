@@ -6428,10 +6428,13 @@ impl<'a> Lower<'a> {
         self.as_float(picked)
     }
 
-    /// Scrubs NaN -> 0 and ±Inf -> `±max_finite` on float pixel color exports and typed UAV
-    /// float stores (`LARP_NAN_GUARD`). `strict` catches all NaN bit patterns (for known-float
-    /// targets and `legacyF16ToF32` values); non-strict catches only canonical GPU quiet NaN
-    /// (`0x7FC0_0000`, either sign) and ±Inf so integer bit patterns through float handles stay intact.
+    /// Scrubs NaN -> 0 (and on compute shaders, ±Inf -> 0; on graphics exports, ±Inf ->
+    /// `±max_finite` to preserve warmed graphics PSO blobs) on float pixel color exports and
+    /// typed UAV float stores (`LARP_NAN_GUARD`). Compute shaders scrub ±Inf to 0 so a single
+    /// overflowing reflection/GI/volumetric channel cannot turn into `64512.0` and explode
+    /// into full-screen red/green/blue bloom/GI halos. `strict` catches all NaN bit patterns;
+    /// non-strict catches canonical GPU quiet NaN (`0x7FC0_0000`) and ±Inf so integer bit
+    /// patterns through float handles stay intact.
     fn nan_guard(&mut self, f: V, strict: bool, max_finite: f32) -> V {
         if !nan_guard_on() {
             return f;
@@ -6441,6 +6444,20 @@ impl<'a> Lower<'a> {
         let mag = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mag);
         let inf_bits = self.s.m.i32(0x7F80_0000);
+        let zero = self.s.m.i32(0);
+        // Compute-only Inf -> 0 (leaves vertex/pixel/mesh DXIL bit-identical).
+        if self.s.threads.is_some() && self.s.mesh.is_none() {
+            let bad = if strict {
+                self.s.m.cmp(c, pred::IUGE, abs, inf_bits)
+            } else {
+                let quiet = self.s.m.i32(0x7FC0_0000);
+                let is_nan = self.s.m.cmp(c, pred::EQ, abs, quiet);
+                let is_inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+                self.s.m.bin(c, Bin::Or, is_nan, is_inf)
+            };
+            let r = self.s.m.select(c, bad, zero, bits);
+            return self.as_float(r);
+        }
         let nan = if strict {
             self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
         } else {
@@ -6452,7 +6469,6 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
         let big = self.s.m.i32(max_finite.to_bits());
         let big = self.s.m.bin(c, Bin::Or, sign, big);
-        let zero = self.s.m.i32(0);
         let r = self.s.m.select(c, inf, big, bits);
         let r = self.s.m.select(c, nan, zero, r);
         self.as_float(r)
