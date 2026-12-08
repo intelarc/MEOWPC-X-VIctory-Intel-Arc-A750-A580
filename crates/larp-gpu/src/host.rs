@@ -2577,6 +2577,63 @@ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
     asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
 }
 
+/// The Intel Arc generation of the host card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IntelFamily {
+    /// A-series (A310..A770): no barycentrics.
+    Alchemist,
+    /// B-series (B570, B580) and later: barycentrics.
+    Battlemage,
+}
+
+/// The host's Intel Arc family (`None`: not Intel, or under Wine without
+/// `LARP_INTEL_FAMILY`). One capability tells them apart: Alchemist has no
+/// `SV_Barycentrics` and Battlemage has them, so an Intel card that reports
+/// them is Battlemage. `LARP_INTEL_FAMILY=alchemist|battlemage` sets it
+/// (`auto`, the default, asks the card). Wine's report is the Vulkan
+/// driver's, not the card's, so there only the switch sets it.
+pub(crate) fn intel_family() -> Option<IntelFamily> {
+    static FAMILY: OnceLock<Option<IntelFamily>> = OnceLock::new();
+    *FAMILY.get_or_init(|| {
+        let set = std::env::var("LARP_INTEL_FAMILY").unwrap_or_default().trim().to_ascii_lowercase();
+        let family = match set.as_str() {
+            "alchemist" | "a" => Some(IntelFamily::Alchemist),
+            "battlemage" | "b" => Some(IntelFamily::Battlemage),
+            "" | "auto" => intel_family_of_host(),
+            other => {
+                tracing::warn!(value = other, "LARP_INTEL_FAMILY: not auto, alchemist or battlemage; asking the card");
+                intel_family_of_host()
+            }
+        };
+        tracing::info!(family = ?family, set = %set, "Intel Arc family (LARP_INTEL_FAMILY=auto|alchemist|battlemage)");
+        family
+    })
+}
+
+fn intel_family_of_host() -> Option<IntelFamily> {
+    let h = host().filter(|h| h.is_intel())?;
+    if on_wine() {
+        return None;
+    }
+    Some(intel_family_from(barycentrics_supported(&h.device)?))
+}
+
+/// Barycentrics on an Intel card: Battlemage; none: Alchemist.
+fn intel_family_from(barycentrics: bool) -> IntelFamily {
+    if barycentrics { IntelFamily::Battlemage } else { IntelFamily::Alchemist }
+}
+
+#[cfg(test)]
+mod intel_family_tests {
+    use super::*;
+
+    #[test]
+    fn barycentrics_mean_battlemage() {
+        assert_eq!(intel_family_from(true), IntelFamily::Battlemage);
+        assert_eq!(intel_family_from(false), IntelFamily::Alchemist);
+    }
+}
+
 /// Whether the device runs mesh shaders at shader model 6.6
 /// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
 /// if a required query fails.
