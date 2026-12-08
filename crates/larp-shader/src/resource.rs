@@ -136,6 +136,43 @@ pub struct RootIndexedView {
     pub shift: u8,
 }
 
+impl RootIndexedView {
+    const RAW_SLOT: u8 = 0xFF;
+    const RAW_WORD: u32 = 0x5241_5754;
+    const BOTH_WORD: u32 = 0x5241_5742;
+
+    /// Marker entry (carried in `HostShader::root_indexed_views` without changing DXIL):
+    /// descriptor `descriptor` of table `table_slot` is accessed as a RAW buffer.
+    pub fn raw_read(table_slot: u8, descriptor: u32) -> Self {
+        Self {
+            table_slot,
+            constant_slot: Self::RAW_SLOT,
+            constant_dword: Self::RAW_WORD,
+            byte_offset: descriptor.wrapping_mul(32),
+            shift: 0,
+        }
+    }
+
+    pub fn as_raw_read(&self) -> Option<u32> {
+        (self.constant_slot == Self::RAW_SLOT && self.constant_dword == Self::RAW_WORD)
+            .then_some(self.byte_offset / 32)
+    }
+
+    /// Second marker: descriptor `descriptor` of table `table_slot` is also accessed as a TYPED buffer.
+    pub fn raw_both(table_slot: u8, descriptor: u32) -> Self {
+        Self { constant_dword: Self::BOTH_WORD, ..Self::raw_read(table_slot, descriptor) }
+    }
+
+    pub fn as_raw_both(&self) -> Option<u32> {
+        (self.constant_slot == Self::RAW_SLOT && self.constant_dword == Self::BOTH_WORD)
+            .then_some(self.byte_offset / 32)
+    }
+
+    pub fn is_marker(&self) -> bool {
+        self.as_raw_read().is_some() || self.as_raw_both().is_some()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resources {
     /// Every scalar memory access by address (`s_load_*`, `s_store_*`), and
@@ -1935,7 +1972,7 @@ impl<'a> Tracer<'a> {
     /// itself only through a back edge).
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut seen = vec![false; self.p.blocks.len()];
-        let mut stack = self.p.blocks[from].exit.successors();
+        let mut stack = self.p.blocks[from].exit.successors().to_vec();
         while let Some(x) = stack.pop() {
             if x == to {
                 return true;
@@ -2041,7 +2078,7 @@ impl<'a> Tracer<'a> {
                         let Term::Value(x) = self.origin(inst.read(Reg::S(code + k))?) else {
                             return None;
                         };
-                        let lane = inst.read(Reg::V(reg + k))?;
+                        let lane = inst.read(Reg::V(reg + u16::from(k)))?;
                         let (_, read) = self.defs[x.0 as usize]?;
                         let same = reads.contains(&x)
                             && read < i

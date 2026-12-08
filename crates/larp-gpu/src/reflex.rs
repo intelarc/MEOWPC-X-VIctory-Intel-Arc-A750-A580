@@ -360,12 +360,37 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+fn parse_sleep_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether [`tick_begin`] invokes the driver's pre-tick sleep (`LARP_REFLEX_SLEEP`,
+/// default `1`). Setting `LARP_REFLEX_SLEEP=0` keeps Reflex initialized and all
+/// Streamline PCL frame markers active (required by DLSS Frame Generation) while
+/// allowing one queued frame ahead so copy-queue work can overlap with graphics
+/// work instead of waiting behind the pre-tick sleep.
+fn sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(std::env::var("LARP_REFLEX_SLEEP").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "Reflex: pre-tick CPU sleep disabled (LARP_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+            );
+        }
+        on
+    })
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::xess::xell::on_tick_begin();
+        return;
+    };
     let frame = number();
-    {
+    if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -377,13 +402,17 @@ pub fn tick_begin() {
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        let slept = before.elapsed().as_micros() as u64;
-        SLEEPS.fetch_add(1, Relaxed);
-        SLEPT_US.fetch_add(slept, Relaxed);
-        LONGEST_US.fetch_max(slept, Relaxed);
+        slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// Counts a sleep before a game tick of `us` microseconds, for [`line`].
+fn slept(us: u64) {
+    SLEEPS.fetch_add(1, Relaxed);
+    SLEPT_US.fetch_add(us, Relaxed);
+    LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// The game tick [`tick_begin`] opened has returned.
@@ -393,6 +422,8 @@ pub fn tick_end() {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::SimulationEnd);
+    } else if api().is_none() {
+        crate::xess::xell::on_tick_end();
     }
 }
 
@@ -431,7 +462,10 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::xess::xell::on_submit_begin();
+        return;
+    };
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
@@ -444,7 +478,9 @@ pub(crate) fn submit_begin() {
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+    let Some(api) = api() else {
+        return u64::from(crate::xess::xell::on_present_begin());
+    };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
@@ -463,29 +499,97 @@ pub(crate) fn presenting() -> u64 {
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::PresentEnd);
+    if frame != 0 {
+        if let Some(api) = api() {
+            mark(api, frame, Kind::PresentEnd);
+        } else {
+            crate::xess::xell::on_present_end(frame as u32);
+        }
     }
 }
 
-/// The log's line of what was counted since the last, while the mode is on.
+/// The log's lines of what was counted since the last, while the mode is
+/// on, right after the frame line (`crate::host`'s meter): the sleeps for a
+/// release build too, indented as that line's continuation, where there
+/// were any (none with `LARP_REFLEX_SLEEP=0` or without a game tick).
 pub(crate) fn line() {
-    if !ACTIVE.load(Relaxed) {
-        return;
-    }
+    // Taken while the mode is off too: sleeps from before it went off are
+    // not of the time since the last line once it is on again.
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
+    let longest = LONGEST_US.swap(0, Relaxed);
+    if !ACTIVE.load(Relaxed) {
+        crate::xess::xell::log_telemetry();
+        return;
+    }
+    if sleeps != 0 {
+        tracing::info!(
+            "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
+            sleeps,
+            slept as f64 / 1e3 / sleeps as f64,
+            longest as f64 / 1e3,
+        );
+    }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
-        LONGEST_US.swap(0, Relaxed) as f64 / 1e3,
+        longest as f64 / 1e3,
         OF_A_TICK.swap(0, Relaxed),
         OF_THEIR_OWN.swap(0, Relaxed),
         NOT_BEGUN.swap(0, Relaxed),
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+/// For tests of [`line`] through the frame meter (`crate::host`'s
+/// `meter_tests`, under their lock: the mode and the counts are
+/// process-wide).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{ACTIVE, LONGEST_US, Relaxed, SLEEPS, SLEPT_US};
+
+    /// The mode on, as if the driver had taken it, until dropped; then off
+    /// with no sleeps counted.
+    pub(crate) struct On;
+
+    impl On {
+        pub(crate) fn new() -> Self {
+            ACTIVE.store(true, Relaxed);
+            On
+        }
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Relaxed);
+            for count in [&SLEEPS, &SLEPT_US, &LONGEST_US] {
+                count.store(0, Relaxed);
+            }
+        }
+    }
+
+    /// A sleep before a game tick of `us` microseconds, counted as
+    /// `tick_begin` counts the driver's.
+    pub(crate) fn slept(us: u64) {
+        super::slept(us);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sleep_enabled;
+
+    #[test]
+    fn reflex_sleep_defaults_on_and_honors_disable_values() {
+        assert!(parse_sleep_enabled(None));
+        assert!(parse_sleep_enabled(Some("")));
+        assert!(parse_sleep_enabled(Some("1")));
+        assert!(parse_sleep_enabled(Some("true")));
+        assert!(!parse_sleep_enabled(Some("0")));
+        assert!(!parse_sleep_enabled(Some("off")));
+        assert!(!parse_sleep_enabled(Some("FALSE")));
+        assert!(!parse_sleep_enabled(Some(" no ")));
+    }
 }

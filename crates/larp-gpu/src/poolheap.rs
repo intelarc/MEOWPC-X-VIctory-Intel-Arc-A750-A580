@@ -97,7 +97,7 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Vec<Option<ID3D12Heap>>,
     places: HashMap<usize, Place>,
 }
 
@@ -227,7 +227,11 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if !crate::cardmem::share_pool_buffers() {
+            return None;
+        }
+    } else if !crate::cardmem::share_pool() {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -265,7 +269,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].as_ref()?.clone(), place.offset))
 }
 
 enum Why {
@@ -313,9 +317,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let share_textures = crate::cardmem::share_pool();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if !share_textures && m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
         for page in under(address, m.end) {
@@ -342,7 +350,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        // Keep buffers in a separate heap from textures even on Tier 2 so buffer barriers
+        // cannot race with texture ULC/CCS metadata and lingering buffers cannot pin the texture heap.
+        let heap = if one_heap {
+            usize::from(m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        } else {
+            kind(&m.desc)
+        };
+        ones.push(One { address, desc: m.desc, size, alignment, heap });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -357,7 +372,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // with it.
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let heaps_n = if one_heap { 1 } else { 3 };
+    let heaps_n = if one_heap { 2 } else { 3 };
     let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
     let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
     let mut offsets = vec![0u64; ones.len()];
@@ -378,13 +393,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
-        [D3D12_HEAP_FLAG_NONE; 3]
+        [D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_NONE]
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut heaps: Vec<Option<ID3D12Heap>> = Vec::with_capacity(heaps_n);
     let mut held = 0u64;
+    let mut made_heaps = 0usize;
     for (n, there) in placed.iter().enumerate() {
+        if there.is_empty() {
+            heaps.push(None);
+            continue;
+        }
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
         let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
@@ -407,23 +427,29 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
-        heaps.push(heap);
+        made_heaps += 1;
+        heaps.push(Some(heap));
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::debug!(
-        "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s), members overlapping only where the title has them share a page",
+    tracing::info!(
+        "alias pool: {:#x}+{:#x} laid out (placement={placement}): {} members of {}, {} MB unshared -> {} MB in {} heap(s) \
+         [placed tex={} buf={} late={} unlike={} refused={}]",
         range.0,
         range.1 - range.0,
         ones.len(),
         members.range(range.0..range.1).count(),
         own >> 20,
         held >> 20,
-        heaps.len(),
+        made_heaps,
+        COUNT[PLACED_TEXTURES].load(Relaxed),
+        COUNT[PLACED_BUFFERS].load(Relaxed),
+        COUNT[LATE].load(Relaxed),
+        COUNT[UNLIKE].load(Relaxed),
+        COUNT[REFUSED].load(Relaxed),
     );
     let places = ones
         .iter()

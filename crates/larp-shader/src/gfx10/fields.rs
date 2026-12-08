@@ -19,7 +19,7 @@ pub enum Operand {
         dwords: u8,
     },
     Vector {
-        reg: u8,
+        reg: u16,
         dwords: u8,
     },
     /// Inline constant or read-only special source, by operand code
@@ -187,8 +187,18 @@ pub enum Dpp {
 }
 
 impl Instruction {
-    /// Decodes the operand fields. `wave64` sizes lane masks.
+    /// Decodes the operand fields. `wave64` sizes lane masks. VGPRs are moved by
+    /// [`Instruction::vgpr_base`].
     pub fn fields(&self, wave64: bool) -> Fields {
+        let mut f = self.fields_raw(wave64);
+        let (d, s) = self.vgpr_base;
+        if (d, s) != (0, 0) {
+            f.move_vgprs(d, s);
+        }
+        f
+    }
+
+    fn fields_raw(&self, wave64: bool) -> Fields {
         let name = self.name().unwrap_or("");
         let w = |i: usize| self.words.get(i).copied().unwrap_or(0);
         let (w0, w1) = (w(0), w(1));
@@ -670,8 +680,47 @@ fn scalar(code: u8, dwords: u8) -> Operand {
 
 fn vector(reg: u32, dwords: u8) -> Operand {
     Operand::Vector {
-        reg: reg as u8,
+        reg: (reg & 0xFF) as u16,
         dwords,
+    }
+}
+
+impl Fields {
+    /// Adds `dst` to destination VGPRs and `src` to the others.
+    fn move_vgprs(&mut self, dst: u16, src: u16) {
+        let mv = |op: &mut Operand, by: u16| {
+            if let Operand::Vector { reg, .. } = op {
+                *reg += by;
+            }
+        };
+        match self {
+            Fields::Valu(v) => {
+                v.dst.iter_mut().for_each(|o| mv(o, dst));
+                v.src.iter_mut().for_each(|o| mv(o, src));
+            }
+            Fields::Vintrp { dst: d, src: s, .. } => {
+                mv(d, dst);
+                mv(s, src);
+            }
+            Fields::Ds { dst: d, addr, data, .. } => {
+                d.iter_mut().for_each(|o| mv(o, dst));
+                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
+            }
+            Fields::Buffer { data, addr, .. } => {
+                data.iter_mut().for_each(|o| mv(o, dst));
+                mv(addr, src);
+            }
+            Fields::Image { data, addr, .. } => {
+                mv(data, dst);
+                addr.iter_mut().for_each(|o| mv(o, src));
+            }
+            Fields::Flat { dst: d, addr, data, .. } => {
+                d.iter_mut().for_each(|o| mv(o, dst));
+                addr.iter_mut().chain(data.iter_mut()).for_each(|o| mv(o, src));
+            }
+            Fields::Exp { src: s, .. } => s.iter_mut().flatten().for_each(|o| mv(o, src)),
+            Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => {}
+        }
     }
 }
 
@@ -703,7 +752,7 @@ pub(super) fn ds_pair(name: &str) -> bool {
 }
 
 /// Dwords of a type suffix such as `b64` or `f32`.
-fn type_dwords(token: &str) -> u8 {
+pub(super) fn type_dwords(token: &str) -> u8 {
     match token {
         "b64" | "u64" | "i64" | "f64" => 2,
         _ => 1,
@@ -726,8 +775,7 @@ fn salu_dwords(name: &str) -> (u8, u8, u8) {
 }
 
 /// (vdst, [src0, src1, src2]) dwords of a VALU opcode.
-fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
-    let parts: Vec<&str> = name.split('_').collect();
+pub(super) fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
     match name {
         "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => (2, [1, 2, 2]),
         "v_ldexp_f64" | "v_trig_preop_f64" | "v_cmp_class_f64" | "v_cmpx_class_f64" => {
@@ -737,11 +785,14 @@ fn valu_dwords(name: &str) -> (u8, [u8; 3]) {
         "v_qsad_pk_u16_u8" | "v_mqsad_pk_u16_u8" => (2, [2, 1, 2]),
         "v_mqsad_u32_u8" => (4, [2, 1, 4]),
         "v_frexp_exp_i32_f64" => (1, [2; 3]),
-        _ if parts.len() == 4 && parts[1] == "cvt" => {
-            (type_dwords(parts[2]), [type_dwords(parts[3]); 3])
-        }
         _ => {
-            let n = type_dwords(parts.last().copied().unwrap_or(""));
+            let mut parts = name.split('_');
+            if let (Some(_), Some("cvt"), Some(dst), Some(src), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                return (type_dwords(dst), [type_dwords(src); 3]);
+            }
+            let n = type_dwords(name.rsplit('_').next().unwrap_or(""));
             (n, [n; 3])
         }
     }
@@ -811,5 +862,16 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_masks_high_encoding_bits_from_vintrp_vdst() {
+        let w0 = (0x32u32 << 26) | (7u32 << 18);
+        assert_eq!(vector(w0 >> 18, 1), Operand::Vector { reg: 7, dwords: 1 });
     }
 }

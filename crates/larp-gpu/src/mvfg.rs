@@ -1,6 +1,6 @@
 //! The layer's own frame generation from the title's motion vectors and depth: the third of [`crate::dlssfg`]'s
 //! generators, beside NVIDIA's and AMD's. It needs neither vendor's runtime, so it runs on any card, and it generates
-//! one, two or three frames to each of the title's (2x to 4x).
+//! one to five frames to each of the title's (2x to 6x).
 //!
 //! Ported from the frame generator written for the PS5 version of the same title (`mvfg.hlsl` says where from). Its
 //! rules were tuned there against real frames: B's texels are carried to the time being generated (the nearest wins a
@@ -31,7 +31,7 @@ use crate::host::transition;
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
 /// The most frames generated to one of the title's.
-pub(crate) const MOST: u32 = 3;
+pub(crate) const MOST: u32 = 5;
 
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
@@ -290,6 +290,7 @@ fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what:
         .map_err(|e| format!("{what} could not be made ({e})"))?;
     let made = made.ok_or_else(|| format!("{what} could not be made"))?;
     crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
+    crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
     Ok(made)
 }
 

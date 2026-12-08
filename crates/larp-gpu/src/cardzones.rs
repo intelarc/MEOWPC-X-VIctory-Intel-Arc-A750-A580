@@ -38,9 +38,18 @@
 //! ([`layers_sent`]), whose landing lands them in the order the queues ran
 //! them ([`layers_landed`]). The time between two lists' zones on a queue
 //! is the card idle, or lists that take no timestamps: the copy queue's
-//! (below), those of the layer's that are no flight's (the relay's fetch of card
-//! copies' pieces, frame generation's), and every list of a submission
-//! that was waited for at once, which lands nothing.
+//! (below), the relay's fetch of card copies' pieces, which is no flight's,
+//! and every list of a submission that was waited for at once, which lands
+//! nothing.
+//!
+//! Frame generation's lists are no flight's either: with the sums on they
+//! keep their marks themselves ([`OwnerLanded`]), and their owner lands each
+//! once its fence says the list has run, when it next looks: at the title's
+//! next present, before the next list it records, where its pacer wakes,
+//! and when frame generation goes off. That is later than the flights
+//! around it land, so a list that ran right before a report is summed in
+//! the next one, and its time is in the time between lists of the first as
+//! well: at most the lists of one of the title's frames.
 //!
 //! The copy queue's lists take none. Its timestamps are a query heap of
 //! their own kind, and under vkd3d-proton the copy queue is the card's
@@ -65,6 +74,8 @@
 //! start (`d3d12_command_list_EndQuery`). A stretch runs to the
 //! next mark, so it holds what the title recorded after the work it is
 //! named for (clears, copies, barriers) and the layer's own work there.
+//! The layer's upscaler is the exception: a mark behind it
+//! ([`AFTER_UPSCALER`]) ends its stretch where its work ends.
 //! Marks a full list could not take are counted ([`FULL`]): their work is
 //! in the stretch of the list's last mark. With the sums on, the time
 //! between the end of one list and the start of the next on a queue goes
@@ -102,6 +113,13 @@ use windows::core::Interface;
 /// its first draw or dispatch there (clears, copies, barriers).
 pub(crate) const START: &str = "list start, before a draw or dispatch";
 
+/// The mark behind the layer's answer to the title's upscaler dispatch
+/// ([`own`]; `crate::dlss`, `crate::fsr`): what the title records from
+/// there to its next draw or dispatch (copies, clears, barriers), which
+/// the stretches of the upscaler and of the layer's work with it would
+/// hold otherwise.
+pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
 pub(crate) fn times() -> bool {
@@ -109,22 +127,35 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
-/// Whether lists take timestamps at all in this run.
+/// Whether lists take timestamps right now (Tracy, `LARP_CARD_TIMES`, or a sampled
+/// frame of `crate::profiler`).
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || crate::profiler::gpu_sample_active()
+}
+
+/// Whether per-pipeline GPU sums/gaps are being gathered right now.
+#[inline(always)]
+fn any_sums() -> bool {
+    times() || crate::profiler::gpu_sample_active()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    any_sums()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() {
+        4095
+    } else if crate::profiler::gpu_prof_enabled() {
+        511
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -175,6 +206,13 @@ struct Mark {
     name: Cow<'static, str>,
 }
 
+struct IndirectProbe {
+    back: ID3D12Resource,
+    at: *const u32,
+}
+
+const PROBE_CAP: usize = 64;
+
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
@@ -183,12 +221,17 @@ struct Marks {
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
+    /// Non-zero frame number when this recording was sampled for `crate::profiler`.
+    sample_frame: u64,
     /// Timestamps the close copied out (0: none): one for each mark and
     /// the close's.
     closed: usize,
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// Diagnostic readback for `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`) indirect args.
+    indirect_probe: Option<IndirectProbe>,
+    indirect_entries: Vec<(usize, u64)>,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -209,14 +252,21 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if self.key.load(Ordering::Relaxed) == 0 {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        m.indirect_entries.clear();
+        (m.on, m.sample_frame, m.closed, m.probed) = (false, 0, 0, false);
     }
+}
+
+/// Discards any recorded marks on a list that is skipped without submission,
+/// so `landed` does not read stale or unpopulated GPU timestamps for it.
+pub(crate) fn discard(list: &HostList) {
+    list.zones.reset();
 }
 
 /// A heap of `count` timestamps for a list and its read-back buffer: one
@@ -255,6 +305,59 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
+fn make_indirect_probe() -> Option<IndirectProbe> {
+    let device = &crate::host::host()?.device;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: (PROBE_CAP * 12) as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut at = std::ptr::null_mut();
+    unsafe {
+        device
+            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+            .ok()?;
+        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+    }
+    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+    Some(IndirectProbe { back: back?, at: at.cast() })
+}
+
+/// Copies the 12-byte `(x, y, z)` indirect dispatch arguments of `2561af9577c47289`
+/// on sampled frames so `landed_on` can log exact group counts alongside GPU ms.
+pub(crate) fn probe_indirect_dispatch(list: &HostList, src: &ID3D12Resource, src_offset: u64, va: u64) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("LARP_PROBE_INDIRECT").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    }) || !on()
+    {
+        return;
+    }
+    let mut m = list.zones.marks();
+    if !m.on || (m.sample_frame == 0 && !times()) || m.indirect_entries.len() >= PROBE_CAP {
+        return;
+    }
+    if m.indirect_probe.is_none() {
+        m.indirect_probe = make_indirect_probe();
+    }
+    let Some(probe) = &m.indirect_probe else {
+        return;
+    };
+    let slot = m.indirect_entries.len();
+    let mark_idx = m.marks.len().saturating_sub(1);
+    unsafe {
+        list.list.CopyBufferRegion(&probe.back, (slot * 12) as u64, src, src_offset, 12);
+    }
+    m.indirect_entries.push((mark_idx, va));
+}
+
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
@@ -287,7 +390,9 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        let sample = crate::profiler::gpu_sample_frame();
+        m.sample_frame = sample;
+        m.on = times() || sample != 0 || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -297,7 +402,12 @@ fn marked(
         return;
     }
     if m.marks.len() == limit() {
-        FULL.fetch_add(1, Ordering::Relaxed);
+        if times() {
+            FULL.fetch_add(1, Ordering::Relaxed);
+        }
+        if m.sample_frame != 0 {
+            crate::profiler::note_gpu_full_mark();
+        }
         return;
     }
     let at = m.marks.len() as u32;
@@ -311,7 +421,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if list.zones.key.load(Ordering::Relaxed) == 0 {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -330,7 +440,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = (times() || m.sample_frame != 0) && PROBES.fetch_add(1, Ordering::Relaxed).is_multiple_of(PROBE_EVERY);
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -347,7 +457,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
 /// A list's read-back of its timestamps is on the card behind its last
 /// timestamp, in the time before the next list ([`between`]). One close in
 /// this many measures it, on lists as they come.
-const PROBE_EVERY: u64 = 8;
+pub(crate) const PROBE_EVERY: u64 = 8;
 
 /// The closes since the start, for [`PROBE_EVERY`].
 static PROBES: AtomicU64 = AtomicU64::new(0);
@@ -392,7 +502,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(any_sums() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -411,14 +521,14 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.zones.reset();
     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
     layer.sent = Sending::default();
-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
+    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
-    if !on() {
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
     let at = list.as_raw() as usize;
@@ -427,13 +537,110 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
-                && times()
+                && (times() || layer.zones.marks().sample_frame != 0)
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
             }
         }
     });
+}
+
+/// What a mark of the layer's own work under `name` is told from the one
+/// before it by ([`OnList::key`]).
+fn key(name: &'static str) -> u64 {
+    name.as_ptr() as u64 | 1
+}
+
+/// Marks a list its owner lands keeps ([`OwnerLanded`]): frame generation's
+/// take two.
+const OWNER_LANDED_MARKS: usize = 2;
+
+/// The marks of a list of the layer's own that is no flight's (frame
+/// generation's, `crate::dlssfg`): its owner sends it to the graphics
+/// queue itself, and lands it once it knows the list has run. With the
+/// sums on only; nothing otherwise.
+#[derive(Default)]
+pub(crate) struct OwnerLanded {
+    zones: OnList,
+    /// How the list was sent, a submission of its own.
+    sent: Sending,
+}
+
+impl OwnerLanded {
+    /// At the start of `list`, open: its first timestamp, under `name`.
+    /// The marks of a run before it that did not land ([`Self::landed`])
+    /// are dropped.
+    pub(crate) fn begin(&mut self, list: &ID3D12GraphicsCommandList, name: &'static str) {
+        if !times() {
+            return;
+        }
+        self.zones.reset();
+        {
+            let mut m = self.zones.marks();
+            if m.stamps.is_none() {
+                // Its marks, the close's, and a measured read-back's.
+                m.stamps = stamps(OWNER_LANDED_MARKS as u32 + 2);
+            }
+            if m.stamps.is_none() {
+                return;
+            }
+        }
+        marked(list, &self.zones, key(name), None, Cow::Borrowed(name));
+    }
+
+    /// Before work of another kind is recorded into `list`: a mark under
+    /// `name`, if the last one was under another. Nothing if [`Self::begin`]
+    /// took no timestamp; a mark past [`OWNER_LANDED_MARKS`] is not taken
+    /// but counted ([`FULL`]).
+    pub(crate) fn mark(&self, list: &ID3D12GraphicsCommandList, name: &'static str) {
+        if !times() {
+            return;
+        }
+        let key = key(name);
+        if self.zones.key.load(Ordering::Relaxed) == key {
+            return;
+        }
+        let taken = self.zones.marks().marks.len();
+        if taken == 0 {
+            return;
+        }
+        if taken == OWNER_LANDED_MARKS {
+            FULL.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        marked(list, &self.zones, key, None, Cow::Borrowed(name));
+    }
+
+    /// Before `list` is closed and sent to the graphics queue, behind
+    /// everything recorded into it: [`close`] for it, and how it is sent.
+    pub(crate) fn close(&mut self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList) {
+        if !times() {
+            return;
+        }
+        close_on(list, &self.zones);
+        if self.zones.marks().closed != 0 {
+            self.sent = Sending::now(host, crate::queues::GRAPHICS);
+        }
+    }
+
+    /// The list was closed and not sent after all: nothing of it lands.
+    pub(crate) fn not_sent(&mut self) {
+        if times() {
+            self.zones.reset();
+        }
+    }
+
+    /// The card has run the list, which the caller knows by the fence it
+    /// signalled behind it: [`landed`] for it, once for each run. Lists of
+    /// one owner land in the order they ran.
+    pub(crate) fn landed(&mut self) {
+        if !times() {
+            return;
+        }
+        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
+        self.zones.reset();
+    }
 }
 
 /// A wait a host queue was told to make before it runs what is sent to it
@@ -451,7 +658,7 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if any_sums() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
@@ -489,6 +696,10 @@ impl Sending {
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
+
+    fn parts(self) -> (u64, u64, u8) {
+        (self.submission, self.clock, self.behind)
+    }
 }
 
 thread_local! {
@@ -501,7 +712,7 @@ thread_local! {
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
-    if !times() {
+    if !any_sums() {
         return;
     }
     if SENT.get().submission == 0 {
@@ -523,7 +734,7 @@ pub(crate) fn sent_at() -> Sending {
 /// the layer's own that run before its title list of place `run` (in the
 /// order they run) are recorded: those not placed yet are placed there.
 pub(crate) fn layers_before(run: usize, queue: usize) {
-    if !on() {
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
     LAYERS.with(|layers| {
@@ -539,7 +750,7 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 /// (the sends ahead first). For its flight, which lands them
 /// ([`layers_landed`]).
 pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
-    if !on() {
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return Vec::new();
     }
     layers_before(runs, queue);
@@ -552,10 +763,10 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
 /// lists of the layer's own it recorded are not read, as its title lists
 /// are not.
 pub(crate) fn layers_unread() {
-    if !on() {
+    SENT.take();
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
-    SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
 }
@@ -614,7 +825,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    if list.zones.key.load(Ordering::Relaxed) == 0 {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -629,15 +840,18 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    let mut end = t[m.closed - 1];
+    let rb_ticks = if m.probed {
+        let rb = t[m.closed].saturating_sub(end);
+        end = end.max(t[m.closed]);
+        rb
+    } else {
+        0
+    };
     if times() {
         sum(queue, &m.marks, t);
-        // The list's end: its close, or behind the read-back a close that
-        // measured it took first, so that the time to the next list holds
-        // one read-back as any list's does.
-        let mut end = t[m.closed - 1];
         if m.probed {
-            READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
-            end = end.max(t[m.closed]);
+            READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(rb_ticks);
         }
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             start: t[0],
@@ -645,6 +859,50 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             sent,
             last: m.marks[m.marks.len() - 1].name.clone(),
         });
+    }
+    if !m.indirect_entries.is_empty()
+        && let Some(probe) = &m.indirect_probe
+    {
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(queue))
+            .map_or(0, |(_, hz)| hz);
+        let mut parts = Vec::with_capacity(m.indirect_entries.len());
+        let mut max_groups = 0u64;
+        let mut max_ms = 0.0f64;
+        for (i, &(mark_idx, va)) in m.indirect_entries.iter().enumerate() {
+            let (x, y, z) = unsafe {
+                let p = probe.at.add(i * 3);
+                (*p, *p.add(1), *p.add(2))
+            };
+            let groups = u64::from(x) * u64::from(y) * u64::from(z);
+            let ms = if hz > 0 && mark_idx + 1 < t.len() {
+                t[mark_idx + 1].saturating_sub(t[mark_idx]) as f64 * 1e3 / hz as f64
+            } else {
+                0.0
+            };
+            max_groups = max_groups.max(groups);
+            max_ms = max_ms.max(ms);
+            parts.push(format!("({x},{y},{z})={groups} [{ms:.2}ms @{va:#x}]"));
+        }
+        tracing::info!(
+            frame = m.sample_frame,
+            n = m.indirect_entries.len(),
+            max_groups,
+            max_ms = format_args!("{max_ms:.2}"),
+            "2561af9577c47289 indirect args: {}",
+            parts.join(", ")
+        );
+    }
+    if m.sample_frame != 0 {
+        crate::profiler::record_gpu_list(
+            queue,
+            m.sample_frame,
+            m.marks.iter().map(|mk| mk.name.as_ref()),
+            t,
+            end,
+            sent.parts(),
+            rb_ticks,
+        );
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
         return;
@@ -840,7 +1098,10 @@ pub(crate) fn report() {
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
-        let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(queue))
+            .map(|(_, hz)| hz)
+            .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
@@ -971,8 +1232,211 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if any_sums() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{AFTER_UPSCALER, START};
+    use crate::ffx::Library;
+
+    /// The card's time is summed by a mark's name: two kinds of work under
+    /// one name are one row, and a name changed changes the rows a report
+    /// is read by.
+    #[test]
+    fn the_upscalers_and_the_work_around_them_have_card_names_of_their_own() {
+        let names = [
+            START,
+            crate::dlss::CARD_UPSCALING,
+            crate::fsr::card_name(Library::Amd),
+            crate::fsr::card_name(Library::Ditto),
+            crate::dlssfg::CARD_INPUTS,
+            AFTER_UPSCALER,
+            crate::hudless::CARD_COPY,
+        ];
+        let wanted = [
+            "list start, before a draw or dispatch",
+            "layer: DLSS upscaling",
+            "layer: FSR upscaling",
+            "layer: DittoSR upscaling",
+            "layer: frame generation's copies of depth and motion vectors",
+            "the title's work behind its upscaler dispatch",
+            "layer: frame generation's copy of the colour without the interface",
+        ];
+        assert_eq!(names, wanted);
+    }
+}
+
+#[cfg(test)]
+mod owner_landed_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_COMMON, ID3D12CommandAllocator, ID3D12Fence,
+    };
+
+    const NOTHING: &str = "test: nothing recorded";
+    const FIRST: &str = "test: the first copies";
+    const SECOND: &str = "test: the second copies";
+    const REFUSED: &str = "test: a mark past the list's two";
+    const UNSENT: &str = "test: a list not sent";
+    const UNLANDED: &str = "test: a run not landed";
+
+    /// The bytes of each buffer the copies read and write.
+    const BYTES: u64 = 256 << 20;
+
+    /// A buffer of [`BYTES`] on the card.
+    fn buffer(host: &crate::host::Host) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        let state = D3D12_RESOURCE_STATE_COMMON;
+        // SAFETY: plain object creation.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut made,
+            )
+        }
+        .expect("a buffer on the card");
+        made.expect("a buffer on the card")
+    }
+
+    /// The sum under `name` on the graphics queue, if a list landed one.
+    fn summed(name: &str) -> Option<Sum> {
+        let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
+        sums.as_ref().and_then(|sums| sums.get(name).copied())
+    }
+
+    /// With a D3D12 device and the sums on (the switch is read once, so it
+    /// is set for the whole process):
+    /// `LARP_CARD_TIMES=1 <larp-gpu test binary> --ignored owner_landed`.
+    /// Without the switch nothing is taken and there is nothing to check.
+    #[test]
+    #[ignore = "requires a D3D12 device and LARP_CARD_TIMES=1"]
+    fn a_list_its_owner_lands_is_summed_stretch_by_stretch_under_its_names() {
+        if !times() {
+            eprintln!("skipped: LARP_CARD_TIMES is not set, so no list takes timestamps");
+            return;
+        }
+        let host = crate::host::host().expect("a D3D12 device");
+        // SAFETY: plain object creation.
+        let (allocator, list, fence) = unsafe {
+            let allocator: ID3D12CommandAllocator = host
+                .device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = host
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (allocator, list, fence)
+        };
+        let (from, to) = (buffer(host), buffer(host));
+        let copies = || {
+            for _ in 0..4 {
+                // SAFETY: an open list and two live buffers of this size.
+                unsafe { list.CopyBufferRegion(&to, 0, &from, 0, BYTES) };
+            }
+        };
+        let open = || {
+            // SAFETY: the list's last run is over, or it never ran.
+            unsafe {
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+            }
+        };
+        let run = |value: u64| {
+            // SAFETY: an open list, closed before it runs; our fence.
+            unsafe { list.Close().unwrap() };
+            host.run_own(&list, &fence, value).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            // SAFETY: our fence.
+            while unsafe { fence.GetCompletedValue() } < value {
+                assert!(std::time::Instant::now() < until, "the list did not run");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut marks = OwnerLanded::default();
+
+        // Work behind the second mark only; a third mark is not taken but
+        // counted (other tests' lists may count theirs meanwhile).
+        open();
+        marks.begin(&list, NOTHING);
+        marks.mark(&list, FIRST);
+        copies();
+        let full = FULL.load(Ordering::Relaxed);
+        marks.mark(&list, REFUSED);
+        assert!(FULL.load(Ordering::Relaxed) > full);
+        marks.close(host, &list);
+        run(1);
+        marks.landed();
+
+        // A run that is not landed: the list's next run drops its marks.
+        open();
+        marks.begin(&list, UNLANDED);
+        marks.close(host, &list);
+        run(2);
+
+        // Work behind the first mark; the same name again is no mark; a
+        // second landing of one run adds nothing.
+        open();
+        marks.begin(&list, SECOND);
+        copies();
+        marks.mark(&list, SECOND);
+        marks.close(host, &list);
+        run(3);
+        marks.landed();
+        marks.landed();
+
+        // A list closed and not sent lands nothing.
+        open();
+        marks.begin(&list, UNSENT);
+        marks.close(host, &list);
+        // SAFETY: an open list.
+        unsafe { list.Close().unwrap() };
+        marks.not_sent();
+        marks.landed();
+
+        let (first, second) = (summed(FIRST).expect(FIRST), summed(SECOND).expect(SECOND));
+        let nothing = summed(NOTHING).expect(NOTHING);
+        eprintln!(
+            "ticks: {NOTHING} {}, {FIRST} {}, {SECOND} {}",
+            nothing.ticks, first.ticks, second.ticks
+        );
+        assert_eq!(
+            (first.stretches, second.stretches, nothing.stretches),
+            (1, 1, 1)
+        );
+        assert!(first.ticks > 0 && second.ticks > 0);
+        // The control: a stretch holds the work behind its own mark only.
+        assert!(nothing.ticks < first.ticks / 100);
+        for name in [REFUSED, UNSENT, UNLANDED] {
+            assert!(summed(name).is_none(), "{name}");
+        }
     }
 }
