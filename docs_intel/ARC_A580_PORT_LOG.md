@@ -364,6 +364,19 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2F — Scoped Buffer Copy Barriers (PR #771), `known_on_disk` Blob Index (PR #779), & Streaming Thrash Fix
+
+- **Root cause of 2.5–3.5 s open-world stalls in `080333.log`:** `stream_budget = 2400` starved the title's virtual streaming pool (`g_mem_stream_starved`), peaking at `190.7M refusals/min` (~3.1M/s) and freezing the title main thread (`idle_gap=3375.8 ms`, `title=3374.4 ms`, GPU 95% idle) as the game continuously evicted and reloaded objects/textures. Meanwhile `settings.ini` still had `bvh_quality = medium` (above Series S `low`).
+- **Changes (`Cache: NONE`, 0 PSO blob invalidations):**
+  - `crates/larp-gpu/src/barriers.rs`, `crates/larp-gpu/src/list.rs`: added `Wait::BufferCopyBefore` / `Wait::BufferCopyAfter` gated by `LARP_SCOPED_COPY_BARRIER` (default ON, `=0` reverts to `SYNC_ALL`). Buffer-only `copy_owned` copies now sync `INDEX_INPUT | ALL_SHADING | COPY | EXECUTE_INDIRECT | CLEAR_UAV` (+ RTAS build/copy/postbuild bits when `crate::rt::pool().is_some()`), avoiding `RENDER_TARGET`/`DEPTH_STENCIL`/`RESOLVE` pipeline stalls.
+  - `crates/larp-gpu/src/pipeline/blobs.rs`: added lazy `known_on_disk` in-memory index (`OnceLock<RwLock<HashSet<String>>>`) populated once from the scoped 2-hex-char bucket tree (`scan_known_on_disk`), updated by the writer thread before clearing `pending` and evicted on missing/damaged reads. Eliminates per-pipeline `fs::metadata` / `NotFound` syscalls while preserving PR #376 scoping.
+  - Local config: restored `stream_budget = 3400` in `menu_style.ini` (with `texture_detail = 2 levels down` still capping texture VRAM) and reverted `bvh_quality = default` (Series S `low`) in `settings.ini`.
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: `401 passed; 0 failed` (including `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` and `barriers::scoped_copy_barrier_tests`).
+  - `cargo build --release --locked -p larp`: clean, 0 `larp-gpu` warnings.
+
+---
+
 ## Upcoming Backlog
 
 1. Live-test prison room & cutscenes to confirm exact folded `CS_IrradianceCache_Shade` + `CS_GenerateShadowMasks*` + paired `CS_ShadowRenderTiledMiscCB` eliminate the world-space dark blotches, and check VRAM (<7.0 GiB) + frame pacing with `twin_cache` + `stream_budget = 2400` and XeSS-FG `2x`.
