@@ -388,8 +388,38 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2H (2026-12-08/09) — Update-Thread XeLL, CCS-Safe `poolheap` Barriers, Acid-Green Firefly Fix & Shadow Artifact Resolution
+
+- **Resolved visual bugs (all live-verified gone on Arc A580):**
+  1. **Acid-green / magenta starburst glow on glossy & glass surfaces** (`crates/larp-gpu/src/xess/sanitize.rs`, `Cache: NONE`, 0 PSO invalidations): Frame-by-frame video audit (`2026-12-08 21-40-52.mp4`) proved the flares came from pixel-shader `nan_guard` clamping `+Inf -> 65504.0` passing through `xess/sanitize.rs` (`65000.0` cap) into XeSS and bloom. Replaced non-finite, `>1024.0`, and extreme chroma-skewed spikes (`mx > cap && mx > mn * 8.0 + 16.0`) with the valid 4-cardinal neighbor average and hue-preservingly clamped remaining HDR to `hdr_cap = 64.0` (`LARP_XESS_HDR_MAX` root constant). Added `sanitize_hlsl_compiles` unit test (`larp-gpu`: `403 passed; 0 failed`). Live-verified: green starburst completely gone.
+  2. **Dancing black shadow blobs ("бегающие блобики" on curtain/doorframe/eaves) & curved blocky kitchen-floor shadow arc (`5cf00dc39042edaf`):** A/B bisection (`LARP_SKIP_PIPELINES` + `LARP_ALIAS_SHARE` + `DepthBias` + `RT TMin`) isolated the floor arc to `5cf00dc39042edaf` (`CS_GenerateShadowMasks_Checkerboard_NoHair`) and ruled out `poolheap`, DSV remapping, and `slotfree`. Root cause was Phase 2G's local `settings.ini` downgrades (`directional_shadow_quality`, `global_illumination_quality`, `lighting_quality`, `local_shadow_quality`, `shadow_soft_shadows = low`), which cut RTGI/shadow denoising and checkerboard local-shadow precision. Reverting all 5 settings to `default` eliminated both the dancing blobs and the blocky floor shadow arc completely.
+- **Stability & latency fixes (uncommitted on `intel-arc`):**
+  - `crates/larp-shader/src/emit/mod.rs`: excluded `a53a7977fe762268` and `be14e72d86362031` from `intel_exact_fold` (avoids 115–2,306 ms Arc A580 L2 GRF spills).
+  - `crates/larp-gpu/src/{reflex.rs,host.rs,xess/fg.rs,xess/fg_abi.rs}`: wired update-thread Intel XeLL (`Backend::Xell`) with XeSS-FG frame-ID sync.
+  - `crates/larp-gpu/src/{poolheap.rs,resource.rs,barriers.rs,cardmem.rs}`: fixed `0x80070057` (`E_INVALIDARG`) `Close()` failure on `ALLOW_SIMULTANEOUS_ACCESS` placed textures (`CreatePlacedResource2` in `D3D12_BARRIER_LAYOUT_COMMON`, fixed `LAYOUT_COMMON`, `flags=0`, valid `SYNC_NONE`/`ACCESS_NO_ACCESS` pairing; unit test `simultaneous_texture_barrier_keeps_common_rules_valid`, 0 `Close()` errors across live runs).
+  - `launch_larp_arc_a580.cmd`: set `LARP_CARD_COPIES_MB=0`.
+- **`poolheap` performance & VRAM audit (`002225` vs `002410` vs `002657` / `013305`):**
+  - At matched `848×480` indoor scene (`~2,600 draws`): `LARP_ALIAS_SHARE=buffers` ran **`23.7–24.5 fps` (`gfx_q = 50.0 ms`, `pools = 2,149 MiB`, `DXGI = 7,279–7,300 MiB`)** vs `all` (`ALLOW_SIMULTANEOUS_ACCESS` / `LAYOUT_COMMON`) at `23.7–24.2 fps` (`gfx_q = 52.0–54.5 ms`, `+2.0–4.5 ms` GPU from disabling hardware CCS compression on ~350 textures; only `~33 MiB` net VRAM saved on fresh boot because unshared textures are created lazily while Tier-1 heaps allocate eagerly).
+  - After frame resets (`002657` `#4860`, `013305` `#6060`), `all` leaked **`+436 MiB`** (`alias pool 639 -> 1,075 MiB`, pushing `DXGI Dedicated` to `8,424–8,508 MiB`, `118–120%` of budget).
+
+---
+
+## Phase 2I (2026-12-09) — `2561af9577c47289` 2.7× Optimization, Global Barrier Dedup, 8 GB VRAM Trims & Intel `buffers` Default
+
+- **Compute hotspot optimization (`shaders/replace/2561af9577c47289.compute.hlsl` — `ptfx_CS_lightAtlas_Sprite`, 0 graphics PSO invalidations):**
+  - Stripped `1,710` redundant decompiler `precise` qualifiers (preserving the 11 bit-trick / `R9G9B9E5` mantissa-bias vars), eliminated `845` proven `v_mul_legacy_f32` zero-check ternaries, vectorized `33` scalar `Load<uint>` calls in the inner per-light & clip-plane loops into `7× Load4 + 1× Load3 + 1× Load2`, and added `select(isfinite(...))` UAV output scrubbing.
+  - DXIL shrunk **`135,480 → 115,124 B`** (`19,822 → 15,660` lines, `fcmp 1,182 → 113`, `select 1,561 → 667`, `br 729 → 547`). Rebuilt cleanly via `--prebuild-compute` (`compiled 1, cached 2678, unwritten_blobs 0`, 0 graphics blobs invalidated).
+  - Live Arc A580 result (`033540.log` vs `024328.log`): **`2561af9577c47289` median dropped `7.23 → 2.72 ms` (2.66× faster, avg `5.01 → 2.88 ms`)**; switching to `1664×936` (`960×544` XeSS XMX Quality) raised median FPS **`11.30 → 13.00 fps`**.
+- **Intel `buffers`-only alias default, global barrier dedup & 8 GB VRAM trims (`Cache: NONE`, 0 PSO invalidations):**
+  - `crates/larp-gpu/src/cardmem.rs`: trimmed `LARP_ALIAS_SHARE` env whitespace and defaulted Intel Arc (`<10 GiB`) to `AliasShare::BuffersOnly` (restores hardware CCS compression on ~350 RTs/UAVs and eliminates the `+436 MiB` frame-reset texture-heap leak; override via `LARP_ALIAS_SHARE=all|buffers|0`).
+  - `crates/larp-gpu/src/barriers.rs`: deduplicated exact duplicate `D3D12_GLOBAL_BARRIER` entries in `Read::keep` / `Read::dedup_globals` (+ unit test `dedup_globals_removes_exact_duplicates_preserving_order`).
+  - `crates/larp-gpu/src/{host.rs,shadow.rs,allocators.rs}`: on `<10 GiB` cards, capped card-mapped `Pool::Bind` scratch to `64 MiB` (`SPARE_MOST` `128 → 32 MiB`, overflowing cleanly to `UPLOAD`), capped `WINDOW_MAPPED_MOST_SMALL_CARD` `192 → 64 MiB`, and capped idle `FREE` command allocators to `12` when over VRAM target.
+- **Verification (`035416.log` vs `033540.log`, `1664×936`, `larp-gpu`: `404 passed; 0 failed`):**
+  - `min FPS` jumped **`2.90 → 7.30 fps` (+2.5×)**, `max FPS` **`17.80 → 22.30 fps` (+25%)**, `gfx_q` `106.3 → 104.3 ms` (indoor `15.9` vs `13.5 fps`, `−5.3 ms`), `Card pools` `5,637 → 5,394 MiB` (`−243 MiB`), `allocators alive` `39 (20 free) → 31 (9 free)`. Note: testing `stream_budget = 2800` triggered `9.2M` streamer refusals/min; reverted to `3000` (0 refusals).
+
+---
+
 ## Upcoming Backlog
 
-1. Live-test prison room & cutscenes to confirm exact folded `CS_IrradianceCache_Shade` + `CS_GenerateShadowMasks*` + paired `CS_ShadowRenderTiledMiscCB` eliminate the world-space dark blotches, and check VRAM (<7.0 GiB) + frame pacing with `twin_cache` + `stream_budget = 2400` and XeSS-FG `2x`.
-2. Optional: test reverting `settings.ini` `bvh_quality = medium` back to Series S `default` (`low`) if additional RT FPS / VRAM headroom is desired.
-3. Optional A/B test of `LARP_INTEL_WAVE16=all` on live open-world FPS.
+1. Port merge-safe, isolated CPU/stutter wins from `dsvk/bandaid` (`LARP_PATCH_CLZERO=1` for Intel CPUs, `LARP_COMPILE_ASYNC=1` / `LARP_PIPE_SKIP=wide`, and clean copy/view picks) without touching heavy upstream hub paths.
+2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
