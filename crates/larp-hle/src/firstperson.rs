@@ -18,6 +18,9 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
+/// View contexts (`larp_game::hooks::FirstPerson::view_context`): 0 on foot, 1 to 4 by vehicle class.
+const CONTEXTS: usize = 5;
+
 use larp_game::hooks::{FirstPerson as FirstPersonHooks, ViewStateLayout};
 use larp_loader::callhook::{self, Regs};
 
@@ -103,6 +106,42 @@ pub fn set(on: bool) {
 
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// larp-on-arc: the pad's View button (camera-cycle prompt B) steps into first
+/// person past the farthest third-person distance, and back to the nearest
+/// from first person, as the previous game's view cycle does (`fp_view_cycle`).
+static VIEW_CYCLE: AtomicBool = AtomicBool::new(true);
+/// larp-on-arc: first or third person kept per view context, as the title keeps
+/// its third-person distance per context (`fp_per_context`): third person on
+/// foot and first person in a car each come back when that context does.
+static PER_CONTEXT: AtomicBool = AtomicBool::new(true);
+/// Per view context: [`KNOWN`] once seen, [`IN_FP`] when first person was its view.
+static BY_CONTEXT: [AtomicU8; CONTEXTS] = [const { AtomicU8::new(0) }; CONTEXTS];
+const KNOWN: u8 = 1;
+const IN_FP: u8 = 2;
+/// The view context of the last tick (`u32::MAX` before the first).
+static LAST_CONTEXT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// See [`VIEW_CYCLE`].
+pub fn set_view_cycle(on: bool) {
+    VIEW_CYCLE.store(on, Ordering::Relaxed);
+}
+
+pub fn view_cycle() -> bool {
+    VIEW_CYCLE.load(Ordering::Relaxed)
+}
+
+/// See [`PER_CONTEXT`]. Turned on again, each context starts from the view it has then.
+pub fn set_per_context(on: bool) {
+    if on && !PER_CONTEXT.load(Ordering::Relaxed) {
+        BY_CONTEXT.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+    }
+    PER_CONTEXT.store(on, Ordering::Relaxed);
+}
+
+pub fn per_context() -> bool {
+    PER_CONTEXT.load(Ordering::Relaxed)
 }
 
 /// Sets the target first-person horizontal FOV in 16:9-equivalent degrees (`None` restores title default).
@@ -283,10 +322,28 @@ struct ViewStateOps {
     update_presets: unsafe fn(*mut u8),
     is_gameplay_dominant: fn() -> bool,
     native_fp_pressed: fn() -> bool,
+    /// The camera-cycle prompt the pad's View button fires (`CYCLE_PROMPT_B`).
+    view_pressed: fn() -> bool,
+    /// `view_context()`, clamped below [`CONTEXTS`].
+    view_context: fn() -> u32,
 }
 
 fn title_native_fp_pressed() -> bool {
     title_prompt_fired(NATIVE_FP_PROMPT_HASH)
+}
+
+fn title_view_pressed() -> bool {
+    title_prompt_fired(CYCLE_PROMPT_B)
+}
+
+fn title_view_context() -> u32 {
+    let Some(rt) = VS_RT.get() else {
+        return 0;
+    };
+    // SAFETY: `view_context()` takes no arguments and reads the player's ped, on
+    // the update thread this runs on (`title+0xD47B40`).
+    let context = unsafe { std::mem::transmute::<usize, extern "C" fn() -> u32>(rt.view_context)() };
+    context.min(CONTEXTS as u32 - 1)
 }
 
 /// Whether the prompt `hash` fired this tick (`PromptFired`, `title+0x14C9A0`,
@@ -418,6 +475,28 @@ unsafe fn title_update_presets(vs: *mut u8) {
 /// # Safety
 /// `vs` is the live view-state object matching `layout` on the update thread.
 unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewStateOps) {
+    let context = (ops.view_context)().min(CONTEXTS as u32 - 1);
+    let last = LAST_CONTEXT.swap(context, Ordering::Relaxed);
+    // A new context (into or out of a vehicle) brings back the view it had last.
+    if PER_CONTEXT.load(Ordering::Relaxed) && last != context {
+        let kept = BY_CONTEXT[context as usize].load(Ordering::Relaxed);
+        let want = kept & IN_FP != 0;
+        if kept & KNOWN != 0 && want != on() {
+            ON.store(want, Ordering::Release);
+            NATIVE_SYNC.store(if want { SYNC_ON } else { SYNC_OFF }, Ordering::Release);
+        }
+    }
+    // SAFETY: as this function's.
+    unsafe { step_view_state_in(vs, layout, ops, context) };
+    // Whatever changed the view this tick (F7, the menu, D-pad Down + Y, View) is this context's now.
+    BY_CONTEXT[context as usize].store(KNOWN | if on() { IN_FP } else { 0 }, Ordering::Relaxed);
+}
+
+/// [`step_view_state`] in one view context.
+///
+/// # Safety
+/// As [`step_view_state`].
+unsafe fn step_view_state_in(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewStateOps, context: u32) {
     // SAFETY: caller guarantees `vs` is a valid live view-state matching `layout`.
     unsafe {
         let mode_ptr = vs.add(layout.mode_at).cast::<u32>();
@@ -463,6 +542,32 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
                 }
             }
             return;
+        }
+
+        // larp-on-arc: the View button reaches first person. Fired once a press, in
+        // first person too (where the title steps nothing: its cycle runs while the
+        // mode is third person, `title+0x42243CD`). `+0x84` is how many distances
+        // are on offer (3, or 1 where only one is; 0 in first person), `+0xAC` the
+        // one in use (0 nearest).
+        if VIEW_CYCLE.load(Ordering::Relaxed) && (ops.view_pressed)() && director_override == 0 && gameplay_dominant {
+            let offered = u32::from(vs.add(VIEW_COUNT_AT).read());
+            let dist = vs.add(DIST_MODE_AT).cast::<u32>().read_unaligned();
+            if mode == THIRD_PERSON && offered > 0 && dist + 1 >= offered && !suppressed {
+                // Past the farthest: first person, entered below this tick; the title's
+                // own step after this hook then finds first person and moves nothing.
+                ON.store(true, Ordering::Release);
+                APPLIED.store(false, Ordering::Relaxed);
+                NATIVE_SYNC.store(SYNC_ON, Ordering::Release);
+            } else if mode == FIRST_PERSON {
+                // Back to the nearest distance, kept as this context's preference, which
+                // the exit applies. The exit waits for the next tick: this tick the
+                // title's step would take the same press for one more distance.
+                ON.store(false, Ordering::Release);
+                APPLIED.store(true, Ordering::Relaxed);
+                NATIVE_SYNC.store(SYNC_OFF, Ordering::Release);
+                vs.add(PREF_DIST_AT + 4 * context as usize).cast::<u32>().write_unaligned(1);
+                return;
+            }
         }
 
         if on() {
@@ -531,6 +636,8 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
         update_presets: title_update_presets,
         is_gameplay_dominant: title_is_gameplay_dominant,
         native_fp_pressed: title_native_fp_pressed,
+        view_pressed: title_view_pressed,
+        view_context: title_view_context,
     };
     if trace_on() {
         // SAFETY: `vs` is the live view-state object on the update thread.
@@ -586,8 +693,9 @@ const CYCLE_PROMPT_A: u32 = 0xBD4A_4D8D;
 const CYCLE_PROMPT_B: u32 = 0xB363_75C2;
 /// Byte offset of the view-state's current third-person distance mode.
 const DIST_MODE_AT: usize = 0xAC;
-/// Byte offset of the view-state's cycling switch (`0` while first person, per #2767).
-const CYCLE_ON_AT: usize = 0x84;
+/// Byte offset of how many third-person distances are on offer (u8: 3, 1 where
+/// only one is, 0 in first person; read by the title's cycle).
+const VIEW_COUNT_AT: usize = 0x84;
 /// Byte offset of the five per-context preferred distances (`GetPreferredDistance`).
 const PREF_DIST_AT: usize = 0xBC;
 
@@ -625,7 +733,7 @@ unsafe fn trace(vs: *const u8, rt: &ViewStateRuntime) {
         let u32_at = |at: usize| vs.add(at).cast::<u32>().read_unaligned();
         let prefs: [u32; 5] = std::array::from_fn(|i| u32_at(PREF_DIST_AT + 4 * i));
         let context = std::mem::transmute::<usize, extern "C" fn() -> u32>(rt.view_context)();
-        (u32_at(rt.layout.mode_at), u32_at(DIST_MODE_AT), vs.add(CYCLE_ON_AT).read(), prefs, context)
+        (u32_at(rt.layout.mode_at), u32_at(DIST_MODE_AT), vs.add(VIEW_COUNT_AT).read(), prefs, context)
     };
     let buttons = crate::modules::gameinput::last_pad_buttons();
     let Ok(mut last) = TRACE_LAST.lock() else { return };
@@ -638,7 +746,7 @@ unsafe fn trace(vs: *const u8, rt: &ViewStateRuntime) {
     *last = now;
     drop(last);
     tracing::info!(
-        "fp trace: fired [{}{}{}] mode {mode} dist {dist} context {context} cycle_on {cycle_on} \
+        "fp trace: fired [{}{}{}] mode {mode} dist {dist} context {context} offered {cycle_on} \
          prefs {prefs:?} pressed {} held {} option {}",
         if fired_fp { "1P/3P " } else { "" },
         if fired_a { "cycleA " } else { "" },
@@ -802,8 +910,8 @@ mod tests {
     }
 
     unsafe fn mock_get_pref_dist(vs: *mut u8) -> u32 {
-        // SAFETY: test-owned 0x100-byte buffer.
-        unsafe { vs.add(0xBC).cast::<u32>().read_unaligned() }
+        // SAFETY: test-owned 0x100-byte buffer; the context's preference, as the title's.
+        unsafe { vs.add(0xBC + 4 * MOCK_CONTEXT.load(Ordering::Relaxed) as usize).cast::<u32>().read_unaligned() }
     }
 
     unsafe fn mock_apply_dist_mode(vs: *mut u8, dist: u32, _fallback: u32) {
@@ -813,6 +921,120 @@ mod tests {
 
     static MOCK_GAMEPLAY_DOM: AtomicBool = AtomicBool::new(true);
     static MOCK_NATIVE_FP_PRESSED: AtomicBool = AtomicBool::new(false);
+    static MOCK_VIEW_PRESSED: AtomicBool = AtomicBool::new(false);
+    static MOCK_CONTEXT: AtomicU32 = AtomicU32::new(0);
+    /// The view-state tests drive the module's statics (`ON`, `APPLIED`, ...): one at a time.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn mock_view_pressed() -> bool {
+        MOCK_VIEW_PRESSED.load(Ordering::Relaxed)
+    }
+
+    fn mock_view_context() -> u32 {
+        MOCK_CONTEXT.load(Ordering::Relaxed)
+    }
+
+    /// One tick, and the press gone (a prompt fires once a press).
+    fn tick(vs: &mut [u8]) {
+        // SAFETY: test-owned 0x100-byte buffer matching `TEST_LAYOUT`.
+        unsafe { step_view_state(vs.as_mut_ptr(), &TEST_LAYOUT, &MOCK_OPS) };
+        MOCK_VIEW_PRESSED.store(false, Ordering::Relaxed);
+    }
+
+    /// Settled state for a view test: option off, third person at the nearest
+    /// distance, three distances offered, both larp-on-arc switches on.
+    fn fresh() -> Vec<u8> {
+        set(false);
+        APPLIED.store(false, Ordering::Relaxed);
+        LAST_CONTEXT.store(u32::MAX, Ordering::Relaxed);
+        BY_CONTEXT.iter().for_each(|c| c.store(0, Ordering::Relaxed));
+        set_view_cycle(true);
+        PER_CONTEXT.store(true, Ordering::Relaxed);
+        MOCK_NATIVE_FP_PRESSED.store(false, Ordering::Relaxed);
+        MOCK_VIEW_PRESSED.store(false, Ordering::Relaxed);
+        MOCK_GAMEPLAY_DOM.store(true, Ordering::Relaxed);
+        MOCK_CONTEXT.store(0, Ordering::Relaxed);
+        let _ = take_native_sync();
+        let mut vs = make_vs();
+        vs[VIEW_COUNT_AT] = 3;
+        vs
+    }
+
+    #[test]
+    fn view_steps_from_the_farthest_distance_into_first_person_and_back_to_the_nearest() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut vs = fresh();
+        // Not at the farthest: the title's own step, nothing of ours.
+        wr32(&mut vs, DIST_MODE_AT, 1);
+        MOCK_VIEW_PRESSED.store(true, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+        assert!(!on());
+        // At the farthest: first person in the same tick (the title's step then finds it).
+        wr32(&mut vs, DIST_MODE_AT, 2);
+        MOCK_VIEW_PRESSED.store(true, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+        assert!(on());
+        assert_eq!(take_native_sync(), Some(true));
+        // View in first person: nothing this tick, so the title's step cannot take it too...
+        vs[VIEW_COUNT_AT] = 0;
+        MOCK_VIEW_PRESSED.store(true, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+        assert!(!on());
+        assert_eq!(take_native_sync(), Some(false));
+        assert_eq!(rd32(&vs, PREF_DIST_AT), 1);
+        // ...and third person at the nearest distance the next.
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+        assert_eq!(rd32(&vs, DIST_MODE_AT), 1);
+        // Switched off: View is the title's alone.
+        vs[VIEW_COUNT_AT] = 3;
+        wr32(&mut vs, DIST_MODE_AT, 2);
+        set_view_cycle(false);
+        MOCK_VIEW_PRESSED.store(true, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+        // Only one distance offered: View goes straight between the two views.
+        set_view_cycle(true);
+        vs[VIEW_COUNT_AT] = 1;
+        wr32(&mut vs, DIST_MODE_AT, 0);
+        MOCK_VIEW_PRESSED.store(true, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+    }
+
+    #[test]
+    fn each_view_context_keeps_its_own_view() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut vs = fresh();
+        // On foot: third person, seen once.
+        tick(&mut vs);
+        // Into a car (context 1): first seen, keeps the view it has; first person asked there.
+        MOCK_CONTEXT.store(1, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+        set(true);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+        // Out of the car: on foot's third person comes back.
+        MOCK_CONTEXT.store(0, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), THIRD_PERSON);
+        assert!(!on());
+        assert_eq!(take_native_sync(), Some(false));
+        // Back in: first person again.
+        MOCK_CONTEXT.store(1, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+        assert_eq!(take_native_sync(), Some(true));
+        // Switched off: a context change leaves the view as it is.
+        set_per_context(false);
+        MOCK_CONTEXT.store(0, Ordering::Relaxed);
+        tick(&mut vs);
+        assert_eq!(rd32(&vs, 0x98), FIRST_PERSON);
+    }
 
     unsafe fn mock_update_presets(_vs: *mut u8) {}
 
@@ -831,6 +1053,8 @@ mod tests {
         update_presets: mock_update_presets,
         is_gameplay_dominant: mock_is_gameplay_dominant,
         native_fp_pressed: mock_native_fp_pressed,
+        view_pressed: mock_view_pressed,
+        view_context: mock_view_context,
     };
 
     fn make_vs() -> Vec<u8> {
@@ -856,6 +1080,9 @@ mod tests {
 
     #[test]
     fn native_view_state_toggle_handles_suppressions_prompt_sync_and_exit() {
+        let _one = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        MOCK_CONTEXT.store(0, Ordering::Relaxed);
+        MOCK_VIEW_PRESSED.store(false, Ordering::Relaxed);
         let mut vs = make_vs();
         let ext_flag = AtomicU8::new(1);
         set(false);
