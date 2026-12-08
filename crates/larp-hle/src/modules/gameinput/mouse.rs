@@ -151,6 +151,12 @@ const MENU_CAP_IDLE: u8 = 0;
 const MENU_CAP_F10_PENDING: u8 = 1;
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
+/// The capture was let go because the title's pause menu opened; taken back
+/// when it closes.
+static PAUSE_RELEASED: AtomicBool = AtomicBool::new(false);
+/// The title's pause menu or frontend is shown (`mousehook::is_pause_menu_active`),
+/// as the cursor watcher last read it.
+static PAUSE_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 /// True while the player holds `right_stick_mouse` (default Alt) under
 /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -2541,6 +2547,41 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// Starts, once, the thread that tells the window when the title's pause
+/// menu or the F10 menu opens or closes: an empty message (`WM_NULL`) to
+/// the window, on whose thread [`handle_window_message`] then lets the
+/// mouse go or takes it back. Without it the cursor changed only at the
+/// next mouse move, so it stayed on screen after F10 closed.
+#[cfg(windows)]
+fn start_cursor_watcher() {
+    // The tests drive the messages themselves (and count the posts).
+    if cfg!(test) {
+        return;
+    }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-cursor".into())
+            .spawn(|| {
+                let (mut pause_was, mut menu_was) = (false, false);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    let pause = crate::mousehook::is_pause_menu_active();
+                    PAUSE_OPEN_HINT.store(pause, Ordering::Relaxed);
+                    let menu = crate::settings::is_open();
+                    if pause != pause_was || menu != menu_was {
+                        let hwnd = match raw_input_hwnd() {
+                            0 => capture_hwnd(),
+                            h => h,
+                        };
+                        os_post_cursor_sync(hwnd);
+                    }
+                    (pause_was, menu_was) = (pause, menu);
+                }
+            });
+    });
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2561,6 +2602,7 @@ pub fn handle_window_message(
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            PAUSE_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
@@ -2605,6 +2647,12 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
     }
+    start_cursor_watcher();
+    let pause_open = PAUSE_OPEN_HINT.load(Ordering::Relaxed);
+    if pause_open && !on_map && !menu_open && owns_capture(target) {
+        set_capture(hwnd, false);
+        PAUSE_RELEASED.store(true, Ordering::Relaxed);
+    }
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) {
@@ -2616,14 +2664,17 @@ pub fn handle_window_message(
             return false;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
-        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || PAUSE_RELEASED.load(Ordering::Relaxed))
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
+        && !pause_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        PAUSE_RELEASED.store(false, Ordering::Relaxed);
     }
 
     match message {
@@ -2645,6 +2696,7 @@ pub fn handle_window_message(
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                PAUSE_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -2655,6 +2707,7 @@ pub fn handle_window_message(
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     MAP_RELEASED.store(false, Ordering::Relaxed);
+                    PAUSE_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
@@ -2678,6 +2731,7 @@ pub fn handle_window_message(
             };
             if target != 0 && owns_focus {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
+                PAUSE_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
@@ -4454,6 +4508,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            PAUSE_RELEASED.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);

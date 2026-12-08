@@ -4,6 +4,29 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// The title's window belongs to a title thread, which stops reading its
+/// messages while it waits for pipelines (minutes on a loading screen when
+/// Intel's compiler makes thousands). After 5 s Windows puts a "Not
+/// Responding" ghost over it with a "Close the program" button that ends
+/// the run; with ghosting off the window only stops repainting until the
+/// thread reads its messages again. `LARP_WINDOW_GHOSTING=1` keeps Windows'
+/// ghost.
+fn keep_window_while_busy() {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("LARP_WINDOW_GHOSTING").is_some_and(|v| v == "1") {
+            return;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn DisableProcessWindowsGhosting();
+        }
+        // SAFETY: takes nothing and only sets a flag of this process, before
+        // any window of it is made.
+        unsafe { DisableProcessWindowsGhosting() };
+    }
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -20,6 +43,7 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    keep_window_while_busy();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = larp_loader::prepare(&original)?;

@@ -939,17 +939,49 @@ fn igc_concurrency_limit() -> usize {
         {
             return n;
         }
+        // 6 on Intel: one process making the listed pipelines on an A750
+        // (154 s each, the driver's cache cold) made 746 with one compile
+        // at once, 1,976 with three and 3,551 with six, no watchdog hang and
+        // 2.0 GB private at most in each. The A580's compiler abort came with
+        // 17 at once (9 workers and 8 title threads, no gate).
         if crate::host::host().is_some_and(|h| h.is_intel()) {
             tracing::info!(
-                limit = 3,
-                bg_limit = 1,
-                "pipeline blobs: capping concurrent runtime Intel IGC compiles (LARP_IGC_CONCURRENCY to override)"
+                limit = INTEL_IGC_LIMIT,
+                bg_limit = INTEL_IGC_LIMIT - 1,
+                "pipeline blobs: capping concurrent runtime Intel IGC compiles (LARP_IGC_CONCURRENCY to override); all of them for the queue while the title is held"
             );
-            3
+            INTEL_IGC_LIMIT
         } else {
             0
         }
     })
+}
+
+/// Runtime Intel compiles at once ([`igc_concurrency_limit`]).
+const INTEL_IGC_LIMIT: usize = 6;
+
+/// How many of the `limit` compiles the queue's workers may have at once:
+/// all but one, which stays free for a pipeline the title waits for (the
+/// title's own requests also go first while any wait), and all of them
+/// while the title is held at its menu, where it draws nothing that needs
+/// one. Before, the queue had `limit - 2` (one of three on Intel), so a
+/// loading screen made about two pipelines a second whatever the workers.
+fn background_limit(limit: usize, holding: bool) -> usize {
+    if limit <= 1 || holding { limit.max(1) } else { limit - 1 }
+}
+
+#[cfg(test)]
+mod background_limit_tests {
+    use super::background_limit;
+
+    #[test]
+    fn the_queue_leaves_one_for_the_title_unless_held() {
+        assert_eq!(background_limit(6, false), 5);
+        assert_eq!(background_limit(6, true), 6);
+        assert_eq!(background_limit(2, false), 1);
+        assert_eq!(background_limit(1, false), 1);
+        assert_eq!(background_limit(1, true), 1);
+    }
 }
 
 fn acquire_igc_gate() -> IgcGateGuard {
@@ -961,7 +993,7 @@ fn acquire_igc_gate() -> IgcGateGuard {
         return IgcGateGuard { gated: false, background: false };
     }
     let fg = FOREGROUND.get();
-    let bg_limit = if limit <= 1 { 1 } else { limit.saturating_sub(2).max(1) };
+    let bg_limit = background_limit(limit, super::make::holding_input());
     let (lock, cv) = igc_gate();
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
     if fg {

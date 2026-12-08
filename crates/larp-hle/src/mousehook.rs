@@ -332,6 +332,26 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title shows its pause menu (Esc / Start, the options under
+/// it) or its frontend: the mouse is let go there, so the cursor shows, and
+/// taken back once it closes (`mouse::handle_window_message`).
+pub fn is_pause_menu_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 || *((base + MENU_PAUSE) as *const u8) != 0 {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU);
+        }
+    }
+    false
+}
+
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
 /// build 1.0.2.1 (its hook's prologue matches).
 ///

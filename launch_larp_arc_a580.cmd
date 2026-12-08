@@ -62,7 +62,6 @@ if /i "%~1"=="--hold" (
 )
 if /i "%~1"=="--no-hold" (
     set "LARP_SKIP_MENU_HOLD=1"
-    if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=2"
     shift
     goto :parse_args
 )
@@ -145,7 +144,6 @@ if not defined LARP_SKIP_INTRO           set "LARP_SKIP_INTRO=1"
 if not defined LARP_CONTROLS             set "LARP_CONTROLS=auto"
 if not defined LARP_DISPLAY_MODE         set "LARP_DISPLAY_MODE=windowed"
 if not defined LARP_SKIP_MENU_HOLD       set "LARP_SKIP_MENU_HOLD=1"
-if "%LARP_SKIP_MENU_HOLD%"=="1" if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=2"
 :: Optional overrides:
 ::   set LARP_RT=0                  (disable DXR 1.1 RT for A/B)
 ::   set LARP_LANE_PAIRS=1          (re-enable LanePairs rule on Intel; off by default to avoid IGC hang)
