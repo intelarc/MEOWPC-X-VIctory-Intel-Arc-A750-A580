@@ -1967,14 +1967,20 @@ impl HostTexture {
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
         let bytes = host_bytes(desc);
+        let flags = desc.Flags.0 as u32;
+        let initial_layout = if flags & (windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 as u32) != 0 {
+            crate::barriers::LAYOUT_COMMON
+        } else {
+            layout
+        };
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: std::sync::Mutex::new(Layouts { all: initial_layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
-            flags: desc.Flags.0 as u32,
+            flags,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2011,6 +2017,10 @@ impl HostTexture {
         self.rest
     }
 
+    pub(crate) fn simultaneous(&self) -> bool {
+        self.flags & (windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0 as u32) != 0
+    }
+
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
@@ -2026,6 +2036,9 @@ impl HostTexture {
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
+        if self.simultaneous() {
+            return;
+        }
         let [mips, slices, planes] = self.shape;
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if sub[1] == 0 && sub[0] == u32::MAX {
@@ -2373,14 +2386,21 @@ fn host_texture(
         let mut texture: Option<ID3D12Resource> = None;
         if let Some((pool_heap, offset)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+            let mut placed_desc = desc1;
+            placed_desc.Flags = crate::poolheap::placed_texture_flags(&plain);
+            let placed_layout = if (placed_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS).0 != 0 {
+                D3D12_BARRIER_LAYOUT_COMMON
+            } else {
+                D3D12_BARRIER_LAYOUT(state as i32)
+            };
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
-                    &desc1,
-                    D3D12_BARRIER_LAYOUT(state as i32),
+                    &placed_desc,
+                    placed_layout,
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,

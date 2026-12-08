@@ -275,13 +275,15 @@ enum AliasShare {
 }
 
 fn alias_share_mode() -> AliasShare {
-    static ASKED: std::sync::LazyLock<Option<AliasShare>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") | Ok("all") => Some(AliasShare::All),
-            Ok("buffers") => Some(AliasShare::BuffersOnly),
-            Ok("0") | Ok("none") => Some(AliasShare::None),
+    static ASKED: std::sync::LazyLock<Option<AliasShare>> = std::sync::LazyLock::new(|| {
+        let raw = std::env::var("LARP_ALIAS_SHARE").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "all" => Some(AliasShare::All),
+            "buffers" => Some(AliasShare::BuffersOnly),
+            "0" | "none" => Some(AliasShare::None),
             _ => None,
-        });
+        }
+    });
     if let Some(mode) = *ASKED {
         return mode;
     }
@@ -293,14 +295,21 @@ fn alias_share_mode() -> AliasShare {
     if !under {
         return AliasShare::None;
     }
-    // Intel Arc ULC/CCS compression metadata corrupts aliased placed textures
-    // (`poolheap`) on fresh boot (glossy-surface rainbow), whereas raw linear
-    // buffers (`ALLOW_ONLY_BUFFERS`) have no CCS metadata and save ~260–300 MiB.
-    if larp_shader::emit::host_is_intel() {
-        AliasShare::BuffersOnly
-    } else {
-        AliasShare::All
-    }
+    // On Intel Arc (<10 GiB), aliasing textures requires ALLOW_SIMULTANEOUS_ACCESS which disables
+    // hardware CCS compression (+2-5 ms GPU) and leaks texture heaps on frame reset while saving
+    // little over lazy texture creation. Default to buffer-only aliasing on Intel (override via
+    // LARP_ALIAS_SHARE=all|buffers|0).
+    let mode = if larp_shader::emit::host_is_intel() { AliasShare::BuffersOnly } else { AliasShare::All };
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let label = match mode {
+            AliasShare::None => "none",
+            AliasShare::BuffersOnly => "buffers",
+            AliasShare::All => "all",
+        };
+        tracing::info!(mode = label, "alias pool: sharing mode selected");
+    });
+    mode
 }
 
 /// Whether the host copies of the title's alias pool textures share memory

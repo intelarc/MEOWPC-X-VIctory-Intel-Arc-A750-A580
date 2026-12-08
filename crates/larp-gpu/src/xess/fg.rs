@@ -7,7 +7,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -76,6 +76,7 @@ struct State {
     present_id: u32,
     slept: Option<u32>,
     presenting: bool,
+    used_reflex: bool,
     last_present: Option<Instant>,
 }
 
@@ -91,6 +92,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     present_id: 0,
     slept: None,
     presenting: false,
+    used_reflex: false,
     last_present: None,
 });
 
@@ -100,6 +102,7 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 
 static LIVE: AtomicBool = AtomicBool::new(false);
 static XELL_ON: AtomicBool = AtomicBool::new(false);
+static XELL_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 static LAST_SHOWN: AtomicU32 = AtomicU32::new(1);
 static MAX_INTERPOLATED: AtomicU32 = AtomicU32::new(0);
@@ -300,6 +303,60 @@ pub(crate) fn active_for_inputs() -> bool {
 #[allow(dead_code)]
 pub(crate) fn low_latency() -> bool {
     LIVE.load(Relaxed) && XELL_ON.load(Relaxed)
+}
+
+/// True when XeSS-FG owns (or will own) the Intel XeLL context so `crate::reflex`
+/// can drive `xellSleep` on the update thread and correlate frame IDs into `before_present`.
+pub(crate) fn xell_ready() -> bool {
+    XELL_HANDLE.load(Acquire) != 0 || will_own_xell()
+}
+
+pub(crate) fn xell_set_mode(on: bool) -> i32 {
+    let raw = XELL_HANDLE.load(Acquire);
+    if raw == 0 {
+        return 0;
+    }
+    let Ok(fg) = load_lib() else { return -1 };
+    let mode = abi::SleepParams { minimum_interval_us: 0, bits: if on { abi::SLEEP_LOW_LATENCY } else { 0 } };
+    // SAFETY: process-lifetime XeLL context handle; valid sleep params.
+    let code = unsafe { (fg.xell_sleep_mode)(raw as abi::Xell, &mode) };
+    if abi::ok(code) {
+        XELL_ON.store(on, Relaxed);
+        0
+    } else {
+        code
+    }
+}
+
+pub(crate) fn xell_sleep(frame: u64) -> i32 {
+    if !sleep_on() {
+        return 0;
+    }
+    let raw = XELL_HANDLE.load(Acquire);
+    if raw == 0 {
+        return 0;
+    }
+    let Ok(fg) = load_lib() else { return -1 };
+    // SAFETY: process-lifetime XeLL context; invoked without holding `STATE` so Present is never blocked.
+    let code = unsafe { (fg.xell_sleep)(raw as abi::Xell, frame as u32) };
+    if abi::ok(code) { 0 } else { code }
+}
+
+pub(crate) fn xell_marker(frame: u64, kind: u32) -> i32 {
+    let raw = XELL_HANDLE.load(Acquire);
+    if raw == 0 {
+        return 0;
+    }
+    let Ok(fg) = load_lib() else { return -1 };
+    // SAFETY: process-lifetime XeLL context handle.
+    let code = unsafe { (fg.xell_marker)(raw as abi::Xell, frame as u32, kind) };
+    if kind == abi::SIMULATION_START {
+        // SAFETY: stamp input sampling right after simulation begins on the update thread.
+        unsafe {
+            let _ = (fg.xell_marker)(raw as abi::Xell, frame as u32, abi::INPUT_SAMPLE);
+        }
+    }
+    if abi::ok(code) { 0 } else { code }
 }
 
 pub(crate) fn shown_per_frame() -> u32 {
@@ -537,7 +594,10 @@ pub(crate) fn swap_chain(
     }
     if s.xell.is_null() {
         match make_xell(fg, device) {
-            Ok(xell) => s.xell = xell,
+            Ok(xell) => {
+                s.xell = xell;
+                XELL_HANDLE.store(xell as usize, Release);
+            }
             Err(why) => {
                 tracing::warn!("XeSS-FG: {why}; frame generation stays off");
                 s.refused = true;
@@ -608,7 +668,7 @@ pub(crate) fn window_destroyed() {
 }
 
 /// Records XeSS-FG input copies (`RV_ONLY_NOW`) into `copy` before `copy.close()` and `Present`.
-pub(crate) fn before_present(copy: &HostList) {
+pub(crate) fn before_present(copy: &HostList, reflex_frame: u64) {
     let Ok(fg) = load_lib() else { return };
     let mut s = state();
     if s.live.is_none() {
@@ -640,24 +700,33 @@ pub(crate) fn before_present(copy: &HostList) {
         .replace(Instant::now())
         .map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
     let mismatch = s.mismatch;
-    let State { xell, live, present_id, slept, presenting, .. } = &mut *s;
+    let State { xell, live, present_id, slept, presenting, used_reflex, .. } = &mut *s;
     let Some(live) = live.as_mut() else { return };
-    let (xell, id) = (*xell, *present_id);
-    let mark = |m: u32| {
-        // SAFETY: live XeLL context.
-        unsafe { (fg.xell_marker)(xell, id, m) };
-    };
-    if *slept != Some(id) {
-        if sleep_on() {
+    let xell = *xell;
+    let id = if reflex_frame != 0 {
+        *used_reflex = true;
+        *present_id = reflex_frame as u32;
+        reflex_frame as u32
+    } else {
+        *used_reflex = false;
+        let id = *present_id;
+        let mark = |m: u32| {
             // SAFETY: live XeLL context.
-            unsafe { (fg.xell_sleep)(xell, id) };
+            unsafe { (fg.xell_marker)(xell, id, m) };
+        };
+        if *slept != Some(id) {
+            if sleep_on() {
+                // SAFETY: live XeLL context.
+                unsafe { (fg.xell_sleep)(xell, id) };
+            }
+            *slept = Some(id);
+            mark(abi::SIMULATION_START);
         }
-        *slept = Some(id);
-        mark(abi::SIMULATION_START);
-    }
-    mark(abi::SIMULATION_END);
-    mark(abi::RENDERSUBMIT_START);
-    mark(abi::RENDERSUBMIT_END);
+        mark(abi::SIMULATION_END);
+        mark(abi::RENDERSUBMIT_START);
+        mark(abi::RENDERSUBMIT_END);
+        id
+    };
     let count = interpolated(count_asked, live.max);
     let on = match (fresh, count) {
         (Some(inputs), Some(_)) if !mismatch => match tag(fg, live.handle, copy, id, inputs, frame_ms) {
@@ -694,7 +763,10 @@ pub(crate) fn before_present(copy: &HostList) {
     }
     // SAFETY: initialized context.
     unsafe { (fg.set_present_id)(live.handle, id) };
-    mark(abi::PRESENT_START);
+    if !*used_reflex {
+        // SAFETY: live XeLL context (when `reflex` is active, `present_begin` already stamped `PRESENT_START`).
+        unsafe { (fg.xell_marker)(xell, id, abi::PRESENT_START) };
+    }
     *presenting = true;
     (if live.enabled { &PRESENTS_ON } else { &PRESENTS_OFF }).fetch_add(1, Relaxed);
 }
@@ -768,14 +840,17 @@ fn tag(
 pub(crate) fn after_present() {
     let Ok(fg) = load_lib() else { return };
     let mut s = state();
-    let State { xell, live, present_id, slept, presenting, .. } = &mut *s;
+    let State { xell, live, present_id, slept, presenting, used_reflex, .. } = &mut *s;
     let Some(live) = live.as_ref() else { return };
     if !std::mem::take(presenting) {
         return;
     }
     let xell = *xell;
-    // SAFETY: live XeLL context.
-    unsafe { (fg.xell_marker)(xell, *present_id, abi::PRESENT_END) };
+    let reflex_driven = *used_reflex;
+    if !reflex_driven {
+        // SAFETY: live XeLL context.
+        unsafe { (fg.xell_marker)(xell, *present_id, abi::PRESENT_END) };
+    }
     let mut status = abi::PresentStatus::default();
     // SAFETY: initialized context.
     let code = unsafe { (fg.last_present_status)(live.handle, &mut status) };
@@ -795,15 +870,17 @@ pub(crate) fn after_present() {
             );
         }
     }
-    *present_id = present_id.wrapping_add(1);
-    let next = *present_id;
-    if sleep_on() {
+    if !reflex_driven {
+        *present_id = present_id.wrapping_add(1);
+        let next = *present_id;
+        if sleep_on() {
+            // SAFETY: live XeLL context.
+            unsafe { (fg.xell_sleep)(xell, next) };
+        }
+        *slept = Some(next);
         // SAFETY: live XeLL context.
-        unsafe { (fg.xell_sleep)(xell, next) };
+        unsafe { (fg.xell_marker)(xell, next, abi::SIMULATION_START) };
     }
-    *slept = Some(next);
-    // SAFETY: live XeLL context.
-    unsafe { (fg.xell_marker)(xell, next, abi::SIMULATION_START) };
 }
 
 #[allow(dead_code)]

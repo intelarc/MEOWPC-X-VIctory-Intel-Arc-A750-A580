@@ -64,7 +64,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
     ID3D12Resource,
 };
 
@@ -220,6 +221,23 @@ pub(crate) fn buffer_desc(size: u64) -> D3D12_RESOURCE_DESC {
     }
 }
 
+fn intel_can_alias_texture(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && desc.SampleDesc.Count <= 1
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 == 0
+}
+
+/// On Intel Arc, aliased placed textures use `ALLOW_SIMULTANEOUS_ACCESS` so the driver disables
+/// hardware CCS compression metadata (preventing stale-CCS glossy rainbow across aliased pool
+/// members). Depth-stencil and MSAA textures are excluded and stay committed.
+pub(crate) fn placed_texture_flags(desc: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_FLAGS {
+    if larp_shader::emit::host_is_intel() && intel_can_alias_texture(desc) {
+        desc.Flags | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+    } else {
+        desc.Flags
+    }
+}
+
 fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
     (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format, a.SampleDesc.Count, a.SampleDesc.Quality, a.Flags)
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
@@ -231,7 +249,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         if !crate::cardmem::share_pool_buffers() {
             return None;
         }
-    } else if !crate::cardmem::share_pool() {
+    } else if !crate::cardmem::share_pool()
+        || (larp_shader::emit::host_is_intel() && !intel_can_alias_texture(desc))
+    {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -306,22 +326,28 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         alignment: u64,
         heap: usize,
     }
+    let intel = larp_shader::emit::host_is_intel();
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
+    // On Intel Arc, always separate RT/DS, non-RT/DS textures, and buffers into distinct heaps
+    // so color RT metadata cannot overlap compute UAV textures.
+    let one_heap = !intel
+        && unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+            )
+        }
+        .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let share_textures = crate::cardmem::share_pool();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
-        if !share_textures && m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        if m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            && (!share_textures || (intel && !intel_can_alias_texture(&m.desc)))
+        {
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
@@ -336,15 +362,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
+            let mut query_desc = m.desc;
+            query_desc.Flags = placed_texture_flags(&m.desc);
             // SAFETY: a plain query on a live device.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[query_desc]) };
             if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
                 by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
                 continue;
             }
             // What it takes made castable, where the host says: no less
             // than that.
-            let castable = castable_info(host, &m.desc, &m.casts);
+            let castable = castable_info(host, &query_desc, &m.casts);
             (
                 info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),

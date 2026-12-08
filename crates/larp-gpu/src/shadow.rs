@@ -353,7 +353,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
-const WINDOW_MAPPED_MOST_SMALL_CARD: u64 = 192 << 20;
+const WINDOW_MAPPED_MOST_SMALL_CARD: u64 = 64 << 20;
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader

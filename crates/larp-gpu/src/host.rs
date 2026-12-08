@@ -4255,9 +4255,18 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    size: u64,
     /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
     /// ([`fill_late`]); an upload heap's buffer may only be read.
     card: bool,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.card {
+            SCRATCH_ON_CARD_ALIVE.fetch_sub(self.size, Ordering::Relaxed);
+        }
+    }
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -4289,6 +4298,8 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST_SMALL_CARD: u64 = 32 << 20;
+const SCRATCH_CARD_MOST_SMALL_CARD: u64 = 64 << 20;
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -4317,15 +4328,21 @@ const SPARE_MOST: u64 = 128 << 20;
 ///
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static SCRATCH_ON_CARD_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    let small = crate::cardmem::small_card();
+    let allow_card = !small
+        || (crate::cardmem::may_place(size)
+            && SCRATCH_ON_CARD_ALIVE.load(Ordering::Relaxed).saturating_add(size) <= SCRATCH_CARD_MOST_SMALL_CARD);
+    if allow_card && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
+        SCRATCH_ON_CARD_ALIVE.fetch_add(size, Ordering::Relaxed);
         return Some((buffer, data, true));
     }
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
@@ -4384,6 +4401,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        size,
         card,
     })
 }
@@ -4398,8 +4416,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let spare_most = if crate::cardmem::small_card() { SPARE_MOST_SMALL_CARD } else { SPARE_MOST };
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -17140,7 +17159,7 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             if xess_fg {
-                crate::xess::fg::before_present(copy);
+                crate::xess::fg::before_present(copy, crate::reflex::presenting());
             }
             crate::cardzones::layer_close(list);
             copy.close();

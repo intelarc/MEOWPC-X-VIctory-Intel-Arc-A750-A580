@@ -322,12 +322,16 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     use windows::core::Interface;
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
+    // SAFETY: plain query on a live resource.
+    let simultaneous = (unsafe { texture.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS).0 != 0;
+    let (layout, to) = if simultaneous { (LAYOUT_COMMON, LAYOUT_COMMON) } else { (layout, to) };
     let resource = texture.as_raw();
     // (UNDEFINED holds no access, and is left and entered with no sync.)
     let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
@@ -773,6 +777,22 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        if copy.simultaneous() {
+            // Simultaneous-access textures have immutable LAYOUT_COMMON and forbid FLAG_DISCARD.
+            let Some((sync, access)) = simultaneous_texture_barrier(before, after) else {
+                return;
+            };
+            self.textures.push(Texture {
+                sync,
+                access,
+                layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+                resource: copy.texture.as_raw(),
+                sub: r.sub,
+                flags: 0,
+            });
+            self.says.push((at, written_layout(r.layout[1])));
+            return;
+        }
         const FLAG_DISCARD: u32 = 1;
         let acquire_undefined = crate::cardmem::share_pool()
             && before.0 == LAYOUT_UNDEFINED
@@ -797,7 +817,21 @@ impl Read {
 
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
+        if !self.kept.iter().any(|e| e.sync == g.sync && e.access == g.access) {
+            self.kept.push(g);
+        }
+    }
+
+    fn dedup_globals(&mut self) {
+        let mut write = 0;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].iter().any(|e| e.sync == g.sync && e.access == g.access) {
+                self.kept[write] = g;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1125,6 +1159,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1712,6 +1747,36 @@ pub(crate) mod stats {
     }
 }
 
+const ACCESS_SIMULTANEOUS: u32 = 0x8 | 0x10 | 0x80 | 0x400 | 0x800 | 0x1000 | 0x2000;
+
+fn simultaneous_texture_barrier(before: (u32, u32, u32), after: (u32, u32, u32)) -> Option<([u32; 2], [u32; 2])> {
+    let sanitize = |sync: u32, access: u32| -> u32 {
+        if sync == SYNC_NONE {
+            ACCESS_NO_ACCESS
+        } else if access == ACCESS_NO_ACCESS || (access & !ACCESS_SIMULTANEOUS) != 0 {
+            ACCESS_COMMON
+        } else {
+            access
+        }
+    };
+    let acquire = before.0 == LAYOUT_UNDEFINED && after.0 != LAYOUT_UNDEFINED;
+    let mut sb = before.2;
+    let sa = after.2;
+    if acquire && sb == SYNC_NONE && sa != SYNC_NONE {
+        sb = SYNC_ALL;
+    }
+    if sb == SYNC_NONE && sa == SYNC_NONE {
+        return None;
+    }
+    let ab = if acquire && before.1 == ACCESS_NO_ACCESS && sb != SYNC_NONE {
+        ACCESS_COMMON
+    } else {
+        sanitize(sb, before.1)
+    };
+    let aa = sanitize(sa, after.1);
+    Some(([sb, sa], [ab, aa]))
+}
+
 #[cfg(test)]
 mod scoped_copy_barrier_tests {
     use super::*;
@@ -1742,5 +1807,50 @@ mod scoped_copy_barrier_tests {
         );
         assert_ne!(buffer_copy_access(false), ACCESS_COMMON);
         assert_ne!(buffer_copy_access(true), buffer_copy_access(false));
+    }
+
+    #[test]
+    fn simultaneous_texture_barrier_keeps_common_rules_valid() {
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+                (LAYOUT_RENDER_TARGET, 0x8, 0x40),
+            ),
+            Some(([SYNC_ALL, 0x40], [ACCESS_COMMON, 0x8]))
+        );
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_RENDER_TARGET, 0x8, 0x40),
+                (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+            ),
+            Some(([0x40, SYNC_NONE], [0x8, ACCESS_NO_ACCESS]))
+        );
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+                (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE),
+            ),
+            None
+        );
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_SHADING_RATE_SOURCE, 0x10000, SYNC_ALL_SHADING),
+                (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING),
+            ),
+            Some(([SYNC_ALL_SHADING, SYNC_ALL_SHADING], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE]))
+        );
+    }
+
+    #[test]
+    fn dedup_globals_removes_exact_duplicates_preserving_order() {
+        let mut read = Read::default();
+        let a = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [0x8, 0x4] };
+        let b = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, 0x4] };
+        read.kept = vec![a, b, a, b, FULL, a];
+        read.dedup_globals();
+        assert_eq!(read.kept.len(), 3);
+        assert_eq!((read.kept[0].sync, read.kept[0].access), (a.sync, a.access));
+        assert_eq!((read.kept[1].sync, read.kept[1].access), (b.sync, b.access));
+        assert_eq!((read.kept[2].sync, read.kept[2].access), (FULL.sync, FULL.access));
     }
 }
