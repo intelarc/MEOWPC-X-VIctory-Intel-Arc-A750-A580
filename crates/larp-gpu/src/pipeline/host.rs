@@ -688,6 +688,27 @@ fn intel_left_out_mesh(hash: &str) -> bool {
     on && INTEL_LEFT_OUT_MESH.contains(&hash)
 }
 
+/// The ray-query passes (larp's replacements, `shaders/replace`) the Intel Arc B-series driver
+/// (32.0.101.9175) removes the device in, at the first frames of play with host ray tracing on:
+/// DRED stopped the list among them. The rest of the ray tracing runs.
+const BATTLEMAGE_LEFT_OUT_RT: &[&str] = &[
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+    "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+];
+
+/// Whether the compute shader `hash` is left out ([`BATTLEMAGE_LEFT_OUT_RT`]): on Intel Arc
+/// B-series ([`crate::host::intel_family`]), unless `LARP_BATTLEMAGE_RT_SKIP=0`.
+fn battlemage_left_out_rt(hash: &str) -> bool {
+    BATTLEMAGE_LEFT_OUT_RT.contains(&hash) && {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("LARP_BATTLEMAGE_RT_SKIP").is_none_or(|v| v != "0")
+                && crate::host::intel_family() == Some(crate::host::IntelFamily::Battlemage)
+        })
+    }
+}
+
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -752,6 +773,11 @@ impl HostPipeline {
             && intel_left_out_mesh(&ms.hash)
         {
             return refuse("an Intel-hanging mesh shader (LARP_INTEL_MESH_SKIP=0 makes it)", shaders);
+        }
+        if let Some(cs) = compute
+            && battlemage_left_out_rt(&cs.hash)
+        {
+            return refuse("a ray-query pass that loses the B-series device (LARP_BATTLEMAGE_RT_SKIP=0 makes it)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }

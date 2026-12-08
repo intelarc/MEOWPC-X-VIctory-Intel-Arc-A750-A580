@@ -221,18 +221,8 @@ fn made() -> Option<&'static Ready> {
 }
 
 fn make_ready() -> Option<Ready> {
-    let set = std::env::var("LARP_RT").ok();
-    if set.as_deref().is_some_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+    if std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
         tracing::info!("host ray tracing: disabled via LARP_RT=0");
-        return None;
-    }
-    // Intel Arc B-series (Battlemage, driver 32.0.101.9175): the device is removed in the
-    // ray-query passes (RaytraceVBuffer / Primary_GatherVBuffer / ScreenProbes_TraceRays) at
-    // the first frames of play; with host ray tracing off the title plays. A-series runs them.
-    if set.is_none() && crate::host::intel_family() == Some(crate::host::IntelFamily::Battlemage) {
-        tracing::warn!(
-            "host ray tracing: off on Intel Arc B-series (its driver loses the device in the ray-query passes); LARP_RT=1 turns it on"
-        );
         return None;
     }
     let _zone = larp_tracy::zone!("ray tracing: set-up");
