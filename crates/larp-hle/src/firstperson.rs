@@ -67,6 +67,7 @@ struct ViewStateRuntime {
     prompt_mgr: usize,
     dominant_director: usize,
     gameplay_director: usize,
+    view_context: usize,
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -285,6 +286,12 @@ struct ViewStateOps {
 }
 
 fn title_native_fp_pressed() -> bool {
+    title_prompt_fired(NATIVE_FP_PROMPT_HASH)
+}
+
+/// Whether the prompt `hash` fired this tick (`PromptFired`, `title+0x14C9A0`,
+/// over the prompt manager's fired list).
+fn title_prompt_fired(hash: u32) -> bool {
     let Some(rt) = VS_RT.get() else {
         return false;
     };
@@ -300,7 +307,7 @@ fn title_native_fp_pressed() -> bool {
             return false;
         }
         let f = std::mem::transmute::<usize, extern "C" fn(u32, u64, u32) -> u8>(rt.prompt_fired);
-        f(count, list, NATIVE_FP_PROMPT_HASH) != 0
+        f(count, list, hash) != 0
     }
 }
 
@@ -525,29 +532,121 @@ unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
         is_gameplay_dominant: title_is_gameplay_dominant,
         native_fp_pressed: title_native_fp_pressed,
     };
+    if trace_on() {
+        // SAFETY: `vs` is the live view-state object on the update thread.
+        unsafe { trace(vs as *const u8, rt) };
+    }
     // SAFETY: `vs` is the live view-state object on the update thread.
     unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS) };
 }
 
-/// Registers the title's native 1P/3P prompt (`NATIVE_FP_PROMPT_HASH`) alongside
-/// the camera-cycle prompt inside `view_state::Update`.
+/// The prompt registered beside the hooked `RegisterPrompt(mgr, hash, ctx)`
+/// call, if any: the native 1P/3P prompt, unless that call registers it already.
+///
+/// `view_state::Update` registers its two camera-cycle prompts (`0xbd4a4d8d`
+/// at `title+0x422425B`, `0xb36375c2` at `title+0x422426F`) with one context
+/// every tick and leaves the 1P/3P prompt out. The hook adds it before the
+/// second call; the thunk then makes the title's own call with its own id, so
+/// a tick registers three ids once each. `RegisterPrompt` (`title+0x417E80`)
+/// is find-or-create under the manager's lock: `title+0xD22BB0` ->
+/// `title+0x36D11A0` walks the manager's prompts (count `+0xAC`, array
+/// `+0xB0`) and returns the one with the same id (`+0x24`) and context, and
+/// only a miss makes a new one (`title+0x36D0C40`). A prompt registered every
+/// tick is refreshed, never duplicated, as the title's own two are. `rdx` is
+/// never overwritten: that would drop `0xb36375c2`, the title's own prompt.
+fn extra_registration(hooked_hash: u32) -> Option<u32> {
+    (hooked_hash != NATIVE_FP_PROMPT_HASH).then_some(NATIVE_FP_PROMPT_HASH)
+}
+
+/// Registers the title's native 1P/3P prompt beside the camera-cycle prompt
+/// inside `view_state::Update` ([`extra_registration`]).
 unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
     let Some(rt) = VS_RT.get() else {
         return;
     };
-    // SAFETY: `callhook` saved volatile registers; `rcx` is prompt manager, `r8` is prompt context.
+    // SAFETY: `callhook` saved volatile registers; `rcx` is prompt manager, `rdx` the
+    // hooked call's id, `r8` is prompt context. Read only.
     let r = unsafe { &*regs };
     if !ptr_ok(r.rcx) || !ptr_ok(r.r8) {
         return;
     }
+    let Some(extra) = extra_registration(r.rdx as u32) else {
+        return;
+    };
     // SAFETY: same `RegisterPrompt(mgr, hash, ctx)` signature as the hooked call site (`title+0x417E80`).
     unsafe {
-        std::mem::transmute::<usize, extern "C" fn(u64, u32, u64) -> u64>(rt.register_prompt)(
-            r.rcx,
-            NATIVE_FP_PROMPT_HASH,
-            r.r8,
-        );
+        std::mem::transmute::<usize, extern "C" fn(u64, u32, u64) -> u64>(rt.register_prompt)(r.rcx, extra, r.r8);
     }
+}
+
+/// The camera-cycle prompts `view_state::Update` registers and checks
+/// (`title+0x42242E8`, `title+0x422430B`): either one steps the third-person
+/// distance (`title+0x42245C0`) while the view mode is third person.
+const CYCLE_PROMPT_A: u32 = 0xBD4A_4D8D;
+const CYCLE_PROMPT_B: u32 = 0xB363_75C2;
+/// Byte offset of the view-state's current third-person distance mode.
+const DIST_MODE_AT: usize = 0xAC;
+/// Byte offset of the view-state's cycling switch (`0` while first person, per #2767).
+const CYCLE_ON_AT: usize = 0x84;
+/// Byte offset of the five per-context preferred distances (`GetPreferredDistance`).
+const PREF_DIST_AT: usize = 0xBC;
+
+/// `LARP_FP_TRACE=1`: one INFO line per camera event (a prompt fired, the
+/// view mode, distance, context or cycling switch changed, a pad button
+/// pressed), to map the pad's buttons onto the title's camera prompts. Read
+/// once. Temporary: for building the pad cycle into first person.
+fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FP_TRACE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The pad's button bits by name (`modules::gameinput` `last_pad_buttons`).
+fn button_names(buttons: u32) -> String {
+    const NAMES: [&str; 14] =
+        ["Menu", "View", "A", "B", "X", "Y", "Up", "Down", "Left", "Right", "LB", "RB", "L3", "R3"];
+    let names: Vec<&str> = NAMES.iter().enumerate().filter(|(i, _)| buttons & (1 << i) != 0).map(|(_, n)| *n).collect();
+    if names.is_empty() { "-".to_owned() } else { names.join("+") }
+}
+
+/// What [`trace`] last logged: mode, distance, context, cycling switch, buttons.
+static TRACE_LAST: std::sync::Mutex<(u32, u32, u32, u8, u32)> = std::sync::Mutex::new((u32::MAX, 0, 0, 0, 0));
+
+/// One [`trace_on`] line when anything it watches changed or a camera prompt fired.
+///
+/// # Safety
+/// `vs` is the live view-state object, on the title's update thread.
+unsafe fn trace(vs: *const u8, rt: &ViewStateRuntime) {
+    let fired_fp = title_prompt_fired(NATIVE_FP_PROMPT_HASH);
+    let fired_a = title_prompt_fired(CYCLE_PROMPT_A);
+    let fired_b = title_prompt_fired(CYCLE_PROMPT_B);
+    // SAFETY: fields of the live view-state (`ViewStateLayout`, build 1.0.2.1);
+    // `view_context` takes no arguments and reads the player's ped, on this thread.
+    let (mode, dist, cycle_on, prefs, context) = unsafe {
+        let u32_at = |at: usize| vs.add(at).cast::<u32>().read_unaligned();
+        let prefs: [u32; 5] = std::array::from_fn(|i| u32_at(PREF_DIST_AT + 4 * i));
+        let context = std::mem::transmute::<usize, extern "C" fn() -> u32>(rt.view_context)();
+        (u32_at(rt.layout.mode_at), u32_at(DIST_MODE_AT), vs.add(CYCLE_ON_AT).read(), prefs, context)
+    };
+    let buttons = crate::modules::gameinput::last_pad_buttons();
+    let Ok(mut last) = TRACE_LAST.lock() else { return };
+    let pressed = buttons & !last.4;
+    let now = (mode, dist, context, cycle_on, buttons);
+    if !(fired_fp || fired_a || fired_b) && pressed == 0 && (now.0, now.1, now.2, now.3) == (last.0, last.1, last.2, last.3) {
+        last.4 = buttons;
+        return;
+    }
+    *last = now;
+    drop(last);
+    tracing::info!(
+        "fp trace: fired [{}{}{}] mode {mode} dist {dist} context {context} cycle_on {cycle_on} \
+         prefs {prefs:?} pressed {} held {} option {}",
+        if fired_fp { "1P/3P " } else { "" },
+        if fired_a { "cycleA " } else { "" },
+        if fired_b { "cycleB" } else { "" },
+        button_names(pressed),
+        button_names(buttons),
+        if on() { "on" } else { "off" },
+    );
 }
 
 /// Installs the native `view_state::Update` hooks, unlocks the title's native 1P/3P
@@ -578,6 +677,7 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
         prompt_mgr: base + p.prompt_mgr,
         dominant_director: base + p.dominant_director,
         gameplay_director: base + p.gameplay_director,
+        view_context: base + p.view_context,
     });
 
     let site = base + p.view_state_pre_toggle_call;
@@ -660,6 +760,25 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_camera_prompt_is_registered_once_per_tick() {
+        // The title's two calls (`title+0x422425B`, `title+0x422426F`) and the hook
+        // before the second; the thunk makes the hooked call itself.
+        let mut ids = vec![super::CYCLE_PROMPT_A];
+        ids.extend(super::extra_registration(super::CYCLE_PROMPT_B));
+        ids.push(super::CYCLE_PROMPT_B);
+        for id in [super::CYCLE_PROMPT_A, super::CYCLE_PROMPT_B, super::NATIVE_FP_PROMPT_HASH] {
+            assert_eq!(ids.iter().filter(|&&i| i == id).count(), 1, "{id:#x}");
+        }
+        assert_eq!(super::extra_registration(super::NATIVE_FP_PROMPT_HASH), None);
+    }
+
+    #[test]
+    fn names_the_pad_buttons() {
+        assert_eq!(super::button_names(0), "-");
+        assert_eq!(super::button_names(0x2 | 0x2000), "View+R3");
+    }
+
     use super::*;
 
     const TEST_LAYOUT: ViewStateLayout = ViewStateLayout {

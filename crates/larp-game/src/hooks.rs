@@ -2186,6 +2186,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             use_pref_dist_at: 0xE8,
             director_override_at: 0xE9,
         },
+        view_context: 0xD4_7B40,
         // push rsi; push rbx; sub rsp, 0x98.
         finalize: Function { rva: 0x420_C260, entry: &[0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00], rip_relative: &[] },
         vfov_at: 0x70,
@@ -2269,6 +2270,12 @@ pub struct FirstPerson {
     /// `UpdatePresets(view_state *this)` helper that refreshes view-mode preset slots.
     pub update_presets: usize,
     pub view_state_layout: ViewStateLayout,
+    /// `view_context() -> u32` (no arguments; the player's ped): the index
+    /// `GetPreferredDistance` keeps a third-person distance for, at
+    /// `view_state + 0xBC + 4 * index`. 0 on foot (no vehicle at ped
+    /// `+0xC8`); in a vehicle, by its class byte `+0xFA`: 9-11 give 3, 7-8
+    /// give 2, 5-6 give 4, 1 gives 4, any other 1.
+    pub view_context: usize,
     /// Finalize routine for the first-person modular camera (`rcx` is the
     /// camera object). Writes vertical FOV in degrees to `rcx + vfov_at`.
     pub finalize: Function,

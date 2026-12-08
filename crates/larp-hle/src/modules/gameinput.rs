@@ -35,6 +35,16 @@ mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
 
+/// The buttons (GameInput's `GameInputGamepadButtons` bits: `0x1` Menu, `0x2`
+/// View, `0x4` A ... `0x2000` right stick) of the last pad reading the title
+/// was handed by `current_reading`, for `firstperson`'s camera trace.
+static LAST_PAD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+/// See [`LAST_PAD_BUTTONS`].
+pub fn last_pad_buttons() -> u32 {
+    LAST_PAD_BUTTONS.load(Ordering::Relaxed)
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
@@ -1187,7 +1197,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        LAST_PAD_BUTTONS.store(pad.buttons, Ordering::Relaxed);
+        state.taps[slot].read(pad);
+    }
     result
 }
 
