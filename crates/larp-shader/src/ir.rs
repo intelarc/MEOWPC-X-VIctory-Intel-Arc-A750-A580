@@ -26,8 +26,10 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 pub enum Reg {
     S(u8),
     Scc,
-    V(u8),
+    V(u16),
 }
+
+pub const MAX_VGPRS: u16 = 512;
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
@@ -161,6 +163,14 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -287,7 +297,7 @@ fn unspill(
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u16, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
         if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
             return None;
@@ -317,10 +327,10 @@ fn unspill(
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
-    let mut stores = [false; 256];
-    let mut other = [false; 256];
+    let mut stores = [false; MAX_VGPRS as usize];
+    let mut other = [false; MAX_VGPRS as usize];
     let mut used = [false; 128];
-    let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+    let mut parks: Vec<Option<(bool, u16, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
@@ -384,7 +394,7 @@ fn unspill(
     // compiler puts loads and constants between the two: five instructions later
     // in the ped mesh programs). Only wave64 programs have pairs: a wave32 mask
     // is one dword, and a pair move of it with its neighbour would hide it.
-    let mut slots: Vec<(u8, u32)> = parks.iter().flatten().map(|p| (p.1, p.3)).collect();
+    let mut slots: Vec<(u16, u32)> = parks.iter().flatten().map(|p| (p.1, p.3)).collect();
     slots.sort_unstable();
     slots.dedup();
     // instruction -> the instruction that completes its pair
@@ -427,7 +437,7 @@ fn unspill(
             None
         }
     };
-    let mut pairs: Vec<(u8, u32)> = Vec::new();
+    let mut pairs: Vec<(u16, u32)> = Vec::new();
     for &(reg, lane) in &slots {
         if !wave64 || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane) || !slots.contains(&(reg, lane + 1)) {
             continue;
@@ -453,7 +463,7 @@ fn unspill(
         free[c] = !used[c];
     }
     free[past..255].fill(true);
-    let mut codes: Vec<((u8, u32), u8)> = Vec::new();
+    let mut codes: Vec<((u16, u32), u8)> = Vec::new();
     for &(reg, lane) in &pairs {
         let at = (108..123).chain((0..104).rev()).chain(past..254).find(|&c| free[c] && free[c + 1]);
         // Not enough spare codes: leave the program as it is.
@@ -472,13 +482,14 @@ fn unspill(
         free[c] = false;
         codes.push((slot, c as u8));
     }
-    let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
+    let code_of = |reg: u16, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction {
             offset: list[i].offset,
             encoding,
             opcode,
             words: vec![word],
+            vgpr_base: (0, 0),
         };
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
@@ -1364,8 +1375,8 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
 
 /// Placeholder before renaming.
 pub(crate) const NONE: Value = Value(u32::MAX);
-/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0..MAX_VGPRS.
+const REGS: usize = 256 + 1 + MAX_VGPRS as usize;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1380,7 +1391,7 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        _ => Reg::V((i - 257) as u16),
     }
 }
 
@@ -1789,6 +1800,11 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0)
 }
 
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -1903,8 +1919,8 @@ fn effects(
             };
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
-                Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                Operand::Vector { reg, .. } if reg < vgprs => {
+                    out.extend((reg..vgprs).map(Reg::V));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -2143,10 +2159,10 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
             out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
         }
         Operand::Vector { reg, dwords } => {
-            if u16::from(reg) + u16::from(dwords) > 256 {
+            if reg + u16::from(dwords) > MAX_VGPRS {
                 return Err(());
             }
-            out.extend((0..dwords).map(|i| Reg::V(reg + i)));
+            out.extend((0..u16::from(dwords)).map(|i| Reg::V(reg + i)));
         }
         Operand::Const(251) => out.extend((0..lanes).map(|i| Reg::S(VCC + i))),
         Operand::Const(252) => out.extend((0..lanes).map(|i| Reg::S(EXEC + i))),

@@ -52,7 +52,10 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
-        pool.BlockSize = block;
+        // Smaller 2 MiB blocks for the 4 KiB small-texture pool on small VRAM cards so empty heaps
+        // return to WDDM 4x faster instead of trapping hundreds of MiB in fragmented 8 MiB blocks.
+        pool.BlockSize = (i == 2 && block <= (4ull << 20)) ? (2ull << 20) : block;
+        pool.MinBlockCount = 0;
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
@@ -123,10 +126,11 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        in.Flags = (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE)
+                 | D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }

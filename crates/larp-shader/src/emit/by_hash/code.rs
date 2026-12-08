@@ -630,6 +630,15 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 303c s_nop 0; 3040 s_nop 0 (v_readfirstlane_b32 s88, v105)
         ],
     },
+    // CS_TV_Tiled 5dc3b25986622949 & TV_Tiled_LocalLights 6f225b641c5b0708: keep all active
+    // lanes in EXEC for froxel-column writes instead of narrowing to one lane (`s_and_saveexec_b64`
+    // -> `s_mov_b64 exec`), preventing empty-wave loop walks and 121-barrier WaveWide widening.
+    Code { len: 14528, fnv: 0xdd96_a4a9_16a1_62b7, from: 0x2da4, to: 0x2da8, every_host: false, words: &[0xBE86_047E] },
+    Code { len: 14528, fnv: 0xdd96_a4a9_16a1_62b7, from: 0x31c0, to: 0x31c4, every_host: false, words: &[0xBE98_047E] },
+    Code { len: 14528, fnv: 0xdd96_a4a9_16a1_62b7, from: 0x3644, to: 0x3648, every_host: false, words: &[0xBE98_047E] },
+    Code { len: 22592, fnv: 0x8ea4_3934_218a_8a8f, from: 0x4d20, to: 0x4d24, every_host: false, words: &[0xBE86_047E] },
+    Code { len: 22592, fnv: 0x8ea4_3934_218a_8a8f, from: 0x5128, to: 0x512c, every_host: false, words: &[0xBE98_047E] },
+    Code { len: 22592, fnv: 0x8ea4_3934_218a_8a8f, from: 0x55a8, to: 0x55ac, every_host: false, words: &[0xBE98_047E] },
     // CS_TransmissionVolumetrics 6871d6e4b3ac9a10, the transmission volumetrics for water
     // run over the whole half-size image (8x8 groups, one console wave, group ids x and y
     // from s7 and s8), where CS_TV_Tiled 5dc3b25986622949 runs over a tile list: the title

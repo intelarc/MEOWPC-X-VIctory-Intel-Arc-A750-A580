@@ -572,7 +572,7 @@ impl Feed {
             Reg::Scc => self.u64(1),
             Reg::V(n) => {
                 self.u64(2);
-                self.u8(n);
+                self.u64(u64::from(n));
             }
         }
     }

@@ -465,6 +465,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
     for (upscaler, name, prepared) in [
         (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
         (dlss::XESS, "XeSS", larp_hle::xess::prepare()),

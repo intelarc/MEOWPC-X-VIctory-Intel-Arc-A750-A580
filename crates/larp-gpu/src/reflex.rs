@@ -385,7 +385,10 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::xess::xell::on_tick_begin();
+        return;
+    };
     let frame = number();
     if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
@@ -419,6 +422,8 @@ pub fn tick_end() {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::SimulationEnd);
+    } else if api().is_none() {
+        crate::xess::xell::on_tick_end();
     }
 }
 
@@ -457,7 +462,10 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::xess::xell::on_submit_begin();
+        return;
+    };
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
@@ -470,7 +478,9 @@ pub(crate) fn submit_begin() {
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
+    let Some(api) = api() else {
+        return u64::from(crate::xess::xell::on_present_begin());
+    };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
@@ -489,10 +499,12 @@ pub(crate) fn presenting() -> u64 {
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::PresentEnd);
+    if frame != 0 {
+        if let Some(api) = api() {
+            mark(api, frame, Kind::PresentEnd);
+        } else {
+            crate::xess::xell::on_present_end(frame as u32);
+        }
     }
 }
 
@@ -507,6 +519,7 @@ pub(crate) fn line() {
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
     if !ACTIVE.load(Relaxed) {
+        crate::xess::xell::log_telemetry();
         return;
     }
     if sleeps != 0 {

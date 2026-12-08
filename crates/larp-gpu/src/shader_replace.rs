@@ -256,7 +256,24 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+fn skip_replace(hash: &str) -> bool {
+    static SKIP: OnceLock<Vec<String>> = OnceLock::new();
+    let list = SKIP.get_or_init(|| {
+        std::env::var("LARP_SKIP_REPLACE")
+            .unwrap_or_default()
+            .split([',', ';', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect()
+    });
+    !list.is_empty() && list.iter().any(|h| h == hash)
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if skip_replace(hash) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))

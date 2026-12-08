@@ -4442,6 +4442,7 @@ void comp_main()
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_17858 ? _17859 : _17483).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_108 + 480u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_270, _271)] = asfloat(_240).xxxx;
         }
+        GroupMemoryBarrier();
         float _17872 = float(_17485);
         uint _17877 = min((((_108 + 576u) >> 5u) << 2u), 2147483584u);
         precise float _17880 = 0.0039215688593685626983642578125f * _17872;

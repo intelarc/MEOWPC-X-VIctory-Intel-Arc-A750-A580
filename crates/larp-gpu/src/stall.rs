@@ -380,6 +380,9 @@ pub(crate) fn say(why: &str) {
             now.saturating_sub(s.since.load(Relaxed))
         ));
     }
+    if let Some(active) = crate::pipeline::active_note() {
+        lines.push(active);
+    }
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
     let queues = crate::queue::held_report();

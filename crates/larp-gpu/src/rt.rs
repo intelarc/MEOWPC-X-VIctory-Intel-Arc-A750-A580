@@ -221,6 +221,10 @@ fn made() -> Option<&'static Ready> {
 }
 
 fn make_ready() -> Option<Ready> {
+    if std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+        tracing::info!("host ray tracing: disabled via LARP_RT=0");
+        return None;
+    }
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
@@ -560,9 +564,14 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
+    let kind = if matches!(what, "ray tracing scratch" | "ray tracing decoded inputs" | "ray tracing instances") {
+        crate::heaps::Kind::CardTransient
+    } else {
+        crate::heaps::Kind::Card
+    };
     if let Some(made) = crate::heaps::buffer(
         &host.device,
-        crate::heaps::Kind::Card,
+        kind,
         crate::hostmem::Pool::RayTracing,
         size.max(256).next_multiple_of(256),
         state,

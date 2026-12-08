@@ -485,6 +485,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of dynamic heap slots created by `twin_entry` (both `half_views` unsigned
+    /// twins and Intel `raw_tables` RAW twins), keyed by `(heap_key, twin)` under `stage::seq()`.
+    twin_cache: (u64, crate::host::FastMap<(usize, View), u32>),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -861,6 +864,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.twin_cache.1.clear();
         self.tables_gone = true;
     }
 }
@@ -2320,6 +2324,7 @@ impl State {
             lent,
             singles,
             list_views,
+            twin_cache,
             tables_gone,
             upload_blocks,
             part,
@@ -2390,6 +2395,8 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        twin_cache.0 = 0;
+        twin_cache.1.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3243,6 +3250,15 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        struct BindTimer(Option<std::time::Instant>);
+        impl Drop for BindTimer {
+            fn drop(&mut self) {
+                if let Some(t) = self.0 {
+                    crate::profiler::add(crate::profiler::Metric::DrawBindUs, t.elapsed().as_micros() as u64);
+                }
+            }
+        }
+        let _prof = BindTimer(crate::profiler::enabled().then(std::time::Instant::now));
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3297,8 +3313,12 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
+            if compute {
+                list.rest_mesh();
+            }
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
+            list.mark_mesh_bound(!compute && p.mesh);
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -4014,7 +4034,9 @@ impl State {
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        HEAP_BUFFER_MICROS.fetch_add(elapsed_us, Ordering::Relaxed);
+        crate::profiler::add(crate::profiler::Metric::HeapBufUs, elapsed_us);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -4185,7 +4207,10 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4193,7 +4218,10 @@ impl State {
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -4207,7 +4235,10 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4220,7 +4251,10 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             return;
         }
         self.uav_dispatch(list, p);
@@ -5089,7 +5123,10 @@ impl State {
             };
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5308,10 +5345,14 @@ impl State {
                 Described::Transient(_) => At::Slot(slot),
                 Described::Persistent(i) => At::Persistent(i),
             };
+            let raw_tables_here = !table_plan.raw_only.is_empty() && crate::resource::raw_tables_on();
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
-            // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
+            // range of several views names only its first), and Intel raw-only table entries.
+            let picks: &[u32] = if table_plan.indexed.is_empty()
+                && !raw_tables_here
+                && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST)
+            {
                 &table_plan.halves
             } else {
                 selected.clear();
@@ -5321,6 +5362,9 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 }));
                 selected.extend_from_slice(&table_plan.halves);
+                if raw_tables_here {
+                    selected.extend_from_slice(&table_plan.raw_only);
+                }
                 selected.sort_unstable();
                 selected.dedup();
                 if selected.last().is_some_and(|&k| k >= LIST_MOST) {
@@ -5337,12 +5381,20 @@ impl State {
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
-            // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
+            // a 16-bit float or signed view (`crate::halves`), plus RAW twins
+            // for Intel `raw_tables` on raw-only typed buffer slots.
+            let mut twins = if table_plan.half_dwords.is_empty() {
                 Vec::new()
             } else {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
             };
+            if raw_tables_here {
+                for raw in raw_twins(heap, &self.live, table, &table_plan.raw_only) {
+                    if !twins.iter().any(|w| w.0 == raw.0) {
+                        twins.push(raw);
+                    }
+                }
+            }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -6240,10 +6292,21 @@ impl State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
+        let seq = crate::descriptor::stage::seq();
+        if self.twin_cache.0 != seq {
+            self.twin_cache.1.clear();
+            self.twin_cache.0 = seq;
+        }
+        let key = (heap_key, twin.clone());
+        if let Some(&index) = self.twin_cache.1.get(&key) {
+            readable(list, kind, view, None);
+            return Some(index);
+        }
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
+        self.twin_cache.1.insert(key, index);
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
@@ -6474,7 +6537,10 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6777,7 +6843,10 @@ impl State {
         }
         self.queried(list, ran);
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
+            }
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6998,7 +7067,14 @@ impl State {
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                );
+                if kind == DISPATCH
+                    && max == 1
+                    && counter.is_none()
+                    && p.stages.first().is_some_and(|s| s.shader.hash == "2561af9577c47289")
+                {
+                    crate::cardzones::probe_indirect_dispatch(list, &bounded, at, arguments);
+                }
             }
         };
         #[cfg(feature = "diagnostics")]
@@ -7188,6 +7264,38 @@ fn half_twins(
         };
         if let Some(twin) = crate::halves::looked(view.as_ref())
             && let Some(view) = view
+            && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
+        {
+            twins.push((k, view, twin));
+        }
+    }
+    twins
+}
+
+/// For Intel `raw_tables`: entries read ONLY as raw buffers whose view is a typed buffer view,
+/// converted into an equivalent `R32_TYPELESS` RAW buffer view (`crate::halves::raw_twin`).
+fn raw_twins(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    entries: &[u32],
+) -> Vec<(u32, View, View)> {
+    let mut twins = Vec::new();
+    for &k in entries {
+        let handle = table + u64::from(k) * 32;
+        if heap.index(handle).is_none() {
+            continue;
+        }
+        if let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(taken) = crate::descriptor::stage::find(&r, live)
+        {
+            if let Some(twin) = crate::halves::raw_twin(taken.view())
+                && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
+            {
+                twins.push((k, taken.view().clone(), twin));
+            }
+        } else if let Some(view) = crate::descriptor::view(handle)
+            && let Some(twin) = crate::halves::raw_twin(&view)
             && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
         {
             twins.push((k, view, twin));

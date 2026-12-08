@@ -1,4 +1,86 @@
-# LarpCity (`larp`)
+# Larp On Arc (made by Arc VI)
+
+**Larp On Arc** is [LarpCity `larp`](https://github.com/larpcity/larp) with the fixes it needs to run well on **Intel Arc** cards, on Windows and on Linux. It is the `larp-on-arc` branch of [victory-intelgarcha](https://gitgud.io/limapalon/victory-intelgarcha/-/tree/larp-on-arc) on GitGud.
+
+**This repository contains no game files, code or assets.** You need your own copy of the game. It is not affiliated with or endorsed by the game's developer or publisher.
+
+| | |
+| --- | --- |
+| **Cards** | Intel Arc B-series (B580, B570) and A-series (A770, A750, A580). Other cards (NVIDIA, AMD) take larp's usual paths: every Intel fix checks the card first. |
+| **Windows** | Windows 10 and 11, current Intel driver (32.0.101.x). |
+| **Linux** | Through Proton or Wine with vkd3d-proton. Under Wine, the Intel driver-compiler workarounds are left out (`LARP_INTEL_IGC=1` turns them on). |
+| **Easiest way to play** | The [Arc VI launcher](https://codeberg.org/lzmx/Arc-VI-Launcher) comes with this build in one zip: choose your game file, prepare the shaders, press Play. |
+
+## What is different from larp
+
+| Area | What this build does | Switch |
+| --- | --- | --- |
+| Barycentrics | The A-series has no `SV_Barycentrics`, and the driver refuses every pipeline that declares them. Here such pipelines are translated without them: a vertex's own value reads as the interpolated one (the default, `approx`), or the barycentrics are computed (`exact`). The B-series has them and is not affected. | `LARP_BARY_FALLBACK=approx` (default) / `exact` / `off` |
+| Intel's shader compiler | Translations that avoid known compiler hangs and crashes (lane-pair rules off, LDS barriers kept, NaN-safe `med3`, wave64 folding), a NaN/Inf guard on float outputs (stops glowing blobs in bloom and reflections), and Intel-only optimizer extras. On Windows only, unless forced. | `LARP_INTEL_IGC`, `LARP_NAN_GUARD`, `LARP_ARC_OPT`, `LARP_LANE_PAIRS` |
+| Driver background work | The D3D12 runtime's background shader recompiles are off on Intel: they made memory grow during play. | `LARP_D3D12_BACKGROUND=1` turns them back on |
+| No FP64 on Alchemist | Doubles are done in software where the card has none. | |
+| XeSS | Intel XeSS Super Resolution as an upscaler (the default on Intel cards), XeLL, and XeSS 3 frame generation (off by default). The DLLs go in `xess\` beside `larp.exe`. | `LARP_UPSCALER=xess`, `LARP_UPSCALER_SCALE`, `LARP_FRAME_GENERATION=xess`, `LARP_XESS_PATH` |
+| 8 GB cards | Smaller heap blocks and fewer kept texture levels, so the game fits in 8 GB of video memory. | `LARP_KEPT_MIPS_MB`, `LARP_TEXTURE_DETAIL` |
+| Shaders ahead of play | `larp prebuild` compiles the pipelines the game listed in earlier runs, in several processes, skipping what is already made. A pipeline that hangs Intel's compiler is written to `warm-bad.txt` and skipped from then on (exit code 3, so a supervisor can restart the process). | see below |
+| Replacement shaders | Hand-written replacements for the heaviest compute shaders and the ones Intel's compiler mishandles (`shader-replace\`). | `LARP_SHADER_REPLACE` |
+
+Everything from GitGud's `larp-on-arc` is kept: larp v1.2.5, the first-person and vehicle FOV settings, the weather and aim-vignette options (F10 > Display > Game fixes), and the Linux and B580 fixes.
+
+## Play
+
+**With the launcher (recommended):** download the Larp On Arc playtest zip or the Arc VI release, unzip it, open `Arc VI.exe` and follow the steps on Home. The launcher picks the settings for your card, prepares the shaders and keeps your saves.
+
+**By hand, on Windows:** build it (below) or take `larp-intel-arc\` from a release, then:
+
+```powershell
+.\launch_larp_arc_a580.cmd "D:\Games\YourGame\game_scarlett_master.exe"
+```
+
+The comment at the top of `launch_larp_arc_a580.cmd` lists its options (`--no-rt`, `--hold`, `--dred`, `--profile`, the prebuild stages). In the game: **F10** settings, **F9** overlay, **F7** first person, **Alt+Enter** full screen.
+
+**On Linux:** run `larp.exe` with Proton (for example `umu-run`) or Wine with vkd3d-proton, the same way as on Windows: `larp.exe run <game exe> --console series-s --execute`. The playtest zip has a `Play-Linux.sh` that does this.
+
+### Prepare the shaders
+
+Start the game once and let it reach its title screen, so it lists the pipelines it uses. Then compile them ahead, in this order (each step skips what is already made):
+
+| Stage | Command | What |
+| --- | --- | --- |
+| Compute | `larp.exe prebuild --compute-only --shard i/N --jobs 3` | About 2,700 compute pipelines, the slowest (about 20 s each in Intel's compiler) |
+| Early | `larp.exe prebuild --early-only --shard i/N --jobs 3` | About 1,900 pipelines for the loading screen and the first mission |
+| Everything | `larp.exe prebuild --shard i/N --jobs 3` | The rest of the list |
+
+Run N processes with `--shard 0/N` to `--shard N-1/N`; each takes about 2.5 GB of memory. `scripts\prebuild_shards.ps1` and the launcher do this for you. A new version of the translator (any change under `crates/larp-shader`) changes every pipeline's name, so the stages run again once after such an update.
+
+## Build
+
+```powershell
+cargo build --release --locked -p larp
+```
+
+`target\release\larp.exe` and `target\shader-replace\` are what a release needs, with `D3D12\` (Agility SDK 1.620), `dxil.dll`, `dxcompiler.dll` and, for XeSS, `xess\` beside them.
+
+## Notes for developers
+
+- [`docs_intel/ARC_A580_PORT_LOG.md`](docs_intel/ARC_A580_PORT_LOG.md): how the A-series port was made, test by test.
+- [`INTEL_ARC_ISSUES_NOTES.md`](INTEL_ARC_ISSUES_NOTES.md): Intel Arc findings from other projects and what is left to try.
+- [`docs/environment-variables.md`](docs/environment-variables.md): every `LARP_*` switch.
+
+## Credits
+
+- [LarpCity `larp`](https://github.com/larpcity/larp) and its contributors, and CNF's original `larp`, built on [VIctory](https://github.com/Marvisak/VIctory).
+- The Intel Arc A580 port (`intel-arc`) from [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+- Victory-Arc-4-All (limapalon): computed barycentrics, the first XeSS upscaler, and the background-work finding.
+- [MRSEEO/VIctory-Intel-Arc](https://github.com/MRSEEO/VIctory-Intel-Arc) and the Intel Arc testers whose reports are collected in the notes above.
+- Arc VI: the merge, the Alchemist and Linux checks, the launcher and the playtest packages.
+
+License: GPL-3.0-or-later, as larp (see [LICENSE](LICENSE)).
+
+---
+
+*The rest of this file is LarpCity's own README, kept as it is upstream. Its download links and release names are LarpCity's, not this build's.*
+
+# LarpCity (`larp`) — upstream README
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)

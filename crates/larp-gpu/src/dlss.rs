@@ -89,7 +89,7 @@ mod wanted_tests {
     }
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, XeSS.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, Intel XeSS.
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
@@ -109,8 +109,7 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
-/// Why DLSS, FSR, DittoSR and XeSS, by their number less one, cannot
-/// answer in this run.
+/// Why DLSS, FSR, DittoSR and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
@@ -185,9 +184,9 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
-/// number) for the default. From any thread, taken at the title's frame
-/// reset (module comment).
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`] or [`XESS`]; `None`
+/// (or any other number) for the default. From any thread, taken at the title's
+/// frame reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
@@ -1159,10 +1158,10 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
-    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
+    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS/XeSS.
     fsr: Option<crate::fsr::Context>,
-    /// Made for XeSS: its side ([`crate::xess`]).
-    xess: Option<crate::xess::Context>,
+    /// Made for Intel XeSS-SR (XMX): none for DLSS/FSR.
+    xess: Option<crate::xess::sr::Context>,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1276,23 +1275,27 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         OWN => default_order().into_iter().chain([DITTO]).find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
-    let (fsr, code) = match upscaler {
+    let flags = read(desc, 0x10);
+    let max_render = [read(desc, 0x14), read(desc, 0x18)];
+    let max_upscale = [read(desc, 0x1C), read(desc, 0x20)];
+    let (fsr, xess, code) = match upscaler {
         FSR | DITTO => {
             let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
             let (fsr, code) = crate::fsr::create(library, desc);
-            (Some(fsr), code)
+            (Some(fsr), None, code)
         }
-        _ => (None, FFX_OK),
+        XESS => (None, Some(crate::xess::sr::create(flags, max_render, max_upscale)), FFX_OK),
+        _ => (None, None, FFX_OK),
     };
     let ctx = Context {
-        flags: read(desc, 0x10),
-        max_render: [read(desc, 0x14), read(desc, 0x18)],
-        max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        flags,
+        max_render,
+        max_upscale,
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
-        xess: (upscaler == XESS).then(crate::xess::Context::new),
+        xess,
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1675,22 +1678,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     if let Some(xess) = &ctx.xess {
-        let given = crate::xess::Dispatch {
-            color,
-            depth,
-            vectors,
-            exposure,
-            reactive: resource(0xD8),
-            output: out,
-            jitter,
-            vectors_scale: scale,
-            render,
-            upscale,
-            reset,
-            planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-            fov: read(desc, 0x1A4),
-        };
-        return crate::xess::dispatch(xess, ctx.flags, &given, title_list);
+        return crate::xess::sr::dispatch(xess, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
@@ -1950,10 +1938,10 @@ pub(crate) fn report(frames: f64) {
     let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
     let fsr = crate::fsr::report(frames);
-    let xess = crate::xess::report(frames);
+    let xess = crate::xess::sr::report(frames);
     tracing::debug!(
         "  upscaler (LARP_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
-         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
+         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {xess}; {fsr}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
          with FidelityFX",

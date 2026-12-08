@@ -93,6 +93,9 @@ impl Cache {
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            if path.is_file() {
+                return Ok(path.clone());
+            }
         }
         published?;
         Ok(path.clone())

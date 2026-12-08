@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod prebuild;
 mod run;
 mod shader;
 mod subrender;
@@ -130,6 +131,24 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+    },
+    /// Offline sharded prebuild of host pipeline blobs from created-pipelines.bin.
+    Prebuild {
+        /// Worker threads per process.
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Build only strided shard INDEX/TOTAL (e.g. 0/4) for multi-process sharding.
+        #[arg(long, value_name = "INDEX/TOTAL")]
+        shard: Option<String>,
+        /// Build only early/drawn pipelines (loading screen through first mission).
+        #[arg(long)]
+        early_only: bool,
+        /// Build only compute pipelines.
+        #[arg(long)]
+        compute_only: bool,
+        /// Per-pipeline IGC hang watchdog timeout in seconds (0 disables).
+        #[arg(long)]
+        igc_timeout: Option<u64>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -249,6 +268,13 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
+        Command::Prebuild {
+            jobs,
+            shard,
+            early_only,
+            compute_only,
+            igc_timeout,
+        } => prebuild::run(jobs, shard, early_only, compute_only, igc_timeout),
         Command::Run {
             exe,
             unimplemented,

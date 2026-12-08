@@ -3045,6 +3045,11 @@ fn buffer_srv_on(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
+    if !raw && stride == 0 && crate::resource::wide_typed_views() {
+        let made = crate::resource::wide_typed(desc.Format.0 as u32, first, count, width);
+        crate::resource::note_short_typed(false, desc.Format.0 as u32, first, count, made, width);
+        desc.Anonymous.Buffer.NumElements = made;
+    }
     let host = host()?;
     let on_grid = on_grid.map(|g| g.0);
     // The bytes of an element, as `buffer_view_ok` took them.
@@ -3172,6 +3177,11 @@ fn buffer_uav(
             "unordered buffer view: the host would refuse it, left null"
         );
         return None;
+    }
+    if !raw && stride == 0 && crate::resource::wide_typed_views() {
+        let made = crate::resource::wide_typed(desc.Format.0 as u32, first, count, width);
+        crate::resource::note_short_typed(true, desc.Format.0 as u32, first, count, made, width);
+        desc.Anonymous.Buffer.NumElements = made;
     }
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.

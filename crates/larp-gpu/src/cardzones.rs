@@ -127,22 +127,35 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
-/// Whether lists take timestamps at all in this run.
+/// Whether lists take timestamps right now (Tracy, `LARP_CARD_TIMES`, or a sampled
+/// frame of `crate::profiler`).
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || times() || crate::profiler::gpu_sample_active()
+}
+
+/// Whether per-pipeline GPU sums/gaps are being gathered right now.
+#[inline(always)]
+fn any_sums() -> bool {
+    times() || crate::profiler::gpu_sample_active()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    any_sums()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if times() {
+        4095
+    } else if crate::profiler::gpu_prof_enabled() {
+        511
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -193,6 +206,13 @@ struct Mark {
     name: Cow<'static, str>,
 }
 
+struct IndirectProbe {
+    back: ID3D12Resource,
+    at: *const u32,
+}
+
+const PROBE_CAP: usize = 64;
+
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
@@ -201,12 +221,17 @@ struct Marks {
     /// Whether this recording takes timestamps: a profiler was connected
     /// at its first mark.
     on: bool,
+    /// Non-zero frame number when this recording was sampled for `crate::profiler`.
+    sample_frame: u64,
     /// Timestamps the close copied out (0: none): one for each mark and
     /// the close's.
     closed: usize,
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// Diagnostic readback for `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`) indirect args.
+    indirect_probe: Option<IndirectProbe>,
+    indirect_entries: Vec<(usize, u64)>,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -227,13 +252,14 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if self.key.load(Ordering::Relaxed) == 0 {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        m.indirect_entries.clear();
+        (m.on, m.sample_frame, m.closed, m.probed) = (false, 0, 0, false);
     }
 }
 
@@ -279,6 +305,59 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
+fn make_indirect_probe() -> Option<IndirectProbe> {
+    let device = &crate::host::host()?.device;
+    let mut back: Option<ID3D12Resource> = None;
+    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: (PROBE_CAP * 12) as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut at = std::ptr::null_mut();
+    unsafe {
+        device
+            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
+            .ok()?;
+        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+    }
+    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+    Some(IndirectProbe { back: back?, at: at.cast() })
+}
+
+/// Copies the 12-byte `(x, y, z)` indirect dispatch arguments of `2561af9577c47289`
+/// on sampled frames so `landed_on` can log exact group counts alongside GPU ms.
+pub(crate) fn probe_indirect_dispatch(list: &HostList, src: &ID3D12Resource, src_offset: u64, va: u64) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var("LARP_PROBE_INDIRECT").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    }) || !on()
+    {
+        return;
+    }
+    let mut m = list.zones.marks();
+    if !m.on || (m.sample_frame == 0 && !times()) || m.indirect_entries.len() >= PROBE_CAP {
+        return;
+    }
+    if m.indirect_probe.is_none() {
+        m.indirect_probe = make_indirect_probe();
+    }
+    let Some(probe) = &m.indirect_probe else {
+        return;
+    };
+    let slot = m.indirect_entries.len();
+    let mark_idx = m.marks.len().saturating_sub(1);
+    unsafe {
+        list.list.CopyBufferRegion(&probe.back, (slot * 12) as u64, src, src_offset, 12);
+    }
+    m.indirect_entries.push((mark_idx, va));
+}
+
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
@@ -311,7 +390,9 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        let sample = crate::profiler::gpu_sample_frame();
+        m.sample_frame = sample;
+        m.on = times() || sample != 0 || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -321,7 +402,12 @@ fn marked(
         return;
     }
     if m.marks.len() == limit() {
-        FULL.fetch_add(1, Ordering::Relaxed);
+        if times() {
+            FULL.fetch_add(1, Ordering::Relaxed);
+        }
+        if m.sample_frame != 0 {
+            crate::profiler::note_gpu_full_mark();
+        }
         return;
     }
     let at = m.marks.len() as u32;
@@ -335,7 +421,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if list.zones.key.load(Ordering::Relaxed) == 0 {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -354,7 +440,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = (times() || m.sample_frame != 0) && PROBES.fetch_add(1, Ordering::Relaxed).is_multiple_of(PROBE_EVERY);
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -371,7 +457,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
 /// A list's read-back of its timestamps is on the card behind its last
 /// timestamp, in the time before the next list ([`between`]). One close in
 /// this many measures it, on lists as they come.
-const PROBE_EVERY: u64 = 8;
+pub(crate) const PROBE_EVERY: u64 = 8;
 
 /// The closes since the start, for [`PROBE_EVERY`].
 static PROBES: AtomicU64 = AtomicU64::new(0);
@@ -416,7 +502,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(any_sums() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -442,7 +528,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
-    if !on() {
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
     let at = list.as_raw() as usize;
@@ -451,7 +537,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
-                && times()
+                && (times() || layer.zones.marks().sample_frame != 0)
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
@@ -572,7 +658,7 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if any_sums() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
@@ -610,6 +696,10 @@ impl Sending {
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
+
+    fn parts(self) -> (u64, u64, u8) {
+        (self.submission, self.clock, self.behind)
+    }
 }
 
 thread_local! {
@@ -622,7 +712,7 @@ thread_local! {
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
-    if !times() {
+    if !any_sums() {
         return;
     }
     if SENT.get().submission == 0 {
@@ -644,7 +734,7 @@ pub(crate) fn sent_at() -> Sending {
 /// the layer's own that run before its title list of place `run` (in the
 /// order they run) are recorded: those not placed yet are placed there.
 pub(crate) fn layers_before(run: usize, queue: usize) {
-    if !on() {
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
     LAYERS.with(|layers| {
@@ -660,7 +750,7 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 /// (the sends ahead first). For its flight, which lands them
 /// ([`layers_landed`]).
 pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
-    if !on() {
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return Vec::new();
     }
     layers_before(runs, queue);
@@ -673,10 +763,10 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
 /// lists of the layer's own it recorded are not read, as its title lists
 /// are not.
 pub(crate) fn layers_unread() {
-    if !on() {
+    SENT.take();
+    if LAYERS.with(|l| l.borrow().is_empty()) {
         return;
     }
-    SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
 }
@@ -735,7 +825,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    if list.zones.key.load(Ordering::Relaxed) == 0 {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -750,15 +840,18 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    let mut end = t[m.closed - 1];
+    let rb_ticks = if m.probed {
+        let rb = t[m.closed].saturating_sub(end);
+        end = end.max(t[m.closed]);
+        rb
+    } else {
+        0
+    };
     if times() {
         sum(queue, &m.marks, t);
-        // The list's end: its close, or behind the read-back a close that
-        // measured it took first, so that the time to the next list holds
-        // one read-back as any list's does.
-        let mut end = t[m.closed - 1];
         if m.probed {
-            READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(t[m.closed].saturating_sub(end));
-            end = end.max(t[m.closed]);
+            READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()).add(rb_ticks);
         }
         SPANS[queue].lock().unwrap_or_else(|e| e.into_inner()).spans.push(Span {
             start: t[0],
@@ -766,6 +859,50 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             sent,
             last: m.marks[m.marks.len() - 1].name.clone(),
         });
+    }
+    if !m.indirect_entries.is_empty()
+        && let Some(probe) = &m.indirect_probe
+    {
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(queue))
+            .map_or(0, |(_, hz)| hz);
+        let mut parts = Vec::with_capacity(m.indirect_entries.len());
+        let mut max_groups = 0u64;
+        let mut max_ms = 0.0f64;
+        for (i, &(mark_idx, va)) in m.indirect_entries.iter().enumerate() {
+            let (x, y, z) = unsafe {
+                let p = probe.at.add(i * 3);
+                (*p, *p.add(1), *p.add(2))
+            };
+            let groups = u64::from(x) * u64::from(y) * u64::from(z);
+            let ms = if hz > 0 && mark_idx + 1 < t.len() {
+                t[mark_idx + 1].saturating_sub(t[mark_idx]) as f64 * 1e3 / hz as f64
+            } else {
+                0.0
+            };
+            max_groups = max_groups.max(groups);
+            max_ms = max_ms.max(ms);
+            parts.push(format!("({x},{y},{z})={groups} [{ms:.2}ms @{va:#x}]"));
+        }
+        tracing::info!(
+            frame = m.sample_frame,
+            n = m.indirect_entries.len(),
+            max_groups,
+            max_ms = format_args!("{max_ms:.2}"),
+            "2561af9577c47289 indirect args: {}",
+            parts.join(", ")
+        );
+    }
+    if m.sample_frame != 0 {
+        crate::profiler::record_gpu_list(
+            queue,
+            m.sample_frame,
+            m.marks.iter().map(|mk| mk.name.as_ref()),
+            t,
+            end,
+            sent.parts(),
+            rb_ticks,
+        );
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
         return;
@@ -1095,7 +1232,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if any_sums() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }

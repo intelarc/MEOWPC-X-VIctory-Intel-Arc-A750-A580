@@ -1,0 +1,397 @@
+# Intel Arc A580 Port Log (`larp-intel-arc`)
+
+> This is the log of the A580 port as it was made. Since 8 Dec 2026 the port is part of **Larp On Arc** (the `larp-on-arc` branch on GitGud); see the README for the current state.
+
+- **Target Hardware:** Intel Arc A580 8 GB (Xe-HPG / ACM-G10, PCI ID `0x8086:0x56A2`, 8 MB L2, 1M shader-visible view heap cap, ReBAR ON)
+- **Target OS & SDK:** Windows 10 x64 (19045) + DirectX 12 Agility SDK 1.620 (`D3D12\D3D12Core.dll`) + DXC 1.9 (`dxcompiler.dll` / `dxil.dll`)
+- **Upstream Base:** `gamingwithhomie/larp` v1.1.11 (`intel-arc` branch)
+- **Title Profile:** GTA VI (`game_scarlett_master.exe`, `--console series-s`, VRAM target <= 7.2 GB resident, `LARP_KEPT_MIPS_MB=512`)
+
+---
+
+## 2026-12-06 — Phase 1 Bring-Up (`78483f9`)
+
+- `crates/larp-shader/src/emit/lower.rs`: added `host_is_intel` guard; preserved `intra_wave_lds` TGSM barrier for 8x8 shadow cube shader `5cf00dc39042edaf`; kept bit-level `med3` NaN checks to prevent IGC `FMNMX` folding.
+- `crates/larp-shader/src/emit/mod.rs`: skipped `Rule::LanePairs` on Intel by default (`LARP_LANE_PAIRS=1` to override) to prevent >50 s IGC compile hangs.
+- `crates/larp-gpu/src/shader_cache.rs`: included `host_is_intel` in the shader translation cache key.
+- `crates/larp-gpu/src/host.rs`: auto-detected Intel (`0x8086`) and disabled D3D12 background shader recompilation (`LARP_D3D12_BACKGROUND=1` to re-enable).
+- `crates/larp-gpu/src/rt.rs`: added `LARP_RT=0` A/B toggle (DXR 1.1 RT enabled by default).
+- Compiled 85/85 replacement shaders (`target\shader-replace`) for the 1M view heap.
+
+---
+
+## 2026-12-07 — First Live Boot & Sharded Offline Prebuilder
+
+### First Live Boot Verification (`logs/larp_arc_a580_20261207_001429.log`)
+- **Launcher fixes (`launch_larp_arc_a580.cmd`):**
+  - Set default `LARP_GAME_DIR=C:\RDPUserFiles\MysteryGame` and `LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe`, converted line endings to CRLF, and cleaned PowerShell `Tee-Object` stderr handling.
+  - Moved `LARP_CACHE_DIR` / `LARP_DATA_DIR` out of the git repository to `%LOCALAPPDATA%\larp\cache` and `%LOCALAPPDATA%\larp\data` (required by `larp-core::ensure_outside_repo`).
+- **Verified working on Win10 + Arc A580:**
+  - **Agility SDK 1.620** loaded cleanly via `larp.exe` PE exports (`ID3D12Device15=true`, `relaxed_format_casting=true`, `device10=true`) — `CreateDeviceFactory` port not required.
+  - **1M View Heap:** `1,000,000` views, `missing_wide_variants=0`, `85/85` replacement shaders usable (`0` refused).
+  - **Wave & Hardware Capabilities:** `wave lanes min=8 max=32`, DXR tier `1.1`, Tiled Resources tier `3`, Depth Bounds Test `supported=true`.
+  - **Menu Boot:** Stable `30.0 FPS` (`0.1–0.2 ms` CPU prepare), `0` D3D12 errors/crashes.
+- **Findings requiring follow-up:**
+  - `card memory the CPU maps supported=false`: confirms Win10 lacks native `D3D12_HEAP_TYPE_GPU_UPLOAD` -> Phase 2 `Kind::IntelCvv` (`igdext64.dll`) needed for ReBAR zero-copy.
+  - **Menu pipeline hold stall:** Title queued `57,285` pipelines (`54,008` VS+PS, `2,682` CS, `592` MS+PS, `3` VS; `4,593` unique shaders). With 12 workers in one process on `compute_queued`, throughput stalled to ~0.2 PSO/s and process RAM grew from `2.47 GB` to `6.25 GB` in ~60 s. `GetCachedBlob()` worked natively (`523` atomic blob files written to `blobs-windows-v1-...`).
+
+### Sharded Offline Prebuilder (`larp prebuild`) & Menu-Hold Bypass
+- `crates/larp-pipeline/src/cache.rs`: handled Windows concurrent `std::fs::rename` race when multiple shard processes publish the same translated shader simultaneously.
+- `crates/larp-game/src/lib.rs`: exposed `early_pipeline_keys()` from embedded `early_pipelines/b99f876b74d4a77f.txt` (1,970 keys).
+- `crates/larp-gpu/src/pipeline/blobs.rs`: added `unless_on_disk_any` (skips compute + graphics + mesh PSOs already cached on disk) and `flush_writes`.
+- `crates/larp-gpu/src/pipeline/prebuild.rs`: added offline sharded prebuilder reading `created-pipelines.bin` + `created-shaders.bin`, writing directly into `blobs-windows-v1-...` with bounded writer backpressure (`<= 256` queued), per-pipeline IGC hang watchdog (`warm-bad.txt`, exit code `3`, default `90s`), and crash suspect isolation (`prebuild-inflight-s{i}.txt` -> `prebuild-crashed.txt`).
+- `crates/larp-gpu/src/pipeline/make.rs`: integrated `warm-bad.txt` / `prebuild-crashed.txt` skip list into runtime `Pending::make` (`LARP_IGNORE_WARM_BAD=1` to retry) and added opt-in `LARP_SKIP_MENU_HOLD=1` (bypasses menu hold and `wait_until_all_made`).
+- `apps/larp/src/prebuild.rs`, `apps/larp/src/main.rs`, `crates/larp-hle/src/modules/d3d12x.rs`: wired `larp prebuild [--shard i/N] [--jobs M] [--early-only] [--compute-only] [--igc-timeout S]`.
+- `scripts/prebuild_shards.ps1` & `launch_larp_arc_a580.cmd`: added 4×3 multi-process shard supervisor with automatic watchdog/crash restart and launcher flags (`--prebuild-fast`, `--prebuild`, `--prebuild-compute`, `--no-hold`).
+- **Verification:** `larp-pipeline` + `larp-game` + `larp-gpu` tests `184/184` passed; `target\release\larp.exe` built cleanly; previous 523 partial blobs purged while preserving `created-pipelines.bin` / `created-shaders.bin`.
+
+### Phase 2A — `wave_unpin` (SIMD16/8 Unlocking) & Intel `igdext64.dll` (CVV + Stage-1 Blobs)
+- **Diagnostic from initial `--prebuild-fast` run (`logs/larp_arc_a580_prebuild_20261207_002823_*`):**
+  - Compute phase averaged ~0.2–0.3 PSO/s per shard with 3 IGC 90 s timeouts cleanly quarantined by watchdog (`b7953a05b189dfc1`, `d2c52fcd936985b4`, `2e28ea6fb9dad3c2`) and 3.6–5.1 GB total RAM across 4 shards.
+  - Identified root causes vs `klbf-lab-main`: missing `[WaveSize(32)]` unpinning (`wave_unpin`), standard synchronous D3D12 `GetCachedBlob()` instead of Intel Stage-1, and active DXR/RayQuery compute shaders.
+- **`crates/larp-shader/src/emit/{lower.rs,mod.rs}`, `crates/larp-shader/src/lib.rs`, `crates/larp-gpu/src/shader_cache.rs`:**
+  - Probed and stored `WaveLaneCountMin` (`set_host_min_wave(8)` on A580) alongside `WaveLaneCountMax`.
+  - Ported `wave_unpin_on()` (`LARP_WAVE_UNPIN`, default ON on Intel GPUs with `8 <= min_wave < 32`) into shader cache keys and `SWITCHES` (also added `LARP_LANE_PAIRS` to `SWITCHES`).
+  - Unlocked SIMD16/SIMD8 compilation via 3 safe paths: `split_lds` explicit-barrier compute shaders (`needs_fixed_wave`), wave-size-agnostic native Wave32 compute (`is_wave_size_agnostic_w32`), and `local=true` variable-wave Wave64 compute (`can_use_local_variable_wave` using `waveGetLaneCount()`).
+- **`crates/larp-gpu/src/igdext.rs`, `host.rs`, `lib.rs`, `pipeline/blobs.rs`:**
+  - Ported dynamic `igdext64.dll` loader (`IntelExtContext`) with ABI layout assertions, `XMXEnabled` probe, CPU-Visible VRAM (`_INTC_D3D12_QueryCpuVisibleVidmem` + `_INTC_D3D12_CreateCommittedResource1`), and `_INTC_D3D12_GetCachedBlob`.
+  - Wired `Kind::IntelCvv` into `host.rs::card_mapped_buffer_as` (prefers `CUSTOM` WC L0/L1 in `COMMON` state with fallback to `UPLOAD` for non-UAV streams; confirms ReBAR >= 1 GiB + 256 MiB free headroom).
+  - Wired Intel `_INTC_D3D12_GetCachedBlob` into `pipeline/blobs.rs::cached_blob` (`LARP_INTEL_BLOB_STAGE2=stage1|async|wait|d3d12`; launcher sets `stage1` for `--prebuild*`).
+- **Prebuilder polish:** suppressed false `WARN 0x80004004` on skipped cached compute shaders (`pipeline/host.rs`) and touched `$proc.Handle` in `scripts/prebuild_shards.ps1` so PowerShell 5.1 always populates `.ExitCode`.
+
+### First 3D World Entry & P0 Stability Fixes (`logs/larp_arc_a580_20261207_012639.log`)
+- **Verified working:**
+  - `--prebuild-fast` completed all 4 shards (`1,252/1,252` early PSOs; `8` IGC 90 s timeouts quarantined in `warm-bad.txt`, `5` failed).
+  - `igdext64.dll` loaded cleanly and activated **Intel CPU-Visible VRAM (ReBAR, `8098 MiB`, `mode=2` `CUSTOM_L0_WC`)** on Windows 10.
+  - Title entered 3D world loading (`Frame 2879`, `fbk_stry000_INTRO`, `8425 buildings`, `244 vehicles`, `81 peds`).
+- **Root causes caught & fixed:**
+  1. **`0xc0000005` at `igdext64.dll+0x1a1e3` (`rax=0x887a0005`)** inside `IntelExtContext::query_cpu_visible_vidmem_locked`: `igdext64.dll` dereferences a null pointer if queried after `DXGI_ERROR_DEVICE_REMOVED`. Fixed in `crates/larp-gpu/src/igdext.rs` by checking `device.GetDeviceRemovedReason().is_err()` before all `igdext64.dll` FFI calls.
+  2. **Mesh-shader `0x887A0005` Device Removed 13 s into 3D mesh draws** (`VIctory-Intel-Arc` PR #25 / `larp` #1237): ported **`mesh_rest`** (`LARP_MESH_REST=bind|draw|off`, default `bind` on Intel `0x8086`) into `HostList` (`host.rs`, `draw.rs`, `list.rs`, `barriers.rs`) to unbind active mesh PSOs via a trivial vertex-only PSO before compute dispatches, copies, clears, barriers, and `Close()`.
+  3. **First-chance `0xc0000005` in `igc-default64.dll+0x79341f`** (`larp` #735) when 9 background workers + 8 title threads compiled mesh/graphics PSOs simultaneously: added runtime `IgcGate` semaphore in `pipeline/blobs.rs` (`LARP_IGC_CONCURRENCY`, default `2` on Intel during runtime; bypassed during isolated offline prebuild shards) and defaulted `LARP_PRELOAD_THREADS=2` for `--no-hold` in `launch_larp_arc_a580.cmd`.
+  4. Noted ~30 expected `0x80070057` (`E_INVALIDARG`) mesh+pixel refusals on Xe-HPG (`AtomicInt64OnTypedResourceSupported == FALSE`, same Group 2 list as `klbf-lab-main`).
+
+### Second 3D Test (`logs/larp_arc_a580_20261207_014448.log`) — Zero Crashes, Fixed Foreground IGC Gate Starvation
+- **Verified working:** zero `0x887A0005` DeviceRemoved, zero `igdext64.dll` crashes, zero `igc-default64.dll` crashes; `mesh_rest` (`mode="bind"`) and `Intel igdext CVV` active.
+- **Root cause of 60 s freeze at Frame 430 (symbolized via `llvm-symbolizer`):** all 8 foreground render threads blocked in `blobs::acquire_igc_gate()` because both `IgcGate(2)` slots were occupied for 55–60+ s by `larp-pipelines-0`/`1` compiling unasked background compute shaders from the 86,884 queued pipelines (queued even under `--no-hold`).
+- **Fixes:**
+  - `crates/larp-gpu/src/pipeline/make.rs`: added `on_demand_pipelines()` (`LARP_ON_DEMAND_PIPELINES`, default ON when `LARP_SKIP_MENU_HOLD=1`) so `--no-hold` skips queuing unasked `listed()` / `created()` pipelines into background workers and only builds pipelines actually requested by draws/dispatches (still using disk blobs and `warm-bad.txt`).
+  - `crates/larp-gpu/src/pipeline/blobs.rs` & `make.rs`: made `IgcGate` priority-aware (`limit=3`, `bg_limit=1` on Intel; `with_foreground(true)` on `make_here` and requested worker items) so background compiles yield to foreground waits and always reserve 2 IGC slots for live frames.
+
+### Third 3D Test (`logs/larp_arc_a580_20261207_015539.log`) — Root-Caused & Fixed `0x887A0020` Intel IGC Pixel-Shader Crash
+- **Root cause:** `larp`'s `live_quads` lowering (`isHelperLane` + 4× `quadReadLaneAt` + split `discard` blocks in pixel shaders) triggered a 100% deterministic null-`llvm::Type*` dereference (`0xc0000005` read `0x8`) inside Intel IGC `pixel_phase` (`igc-default64.dll+0x79341f`) during `CreatePipelineState`, causing `D3D12Core.dll` to remove the device with `DXGI_ERROR_DRIVER_INTERNAL_ERROR` (`0x887A0020`) while the GPU queue was idle (`0` submissions in flight). It also caused spurious `0x80070057` mesh+pixel refusals.
+- **Offline verification (`larp prebuild --jobs 1` on Arc A580):**
+  - `MS_VS_CascadeShadows_drawTexture` (`0f50af1be3633c5d`) + `PS_CascadeShadows_texture` (`c0167939dc389778`) crashed with `0x887A0020` in 1.7 s (even with `LARP_SHADER_OPT=0` and `LARP_WAVE_UNPIN=0`), and a 2% mesh sample (`--shard 0/50`) crashed in 7 s on `mesh:8621b60b1c6388d8 + pixel:f64a58acf5ac4112`.
+  - With `LARP_LIVE_QUADS=0`, all `24/24` `0f50af1be3633c5d` pipelines compiled cleanly in 4.2 s (`0` errors), `--shard 0/50` ran 60 s straight with `0` device removals, and `0x80070057` refusals dropped by ~50% (`fafa643ea1aff6a5`, `17dd7e242a793a6e` now accepted).
+- **Fixes:**
+  - `crates/larp-shader/src/emit/mod.rs` & `lib.rs`: added `live_quads_on()` (`LARP_LIVE_QUADS=1|0` in `SWITCHES`), defaulting to **OFF on Intel GPUs** (`!host_is_intel()`) while keeping upstream behavior on NVIDIA/AMD.
+  - `crates/larp-gpu/src/pipeline/prebuild.rs`: added `LARP_PREBUILD_FILTER` and immediate `GetDeviceRemovedReason()` detection (exit code `4`) during offline prebuilds.
+
+### First Live 3D Gameplay Frames & Bloom Blob Fix (`logs/larp_arc_a580_20261207_032144.log`)
+- **Milestone:** First live 3D frames rendered on Arc A580 with **zero crashes / zero `0x887A0020` / zero `0x887A0005`**, ~4.3–5.8 fps steady (`118–146 ms` GPU with DXR 1.1 RT enabled, `3,100–4,200 draws/frame`, `6.67–8.3 GB` RAM), and only 20 refused pipelines (down from 96).
+- **Root cause of giant pink/white bloom blobs:** D3D12 Debug Layer on refused pipeline `[vertex 2fa687db9a9f04fd, pixel 98bd9f9ae5f9c7e3]` (`PS_DownSampleBloomFilterKaris`) reported `CreatePixelShader: Shader uses Barycentrics, but the device does not support this` (`D3D12_OPTIONS3.BarycentricsSupported == FALSE` on Xe-HPG), dropping the bloom Karis downsample pass (and `PS_HairStrandVBuffer` `2d0cace65bc05bb2`).
+- **Fixes (preserve 100% of existing prebuilt compute blobs):**
+  - `crates/larp-gpu/src/host.rs`: probe `D3D12_OPTIONS3.BarycentricsSupported` and call `larp_shader::emit::set_host_barycentrics(bary)`.
+  - `crates/larp-shader/src/emit/{lower.rs,mod.rs}` & `shader_cache.rs`: ported `host_barycentrics() == false` fallback (strip `SV_Barycentrics` inputs, fall back to linear `Eval::Mode(2)` / `1/3` weights) and Intel-default pixel-only `nan_guard` (`LARP_NAN_GUARD=0|1`, scrubs NaN → `0.0` and ±Inf → `±65504.0` on float RT color exports without altering any compute DXIL).
+  - **Offline GPU verification (`larp prebuild --jobs 1` + `LARP_D3D12_DEBUG=1`):** confirmed `barycentrics=false`; all `3/3` `PS_DownSampleBloomFilterKaris` (`98bd9f9ae5f9c7e3`) & `PS_HairStrandVBuffer` (`2d0cace65bc05bb2`) pipelines now compile cleanly (`bad=0`, zero debug errors). Remaining refused pipelines (`b6df66af105d8b2d`, `8ba01719b71d1d35`) require hardware `AtomicInt64OnTypedResource` (`id=622`, unsupported on Xe-HPG).
+
+### Live 3D Profiling (`040046.log`, `041018.log`) & Unpinned Intra-Wave LDS Cube-Lighting Fix
+- **Clean 3D entry & RT verification:** After `--prebuild-fast` (`2,289` early + all `1,084` drawn pipelines in `153.9 s`, `exit=0`), bloom blobs were eliminated cleanly. `--no-rt` (`040046.log`) confirmed `6.4–6.8 fps` (`126–131 ms` GPU, `~7.0 GB` RAM) with dark interiors (no RTGI). Re-enabling DXR 1.1 RT (`041018.log`, `LARP_CARD_TIMES=1`) restored lighting (`layer: ray-tracing structure builds` only `0.93 ms`!) and pinpointed the top 6 GPU compute hotspots (`73.3 ms` of `142 ms` total): `d3e5b737ea7cc150` (`CS_ClusterLightsWorldSpace`, `23.0 ms`), `f0c91b4d2578f5bf` (`CS_GenerateMaterialMasks`, `16.3 ms`), `2f03a2df10503cef` (`CS_DepthProcessingHBO`, `12.2 ms`), `2cc4c197ee29e291` (`CS_Tiling_Generate_Opaque`, `8.7 ms`), `22f4971293b8fdcc` (`CS_TAA2_Resolve`, `7.7 ms`), `b22a16a178976e1b` (`CS_TransposeVecMatMulAligned`, `5.5 ms`). Also unblocked cached `CS_RaytracingResolve` (`a0ce4bef0ae97c3f` / `9a7fe9e40c8de8a46c511ebe0f9740d7`) from `warm-bad.txt`.
+- **Root cause of lighting cubes (`041018.log`):** Disassembling cached DXIL caught **12 live compute shaders** (incl. `[8,8,1]` and `[16,16,1]` groups) emitting `5–52` memory-only `dx.op.barrier(80, 8)` intra-wave TGSM fences **without `[WaveSize(32)]`**. In `crates/larp-shader/src/emit/lower.rs`, `needs_fixed_wave` only checked `one_wave` (`group <= 32`), leaving `group > 32` Wave32 shaders unpinned (IGC compiled them at SIMD16/8, splitting each 32-lane wave with no `GroupSync`), `wave == 64` line 2630 only split `one_wave` LDS shaders (skipping `group > 64` unbarriered Wave64 LDS shaders), and `lds_meet.is_some()` shaders were also unpinned.
+- **Fix (`crates/larp-shader/src/emit/lower.rs`):** Included `unbarriered_lds_raw` in the Wave64->Wave32 `split_lds` trigger, pinned `needs_fixed_wave` / `fixed_wave_lds` for `(wave == 32 && !split_lds && unbarriered_lds_raw)` and `lds_meet.is_some()`, and guarded `is_wave_size_agnostic_w32` / `can_use_local_variable_wave` with `|| self.intra_wave_lds`.
+
+### RT Shadow Replacement Shader Intra-Wave LDS Cube Fix (`065741.log` / `070044.log`)
+- **Root cause of remaining 8×8/16×16 face/arm shadow blocks:** Auditing all 85 precompiled replacement DXILs in `shaders/replace/` (`target/shader-replace/*.dxil`, which bypass `larp-shader`'s `tgsm_fence()` pass) uncovered **6 `[WaveSize(32)] [numthreads(32, 1, 1)]` RT shadow compute shaders** doing intra-wave `groupshared uint _NN[640]` broadcasts (`256 + tile_idx` header written by lane 0, checkerboard neighbor depths, min/max/sum atomics) with **0 `GroupMemoryBarrier()` calls** — the exact same Intel IGC LoadPRE / async Xe-HPG SLM hazard originally fixed on `5cf00dc39042edaf`:
+  - `shaders/replace/559d9f0184e15fe3.compute.hlsl` (`CS_TraceShadowRays_Checkerboard`, 4 barriers added), `002e93a6cc2aa355.compute.hlsl` (`CS_TraceShadowRays_Half`, 1 barrier), `0e64f14fae060d04.compute.hlsl` (`CS_TraceShadowRays_Quarter`, 6 barriers), `96ccb14ef981fd85.compute.hlsl` (`CS_TraceShadowRays_Eighth`, 6 barriers), `dbdbf36298727135.compute.hlsl` (`TraceShadowRays_FullAdaptive`, 1 barrier), `b0f711280e298008.compute.hlsl` (`RTDistantLODLightShadow`, 1 barrier).
+- **Verification:** Rebuilt via `cargo build --release --locked -p larp` (0% Rust/shader cache invalidation), verified via DXC 1.9 disassembly that all 6 `.dxil` files emit `dx.op.barrier(i32 80, i32 8)` (`b8 = 4, 1, 6, 6, 1, 1`) and `0` barrier-free LDS read+write replacement DXILs remain, and prebuilt all `6/6` on Arc A580 in `18.7 s` (`compiled=6, cached=0, bad=0, failed=0`).
+
+### Unblocking the 8 Dropped `CS_ShadowRenderTiled*` / Shadow-Lighting Shaders (`071433.log`)
+- **Root cause of remaining 16×16 black shadow tiles on faces/arms/road:** `071433.log` showed all 8 active `warm-bad.txt` compute pipelines were still dropped every frame — specifically all 5 local/cascade tiled shadow shaders (`466ec41d3f9d24c0` `CS_ShadowRenderTiledMiscPPPC`, `56f3bf2d9388e5a7` `CS_ShadowRenderTiledMiscCBPPPC`, `31d703207b51549a` `CS_ShadowRenderTiledMiscAlpha`, `1d44a723bdebbf27` `CS_ShadowRenderTiledMiscHairAlpha`, `ab5455fc6abb804f` `CS_ShadowRenderTiledCascadesAlpha`, which `without_skips(p, true)` flattened into `146–189 KB` DXILs with 155–280 stripped branches) plus 3 `Rule::WaveWide` / `Rule::WaveWideMade` shaders (`0a5ecfee6b79e13b` `CS_GenerateShadowMasks_HairOnly`, `b7953a05b189dfc1` `CS_DeferredFallbacksAlpha_SkyProbe`, `be14e72d86362031` `CS_IrradianceCache_ShadeSecondary`). Dropping `CS_ShadowRenderTiledMiscPPPC/CBPPPC/Alpha` left every penumbra/edge 16×16 screen-space tile at shadow `0.0` (solid black square blocks).
+- **Fixes (`crates/larp-shader/src/emit/{mod.rs,lower.rs}`):**
+  - Ported `klbf-lab-main`'s `deep_heavy` Intel guard (`host_is_intel() && !exact_only && shader.dxil.len() > 135_000`) in `emit/mod.rs` so oversized `without_skips(p, true)` DXILs fall through to barrier-free `with_local_waves` / `with_local_waves_any` (shrinking DXIL 30–33%: `189 KB -> 131 KB`, `174 KB -> 117 KB`, `162 KB -> 109 KB`, `146 KB -> 100 KB`).
+  - Deferred `Rule::WaveWide` / `Rule::WaveWideMade` on Intel for the 3 IGC-hanging hashes (`0a5ecfee6b79e13b`, `b7953a05b189dfc1`, `be14e72d86362031`) to barrier-free local waves (keeping exact `WaveWideMade` / `WaveWide` for `CS_ClusterLightsWorldSpace` `d3e5b737ea7cc150` and `CS_IrradianceCache_Shade` `a53a7977fe762268`).
+  - Pinned `needs_fixed_wave` when `lds_meet.is_some()` and allowed `scc_some` / `wave_wide` under `self.local && self.local_any` in `emit/lower.rs`.
+  - Defaulted `LARP_DISPLAY_MODE=windowed` in `launch_larp_arc_a580.cmd`.
+- **Verification:** All **8/8** previously-hanging shadow/lighting shaders compiled cleanly on live Arc A580 in **`38.8 s`** (`compiled=8, bad=0, failed=0, unwritten_blobs=0`), reducing `warm-bad.txt` from `21` to `13` (0 dropped `warm-bad.txt` pipelines in 3D).
+
+### Software FP64 Wave Sum, Wave E Compute Opts & Intel XeSS-SR (XMX) + XeLL (`073437.log`)
+- **Live open-world verification (`073437.log`):** 100% of 16×16 black shadow cubes eliminated (`left out (0)` across 7-min beach/open-world session), instant texture/object streaming (`RAM 9.3–10.2 GB`). Remaining issues diagnosed:
+  1. **Beach/waterline bright 8×8 band & sparkles (`00:38:04`):** `LARP_D3D12_DEBUG=1` caught `0x80070057` (`id=337: Shader uses double precision float ops`) refusals on `5dc3b25986622949` (`CS_TV_Tiled`) and `6f225b641c5b0708` (`TV_Tiled_LocalLights`), leaving volumetric/water transmission buffers unwritten.
+  2. **Open-world GPU bottleneck (`3.6–4.9 fps`, `148–250 ms` GPU, only `3–13 ms` CPU):** top compute passes (`CS_IrradianceCache_IntegrateIrradianceSH`, `CS_GenerateMaterialMasks`, `CS_ClusterLightsWorldSpace`, `CS_TransposeVecMatMulAligned`, `CS_DepthProcessingHBO`, `CS_Tiling_Generate_Opaque`, `CS_TAA2_Resolve`) consumed ~82% of GPU time.
+- **Software FP64 fallback & water writer patches (`crates/larp-shader/src/emit/{bitcode.rs,lower.rs,mod.rs,by_hash/code.rs}`, `crates/larp-gpu/src/{host.rs,shader_cache.rs}`):**
+  - Probed `D3D12_FEATURE_D3D12_OPTIONS.DoublePrecisionFloatShaderOps` (`doubles=false` on Arc A580) in `host.rs`, wired `set_host_doubles()`/`host_doubles()` into `larp-shader` and `shader_cache.rs`.
+  - Ported `eval_u32` / `known_i32` / `known_i32_when`, `1.0_f64` count fast path (`f64_exact_f32`), and pure-`i32` IEEE-754 binary64 wave sum (`soft_active_f64_sum`, `soft_f64_add`, `soft_f64_decompose`, `soft_f64_shift_57`, `soft_f64_pack`) emitting zero `flags::DOUBLES`/`INT64`.
+  - Ported the 6 `water_light_writers` all-lane froxel patches into `by_hash/code.rs` (`5dc3b25986622949`, `6f225b641c5b0708`) and bypassed `Rule::WaveWide` (121 group barriers -> IGC timeout) for `6f225b641c5b0708` on Intel so it takes exact `without_skips(true)`.
+- **Wave E compute shader passes (`crates/larp-shader/src/emit/{bitcode/opt.rs,shader.rs}`):**
+  - Ported `waveGetLaneIndex` as `Effect::Pure`, `bounded()` / `non_neg_bounded()` / `pos_normal_lower_bound()` / `finite_normal_nonzero()` + post-lowering `legacy_mul` zero-check fold + pure bitwise/DXIL identities in `simplify()`, linear-time reverse-dataflow `simplify_guarded_selects()` + `merge_fallthrough_blocks()`, and compute-only (`is_compute`) `hoist_cs_loop_invariants()` + aligned uniform SRV `coalesce_raw_loads_x4()`.
+- **Intel XeSS-SR (XMX) + XeLL (`crates/larp-gpu/src/xess/{mod,abi,sanitize,sr,xell}.rs`, `dlss.rs`, `sharpen.rs`, `reflex.rs`, `larp-hle`, `larp-game`, `apps/larp`, `launch_larp_arc_a580.cmd`):**
+  - Added dynamic `libxess.dll` / `libxell.dll` loader (`LARP_XESS_PATH` / `xess\` beside `larp.exe`, gitignored), pre-XeSS HDR FP16 NaN/Inf sanitizer (`LARP_XESS_SANITIZE`, default ON), first-class `dlss::XESS` upscaler (auto-selected on Intel Arc, automatically bypassing `CS_TAA2_Resolve`, selectable live via F10 `upscaler = xess`), and XeLL low-latency sleep/markers as automatic fallback in `reflex.rs`.
+- **Verification:**
+  - `larp-shader --lib` (`2 passed; 0 failed`) & `larp-gpu --lib` (`125 passed; 0 failed`), `cargo build --release --locked -p larp` clean.
+  - `LARP_D3D12_DEBUG=1` verified `doubles=false` and **`2/2` compiled in `7.7 s`** (`bad=0, failed=0`, zero debug errors) for `5dc3b25986622949` (`CS_TV_Tiled`) and `6f225b641c5b0708` (`TV_Tiled_LocalLights`).
+  - Live run (`logs/larp_arc_a580_20261207_090128.log`) confirmed **Intel XeSS-SR 2.0.2 (XMX)** + **XeLL 1.3.2** active on first try (`960×544 → 1920×1080`, `Performance`, `result=0`, `sanitized_color=true`, `CS_TAA2_Resolve` bypassed).
+  - **Prebuilder shard-shift bug fixed (`crates/larp-gpu/src/pipeline/prebuild.rs`):** During `081805`, when Shard 3 hit the 90 s watchdog and appended 1 entry to `warm-bad.txt`, `s3_a2` filtered `bad` before `i % total == idx` sharding (`2714 -> 2713`), shifting indices by `-1` and leaving ~450 of Shard 3's `--early-only` PSOs uncompiled (causing `177` runtime compiles in `090128.log`). Switched sharding to key-based `shard_for_key(&job.key, total)` (`126` unit tests passing) and re-ran `--prebuild-fast` (`291` remaining orphaned PSOs compiled cleanly in `178.5 s`, `exit=0`, `attempts=1`, `unwritten_blobs=0`, `0` shader/blob cache invalidation).
+
+### Split-LDS Barrier Minimization, Wave Unpinning, `f133e35efed2a48a` Cascade Shadow Fix & VRAM Telemetry (`092315.log`)
+- **Live `--no-hold --profile` baseline (`logs/larp_arc_a580_20261207_092315.log`, 8 min):** Steady 3D ran `4.7–4.8 fps` (`210 ms/frame`, `CPU prepare = 2.9–4.7 ms`, `GPU = 182–216 ms`, `XeSS-SR (XMX) = 0.910 ms`, `RT BVH = 1.23–1.65 ms`, `RAM = 9.75 GB`, `0` compile waits after `02:27`). Auditing the top 12 compute hotspots via DXC 1.9 (`dxc -dumpbin`) pinpointed excessive split-LDS barriers (`eae3498e6553afa8` had **`422` `barrier(9)`**, `2cc4c197ee29e291` had `58`, `2561af9577c47289` had `43`, `d3e5b737ea7cc150` had `37`, `2f03a2df10503cef` had `23`) and pinned `[WaveSize(32)]` on large register-spilling compute kernels (`f0c91b4d2578f5bf`, `0a5ecfee6b79e13b`). Also identified the sole remaining untranslated shader (`f133e35efed2a48a` `CS_ShadowRenderTiledCascadesAlphaCBPPPC`), causing a 16×16 staircase shadow edge on sunlit characters.
+- **Shader translator optimizations (`crates/larp-shader/src/emit/{bitcode.rs,bitcode/opt.rs,lower.rs}`):**
+  - Ported `SplitLdsPlan` (`compute_split_lds_plan`, `lds_access_mask`, `lds_conflicts`, `lds_regions_valid` with `&once` / `own_loop_tests` safety for `CS_SortRayTiles`), `fuse_exchanges` + `optimize_exchanges` (multi-bank ping-pong LDS exchange slots), and `prune_redundant_split_lds_barriers` (tracking `non_program_lds` & `split_lds_barriers`).
+  - Ported `multi_wave_exchange` (`multi_waves`, `wave_info`, `multi_wave_lane_off`, `exchange_any`, `exchange_multi_reduce`, `exchange_first_lanes`, `exchange_halves_multi`, `try_enable_multi_wave_exchange`), `can_use_w32_wave_local` (`w32_var_wave`), read-only `WaveActiveBitOr` bit-loop unpinning in `is_wave_size_agnostic_w32`, and fixed `can_use_local_variable_wave` & `needs_fixed_wave` (`program_lds_dwords > 0` instead of post-exchange `s.lds_dwords > 0`).
+  - Fixed `f133e35efed2a48a` (`CS_ShadowRenderTiledCascadesAlphaCBPPPC`) translation without `Rule::LanePairs` (which hangs Intel IGC >30 s) by allowing `self.local && self.local_any` in `mask_dword` (`MASK_ELSEWHERE`) and constant lane masks when `self.exchange.is_some()` (preserving `console_lane()` `0..63` bit selection in `lane_bit`).
+- **Telemetry & launcher (`crates/larp-gpu/src/shadow.rs`, `launch_larp_arc_a580.cmd`):**
+  - Added live DXGI dedicated + shared VRAM usage/budget (`VRAM used/budget MB (shared used/budget MB)`) to the periodic `INFO` `memory:` log line via `Host::video_memory()`.
+  - Made `--no-hold` (`LARP_SKIP_MENU_HOLD=1`, `LARP_PRELOAD_THREADS=2`) the default in `launch_larp_arc_a580.cmd` (opt-out via `--hold`).
+- **Verification:**
+  - Unit tests: `larp-shader --lib` (`2 passed; 0 failed`), `larp-gpu --lib --test-threads=1` (`126 passed; 0 failed; 9 ignored`).
+  - Live Arc A580 compile (`LARP_D3D12_DEBUG=1`) & DXC 1.9 disassembly on all 16 target shaders (`compiled=16/16` total across tests, `bad=0`, `failed=0`, `0` D3D12 debug errors):
+    - `eae3498e6553afa8` (`20.4 ms`): `B9: 422 -> 13` (32× fewer barriers)
+    - `d3e5b737ea7cc150` (`18.5 ms`): `B9: 37 -> 10`
+    - `f0c91b4d2578f5bf` (`13.1 ms`): `Wave: 32 -> None`, `B9: 5 -> 3`
+    - `b22a16a178976e1b` (`12.9 ms`): `B9: 19 -> 15`
+    - `0a5ecfee6b79e13b` (`12.4 ms`): `Wave: 32 -> None`
+    - `2cc4c197ee29e291` (`7.6 ms`): `B9: 58 -> 16`
+    - `2f03a2df10503cef` (`6.1 ms`): `B9: 23 -> 11`
+    - `2561af9577c47289` (`5.8 ms`): `B9: 43 -> 15` (replaced at runtime by `shader-replace` with `B9=7`)
+    - `f133e35efed2a48a` (`CS_ShadowRenderTiledCascadesAlphaCBPPPC`): untranslated -> **compiled cleanly** (`Wave=32`, `B9=1`, `LDS=4`, `58,914` DXIL lines, `0` debug errors)
+    - Regression guards intact: `5cf00dc39042edaf` (`Wave=32`, `B8=3`), `5dc3b25986622949` & `6f225b641c5b0708` (`Wave=None`, `0` debug errors).
+  - Offline `--prebuild-fast` (`2,856` early+drawn PSOs across 4 shards): finished in `181.4 s` (`exit=0`; unchanged PSOs hit disk cache, `~117` changed compute shaders recompiled), followed by 1-thread solo compile of 2 heavy shaders (`31d703207b51549a` `CS_ShadowRenderTiledMiscAlpha`, `a53a7977fe762268` `CS_IrradianceCache_Shade`, `2/2` in `181.9 s`, `warm-bad.txt` clean at `13` entries).
+
+### Live Bar Scene Verification (`102334.log`) — 2–2.5× FPS Jump & Fixing Exchange Bank Race / `local_any` Shadow Artifacts
+- **Performance & VRAM (`logs/larp_arc_a580_20261207_102334.log`):** Steady 3D jumped from **`4.7 fps` (`210 ms` GPU) → `8.7–12.0 fps` (`46.7–79.6 ms` GPU)**: `eae3498e6553afa8` `20.4 → 1.98 ms` (`10.3×`), `d3e5b737ea7cc150` `18.5 → 4.62 ms` (`4.0×`), `f0c91b4d2578f5bf` `13.1 → <0.6 ms` (`>20×`), `2cc4c197ee29e291` `7.6 → 2.01 ms` (`3.8×`), `2f03a2df10503cef` `6.1 → 3.50 ms` (`1.7×`). New DXGI VRAM telemetry revealed **`VRAM 9268/7220 MB (shared 792/15541 MB)`** (+2.0 GB over 8 GB budget — primary remaining cause of stutter spikes).
+- **Root causes of visual regressions in `102334.log` (glowing magenta/cyan reflection garbage & blotchy face/skin shadows):**
+  1. **Pass-ordering bank race (`optimize_exchanges` → `prune_redundant_split_lds_barriers`)**: Disassembling `2cc4c197ee29e291` (`CS_Tiling_Gen_Opaque`) L1194→L1219 caught two consecutive exchanges assigned the **exact same LDS bank (`%388`) with zero barrier in between** — `optimize_exchanges` saw a transient `split_lds` barrier between them, gave both Bank 1 and deleted Site A's `release_barrier`, and then `prune_redundant_split_lds_barriers` deleted that `split_lds` barrier immediately afterward. Fixed by passing `split_lds_barriers` as `transient_barriers` to `optimize_exchanges` (`crates/larp-shader/src/emit/bitcode/opt.rs`, `lower.rs`) so `optimize_exchanges` only trusts permanent barriers.
+  2. **`compute_split_lds_plan` `continue;` bug & `all_dxil` divergence (`crates/larp-shader/src/emit/lower.rs`)**: `plan.before_inst.contains(&(b, i))` executed `s = 0; continue;` without recording `lds_access_mask(inst)`, dropping real follow-up barriers (e.g. `eae3498e6553afa8` `B9: 13 -> 14`, `2f03a2df10503cef`). Also stored `SplitLdsPlan.all` so `all_dxil` no longer treats divergent blocks as all-lanes when `exchange.is_none()`.
+  3. **`can_use_local_variable_wave` & `gone_slot` guards (`crates/larp-shader/src/emit/lower.rs`)**: Rejected `self.local_any`, dynamic `v_readlane_b32`, non-1D quad swizzles/DPP, and `self.gone_slot.is_some()` in variable-wave paths — restoring `0a5ecfee6b79e13b` (`CS_GenerateShadowMasks_HairOnly`, which ran 14× dynamic `v_readlane_b32(lane & 31)` out-of-bounds on SIMD8/16) back to `WaveSize(32)`.
+- **Verification:** `larp-shader` tests (`2/2`), DXIL safety audit across all 69 active shaders confirmed `2cc4c197ee29e291` `BANK_RACES: 1 -> 0` (`B9: 16 -> 17`), `eae3498e6553afa8` `B9: 13 -> 14`, `0a5ecfee6b79e13b` `Wave=32`, `2f03a2df10503cef` fixed; `--prebuild-fast` re-warmed only the 8 newly-changed early PSOs in **`58.8 s`** (`attempts=1`, `exit=0`, `warm-bad.txt` clean at `13`).
+- **Full catalog prebuild (`--prebuild`, 4 shards × 3 threads, `EarlyOnly=0`):** Completed all **`88,653`** catalog pipelines in **`60.1 min`** (`3,603.8 s`, `exit=0`, `unwritten_blobs=0`) → **`81,466` cached PSO blobs (`4.44 GB`)**, `0` new crashes (`prebuild-crashed.txt` = 1), `0` new compute watchdogs (only 3 rare `mesh+pixel` PSOs added to `warm-bad.txt`: `13 → 16`).
+
+### Compute UAV `nan_guard` Fix for Glowing Reflection/GI Artifacts (`125654.log`)
+- **Root cause:** After the bank-race & `local_any` fixes cleared shadow blotches, live bar-scene testing (`logs/larp_arc_a580_20261207_125654.log`) still showed glowing neon magenta/purple/cyan blooms on specular/reflective surfaces (ceiling fan blades, bar counter, glossy floor). Auditing all 69 active bar-scene compute DXILs confirmed `0` exchange bank races, `0` `dot4AddPacked` emissions, and `0` `coalesce_raw_loads_x4` hits — while `crates/larp-shader/src/emit/lower.rs` applied `nan_guard` **only** to pixel render-target exports (`L16251`), leaving all 48 UAV-writing compute shaders (`textureStore.f32` / `bufferStore.f32`) completely unguarded so RT reflection / irradiance / specular GI NaN & ±Inf values spread through spatial/temporal denoisers before `xess/sanitize.rs` ever ran.
+- **Fix (`crates/larp-shader/src/emit/lower.rs`):**
+  - Extended `nan_guard(&mut self, f: V, strict: bool, max_finite: f32)` to `image_store` (`textureStore.f32`) and typed `buffer_store` (`bufferStore.f32`), matching `klbf-lab-main`:
+    - `d16` float stores (`legacyF16ToF32`): `strict = true` (`abs > 0x7F80_0000` -> `0.0`), applied before `integer_view` selection on typed `buffer_store` so negative `SINT` bit patterns (`-1 = 0xFFFF_FFFF`) are untouched.
+    - Non-`d16` typed UAV float stores: `strict = false` (canonical GPU quiet NaN `abs == 0x7FC0_0000` -> `0.0`, `±Inf` -> `±64512.0`, preserving integer views and staying strictly finite in both `DXGI_FORMAT_R11G11B10_FLOAT` — max finite `64512.0` on blue — and `R16G16B16A16_FLOAT`).
+    - Pixel RT color target exports kept identical (`strict = true`, `65504.0`) so all ~78,000+ warmed graphics PSO blobs stay 100% cached on disk.
+- **Verification:** `larp-shader --lib` (`2/2` CPU tests passed), `larp-gpu --lib --test-threads=1` (`126/126` passed), `cargo build --release --locked -p larp` clean, `LARP_D3D12_DEBUG=1` on 5 updated compute shaders + `PS_DownSampleBloomFilterKaris` (`98bd9f9ae5f9c7e3`): `6/6` (`compiled=5, cached=1, bad=0, failed=0`, `0` D3D12 debug errors — confirming 100% graphics blob cache preservation).
+
+### XeSS-SR 2.0.2 Quality Table, Resource Barriers & Sanitizer Fixes (`134214.log`)
+- **Live observation (`logs/larp_arc_a580_20261207_134214.log`):** Compute UAV `nan_guard` alone did not clear smooth rainbow/purple oil-slick clouds strictly on glossy/reflective surfaces (bar floor, tabletops, framed picture glass, prison floor & metal toilet partition) at `Upscaler mode = default (performance)` (`960×544`). Switching F10 `Upscaler mode -> native` (`1920×1072`) eliminated them completely **even though XeSS 2.0.2 stayed active** (`L1337–1338`: `quality=Aa`, `result=0`) — simultaneously changing both the XeSS quality preset and triggering a full title frame reset (re-packing `poolheap`, which auto-enables on 8 GB cards via `cardmem::share_pool()` since `7.2 GB < 10 GB`).
+- **Fixes (`crates/larp-gpu/src/xess/{sr.rs,sanitize.rs,mod.rs}` — GPU-only, 0 PSO cache invalidations):**
+  - Probed `libxess.dll` 2.0.2 `xessGetOptimalInputResolution` on Arc A580 (`Aa=1.0`, `UQP=1.3×`, `UQ=1.5×`, `Quality=1.7×`, `Balanced=2.0×`, `Performance=2.3×`, `UP=3.0×`) and updated `pick_quality` cutoffs so `960×544` selects `Balanced` (was `Performance`) and `1280×720` selects `UltraQuality` (was `Quality`).
+  - Transitioned all 6 XeSS resources (`color`, `depth`, `vectors`, `exposure`, `reactive`, `out`) via `barriers::title_transition` whenever stated FFX states lack `COMPUTE_READ` / `UNORDERED_ACCESS` (matching `fsr.rs`).
+  - Expanded `xess/sanitize.rs` dispatch to full `(tex_w, tex_h)` and zeroed pixels outside `(dispatch_w, dispatch_h)` so uninitialized padding cannot bleed into XeSS spatial filters.
+  - Logged exact texture `(w, h, fmt)`, FFX states, non-zero `jitter`, `pre_exposure`, and `alias_share` on dispatches 1–2 of every XeSS generation.
+- **Verification:** `larp-gpu --lib --test-threads=1` (`126 passed; 0 failed; 9 ignored`), `0` clippy warnings in `xess`, `cargo build --release --locked -p larp` clean.
+
+### 8 GB VRAM Trimming (`144043.log` — Eliminating 400–780 ms PCIe Paging Cliff)
+- **Live diagnosis (`logs/larp_arc_a580_20261207_144043.log` + F9 overlay):**
+  - Confirmed XeSS 2.0.2 fix eliminated glossy-surface rainbow corruption across all presets (`Aa`, `UltraQualityPlus`, `UltraQuality`, `Balanced` at `960×544`, `UltraPerformance`).
+  - With `stream_budget=2000`, `card_budget=6144`, `texture_detail=2 levels down`, and `LARP_KEPT_MIPS_MB=64`, VRAM dropped from `9.4–11.5 GB` down to **`7,459 / 7,190 MB`** (`+269 MB` over DXGI budget): frames ran **`12.8–12.9 fps` (`39 ms` GPU)** whenever resident, then fell off a cliff into **`1.3–2.5 fps` (`368–788 ms` GPU)** whenever crossing `7.19 GB`.
+  - Enabled `INFO` `hostmem::line` reporting (`crates/larp-gpu/src/hostmem.rs`) and identified **`~850–1,000 MB` of avoidable VRAM waste** inside `larp-gpu`: `heaps' free space = 726 MB` (`395 MB` stranded inside `23 × 64 MB` `texheap` D3D12MA blocks + `331 MB` inside `128 MB` `heaps.rs` buffer heaps + a permanently pinned empty `128 MB` spare) and `title memory copies = 661 MB` (`Pool::Copies` eagerly placed in VRAM up to 80% budget before textures/RT/XeSS/pipelines loaded).
+- **Fixes (GPU-only, 0 PSO cache invalidations):**
+  - `crates/larp-gpu/src/cardmem.rs`: added `small_card()` (`budget < 10 GB`) and `over_target()`; tightened `may_place` cap from `80% → 55%` on `<10 GB` cards.
+  - `crates/larp-gpu/src/heaps.rs`: reduced `Kind::Card` heap granularity `128 → 32 MiB` on `<10 GB` cards (tracking per-heap `size`) and released empty `Kind::Card` heaps immediately when `over_target()` instead of keeping an empty spare.
+  - `crates/larp-gpu/src/texheap.rs`: reduced D3D12MA pool block size `64 → 16 MiB` on `<10 GB` cards (`block_bytes()`) to slash stranded `streamed_free` holes and reclaim emptied blocks faster.
+  - `crates/larp-gpu/src/shadow.rs`: added `LARP_CARD_COPIES_MB` override and capped `<10 GB` default `card_for` to `>= 8 MiB` buffers up to `256 MiB` total (down from `>= 1 MiB` / `1024 MiB`), keeping hot skinning buffers on-card while freeing `~400–450 MB` of cold copies to PC RAM.
+  - `crates/larp-gpu/src/xess/sr.rs`: logged exact `dxgi_delta_mib` of `xessD3D12Init` at `INFO`.
+- **Verification:** `larp-gpu --lib --test-threads=1` (`126 passed; 0 failed; 9 ignored`), `0` clippy warnings on modified files, `cargo build --release --locked -p larp` clean.
+
+### ULC `FLAG_DISCARD` Fix, Shadow Revert & 16 MiB Buffer Heaps (`145210.log`)
+- **Live results (`logs/larp_arc_a580_20261207_145210.log`):**
+  - `16 MiB` `texheap` blocks + `32 MiB` `heaps.rs` cut `heaps' free space` from **`726 → 284–412 MB`** (`−315 MB` real VRAM saved; `texheap` returned `15 × 16 = 240 MB` blocks back to Windows!). DXGI VRAM dropped to **`7,202–7,267 / 7,166–7,216 MB`** (just `+50–100 MB` over budget).
+  - Measured `xess-sr: context initialized dxgi_delta_mib=87` (XeSS is only `87 MB` — NOT the `2.08 GB` `no_pool`, which spiked `+1.55 GB` during Frame 1 submission `L136→L164`).
+  - Raising `shadow.rs:CARD_LEAST` (`1 → 8 MiB`) saved `0 MB` (`title memory copies` stayed `660 MB`, all `owned_copy()` GPU-only buffers) and regressed 1–8 MiB GPU-written particle buffers (giant flickering orange diamond dust sprites).
+  - Glossy-surface purple/cyan rainbow reappeared on the metal toilet partition on fresh boot with `alias_share=true`, confirming stale Intel Arc ULC/CCS metadata on `poolheap` aliased textures when `barriers.rs` forwards `LAYOUT_UNDEFINED` transitions with `r.flags == 0`.
+- **Fixes (GPU-only, 0 PSO cache invalidations):**
+  - `crates/larp-gpu/src/barriers.rs`: OR'd `D3D12_TEXTURE_BARRIER_FLAG_DISCARD (1)` whenever `before.0 == LAYOUT_UNDEFINED && after.0 != LAYOUT_UNDEFINED && before.1 == ACCESS_NO_ACCESS` to initialize/reset Intel Arc ULC/CCS compression metadata on aliased `poolheap` textures.
+  - `crates/larp-gpu/src/shadow.rs`, `cardmem.rs`: reverted `card_copies_limit` (`1 MiB / 1024 MiB`) and `may_place` (`80%`) to fix the flickering dust billboard regression.
+  - `crates/larp-gpu/src/heaps.rs`: lowered `HEAP_SMALL_CARD` from `32 → 16 MiB` to reclaim the remaining `~150 MB` of `heaps.rs` free-space fragmentation left when RT frees 64 KiB tiles.
+  - `crates/larp-gpu/src/allocators.rs`: promoted `allocators::log` to `INFO` to inspect live `ID3D12CommandAllocator` count against the `2.08 GB` `no_pool` footprint.
+- **Verification:** `larp-gpu --lib --test-threads=1` (`126 passed; 0 failed; 9 ignored`), `cargo build --release --locked -p larp` clean.
+
+### Per-Millisecond `[60F]` / `[SPIKE]` Profiler Port & `--no-rt` vs RT Analysis (`150447.log` / `150834.log`)
+- **Live results (`logs/larp_arc_a580_20261207_150447.log` `--no-rt` & `150834.log` RT):**
+  - `--no-rt` (`LARP_RT=0`) dropped `no_pool` by `~400 MB` (`2,082 → 1,657 MB`) and kept DXGI VRAM at `6,044–6,055 / 7,162 MB` (1.1 GB under budget), yet GPU frame time still exploded to **`478–712 ms` (`1.3–1.9 fps`)** with broken black lighting once gameplay began (`L258–L336`), confirming the slowdown in `--no-rt` is NOT VRAM spillover and that `LARP_RT=0` is unusable on `larp` (unlike `klbf-lab-main`).
+  - With RT (`150834.log`), fresh-boot frames ran `11.1–15.1 fps` (`23.7–63.3 ms` GPU) before stabilizing at `7.3–9.4 fps` (`75.5–109.2 ms` GPU) after in-session `upscaler_mode` switches.
+  - Found a **`+510 MB` `alias pool, shared` leak on frame reset**: `757 MB` on fresh boot doubled to `1,487–1,688 MB` and never dropped below `1,267 MB` after switching `upscaler_mode` in F10 (temporarily spiking DXGI to `9,816 MB`).
+- **Profiler Port (GPU-only, 0 PSO cache invalidations):**
+  - Added [`crates/larp-gpu/src/profiler.rs`](../crates/larp-gpu/src/profiler.rs) ported from `klbf-lab-main`'s `[FRAME PROFILE 60F]` / `[SPIKE]` lock-free profiler (`LARP_FRAME_PROF=1`, `LARP_FRAME_PROF_EVERY=60`, `LARP_FRAME_SPIKE_MS=250`, `LARP_GPU_PROF=auto|1|0`).
+  - Wired exclusive per-stage CPU timing into [`crates/larp-gpu/src/submitzones.rs`](../crates/larp-gpu/src/submitzones.rs) (all 15 `Host::submit` stages + `queue`/`join`/`most`/`land`/`release`/`present`/`frame_wait` + `landings`/`lock`/`host_d3d12_api` waits), monotonic counters in `host.rs`/`draw.rs`/`list.rs`/`allocators.rs`, and `layer: xess sanitize` zone in `xess/sanitize.rs`.
+  - Added zero-overhead sampled GPU timestamping (`59/60` frames bypassed via a single relaxed atomic load; penultimate frame `k*N - 1` records full graphics + compute + layer timestamps and `between_lists` gap decomposition) in [`crates/larp-gpu/src/cardzones.rs`](../crates/larp-gpu/src/cardzones.rs), reporting **Top-15 GPU ops** + **Top-8 pixel/last-stage draws** + DXGI/pool VRAM & RAM in each `[FRAME PROFILE]` block. Demoted redundant 5s `allocators::log` back to `DEBUG`.
+- **Verification:** `cargo test -p larp-gpu --lib -- --test-threads=1 -q` (`129 passed; 0 failed; 9 ignored`, including 3 new `profiler` tests), `0` new clippy warnings, `cargo build --release --locked -p larp` clean.
+
+### `2561af9577c47289` (`443.79 ms`) Cliff Fix, Alias Pool Sync/Leak Fix, XeSS Startup Reset & Profiler Fix (`152646.log`)
+- **Live `[60F]` diagnosis (`logs/larp_arc_a580_20261207_152646.log`):**
+  - Baseline 3D ran `10.0–12.1 fps` (`82.6–100.2 ms/f`, CPU `submit_stages=5.1–12.3 ms`, `between_lists=0.8–1.2 ms` across `9–10` `ExecuteCommandLists`/f), then ramped `+28 ms/f` (`253 → 775 ms`, `1.3–2.0 fps`) at `#1130–#1200` while DXGI VRAM was still `96.7%` (`6,970 / 7,211 MiB`, `241 MiB` under budget).
+  - `[60F]` `#1140` pinpointed the exact cliff: **`compute 2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`, `shaders/replace/2561af9577c47289.compute.hlsl`) spiked 344× (`1.29 → 443.79 ms` in a single dispatch, `78.9%` of GPU)** — a `10,038`-line / `135 KB` DXIL shader pinned to `[WaveSize(32)]` (causing severe Arc A580 GRF spilling into 8 MB L2) with an unclamped cluster light-mask word loop (`_10871 >> 5u`, even though each cluster record is hard-coded to `13` dwords = `1` coarse mask + `12` words / `384` lights).
+  - Glossy-surface rainbow on fresh boot persisted after `FLAG_DISCARD` alone and vanished immediately on any F10 `upscaler_mode` switch (which triggers RAGE's frame reset and recreates both the alias pool and XeSS context), while frame resets also leaked `+510 MB` of `alias pool, shared` (`746 → 1,267–1,688 MB`) because old `shadow.rs` placed buffers pinned the single Tier-2 alias pool heap.
+- **Fixes (GPU-only + 1 single replacement shader — 0 other PSO cache invalidations):**
+  - [`shaders/replace/2561af9577c47289.compute.hlsl`](../shaders/replace/2561af9577c47289.compute.hlsl): removed `[WaveSize(32)]`, converted all 7 `meet[]` cross-wave reductions to wave-size-agnostic `nw = 64u / WaveGetLaneCount()` (`meet[104]`) and replaced `L4302–4333` `WaveReadLaneAt` with `QuadReadLaneAt(..., 0/1/2)` so Intel IGC compiles at SIMD16/SIMD8 without GRF spilling; clamped `_10871 = min(_10871, 383u)` to the 12-word cluster record bound. Added high-water dispatch `(x, y, z)` logging in [`crates/larp-gpu/src/draw.rs`](../crates/larp-gpu/src/draw.rs).
+  - [`crates/larp-gpu/src/barriers.rs`](../crates/larp-gpu/src/barriers.rs): upgraded `LAYOUT_UNDEFINED -> LayoutAfter` (`ACCESS_NO_ACCESS`) barriers under `share_pool()` from `SyncBefore = SYNC_NONE` to `SYNC_ALL` alongside `FLAG_DISCARD` for valid D3D12 Enhanced Barriers aliasing-acquire synchronization.
+  - [`crates/larp-gpu/src/poolheap.rs`](../crates/larp-gpu/src/poolheap.rs), [`regions.rs`](../crates/larp-gpu/src/regions.rs), [`shadow.rs`](../crates/larp-gpu/src/shadow.rs): separated alias-pool buffers into their own `D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS` heap (eliminating buffer-vs-texture ULC/CCS aliasing and preventing lingering buffers from pinning the texture heap), added `shadow::pool_released()` invoked outside `OWNED` lock when an old `Owner::Pool` reservation is retired on frame reset, and promoted `poolheap::lay_out` diagnostics to `INFO`.
+  - [`crates/larp-gpu/src/xess/sr.rs`](../crates/larp-gpu/src/xess/sr.rs): kept `reset_history=1` across initial zero-jitter black/loading frames and on the first non-zero jitter 3D frame so XeSS auto-exposure and temporal buffers never calibrate on pitch-black startup frames; added `LARP_XESS_AUTOEXPOSURE` override.
+  - [`crates/larp-gpu/src/profiler.rs`](../crates/larp-gpu/src/profiler.rs): stored GPU timestamp samples per frame (`HashMap<u64, GpuFrameSample>`) and selected only the most-populated single frame in `Sample(n)` mode (eliminating the straggler 2-frame halving bug), added 10-frame `[SPIKE]` rate-limiting with suppressed-count reporting, and armed next-frame GPU Top-15 capture during spikes.
+- **Verification:** `cargo test -p larp-gpu --lib -- --test-threads=1 -q` (`130 passed; 0 failed; 9 ignored`), `0` new clippy warnings, `cargo build --release --locked -p larp` clean, `dxc -dumpbin` verified `WaveSize` removed (`barrier(9)=7`, `waveGetLaneCount=2`, `quadReadLaneAt=58`), live Arc A580 `LARP_D3D12_DEBUG=1` prebuild verified for `2561af9577c47289`.
+
+### Root-Cause Fix for Giant Dust Clouds, Neon Orbs & `2561af9577c47289` `190,080`-Group (`502 ms` / `2 fps`) Cliff (`165312.log`)
+- **Live GPU Indirect Readback (`logs/larp_arc_a580_20261207_165312.log`):**
+  - Defaulting `cardmem::share_pool()` (`LARP_ALIAS_SHARE=0`) to `false` on Intel Arc completely eliminated fresh-boot glossy-surface rainbow without requiring an F10 XeSS toggle.
+  - Added GPU readback of `2561af9577c47289`'s 12-byte indirect dispatch args (`(x, y, z)`) in `cardzones.rs` / `draw.rs`. Readback proved `2561af9577c47289` itself was healthy (`1.8–2.4 µs/group`), but emitter `@0x9800f3260` exploded from `~740` sprites at `tile_log2=2` (`185` groups, `0.35 ms`) on frames `822–1019` to `735–2,970` sprites at `tile_log2=6` (`47,040 -> 190,080` groups, `84–502 ms`, `1.8 fps`), accompanied by giant flickering orange/red smoke quads and neon green/magenta orbs.
+- **Root Cause (Upstream Wave32 Assumption in `stripped_gone` / `gone_slot`):**
+  - In [`crates/larp-shader/src/emit/lower.rs`](../crates/larp-shader/src/emit/lower.rs), `gone_slot` allocated `group.div_ceil(32)` LDS dwords and `gone()` indexed them via `console_thread() >> 5` (hardcoded `and %first, -32` / 32-lane waves), **without setting `s.wave_size = Some(32)`** when `!console_lanes && !needs_fixed_wave`.
+  - On NVIDIA (fixed Warp32), `wave_size = None` still ran at 32 lanes. On Intel Arc A580 (SIMD8/16/32), IGC compiled **9 `stripped_gone.rs` compute shaders** at SIMD16/SIMD8 (`CS_Emit_Static_Cylinder` `df3cf10a274e26ca`, `CS_DrawBatch` `f8f50ab85e7b10bb`, `CS_GeneratePowerOfTwoMips` `647443e8b7b68415`, `CS_GenerateNonPowerOfTwoAlongYMips` `7c4002c5baa28f33`, `CS_LightMapPropagate` `e798cc38df9dabc0`, `CS_AmbientMapSkyClassified16/32` `e24dff38`/`78c04f8d`, `CS_GenerateRayBins` `dd411d22d78b3625`, `CS_RayBudgeting_Cull_RayBinning` `03e3e26783a5799b`).
+  - In `CS_Emit_Static_Cylinder` (`NumThreads=(64,1,1)`), Wave 0 (`tid 0..15`, active when `1 <= emit_count <= 15`) wrote `1` to `@lds[128]`, while Wave 1 (`tid 16..31`, inactive) also computed `(16 & -32) >> 5 == 0` and **overwrote `@lds[128]` with `0`**, causing the workgroup to early-exit *after* `AtomicAdd` already allocated the 96-byte particle buffer slots — leaving uninitialized/stale garbage size, color, and lifetime in `@0x9800f3260` (triggering `AtomicUMax(tile_log2) = 6` across all sprites in `ptfx_CS_PreRenderSprite` -> `190,080` groups / `502 ms`). The same SIMD16 `@lds` race hit mip generation (`CS_Generate*Mips`, neon orbs), `CS_DrawBatch`, GI lightmap propagation, and RT ray binning.
+- **Fix:**
+  - [`crates/larp-shader/src/emit/lower.rs`](../crates/larp-shader/src/emit/lower.rs): pin `s.wave_size = Some(32)` whenever `gone_slot.is_some()` (which also enables `Shader::flat_group()` linear flattening for `(8,8,1)` and `(16,4,1)` groups) and added `debug_assert!(self.s.wave_size.is_some())` inside `console_thread()` when `wave_base()` is `None`. Because pipeline blobs in `blobs-windows-v1-...` are keyed by translated DXIL bytes, all ~81k untouched graphics PSO blobs remain valid on disk.
+- **Verification:**
+  - `cargo test -p larp-shader -q -- --skip emit::buffer_tests::gpu` (`2/2` pass), `cargo test -p larp-gpu --lib -q -- --test-threads=1` (`130 passed; 0 failed; 9 ignored`), `cargo build --release --locked -p larp` clean.
+  - Disassembled all 51 `stripped_gone.rs` DXILs with `dxc -dumpbin`: all 9 previously unpinned shaders now emit `WaveSize=32` (and `[8,8,1]`/`[16,4,1]` flattened to `[64,1,1]`), reducing `ws=NONE + -32/flattenedTid` bugs from `9 -> 0`.
+
+### Phase 2B Sprint 1 — Top GPU Compute Optimization, `b22a16a1` Replacement & 8 GB Housekeeping (`223203.log`)
+- **Live post-`gone_slot` baseline (`logs/larp_arc_a580_20261207_223203.log`, 31 3D `[60F]` blocks `#840..#2220`):**
+  - Verified `gone_slot` fix completely eliminated giant dust clouds, neon orbs, and `2 fps` cliffs (`2561af9577c47289` dropped `502.65 ms` / `190,080` groups → `0.66 ms` avg / `1.07 ms` steady / `185–187` groups, **760× faster**). Cutscene ran `11.7–14.3 fps` (`70–85 ms`), open world `9.2–10.1 fps` (`99–109 ms`), 100% GPU-bound (`between_lists = 1.2–2.2 ms`).
+  - Live Arc A580 DXIL audit (`host_min_wave=8`, `host_max_wave=32`, `host_is_intel=true`) revealed all **11/11** top non-MatMul GPU compute shaders were still pinned to `[WaveSize(32)]` (causing heavy SIMD32 GRF spilling into the 8 MB L2 cache): `#1 0a5ecfee6b79e13b` (`CS_GenerateShadowMasks_HairOnly`, `7.87 / 14.78 ms` vs `0.40 ms` in `klbf-lab-main`), `#2 b22a16a178976e1b` (`CS_TransposeVecMatMulAligned`, `7.81 / 17.97 ms` in open world, 16 barriers + 28× software FP16 rounding), `#3 804b342cb4b9d1e9` (`CS_ShadowRenderTiledMiscCB`, `5.00 / 56.98 ms`, hijacked by `without_skips(true)` under the 135 KB cap with 145 stripped early-outs + 33 barriers), and `#6 a53a7977fe762268` (`CS_IrradianceCache_Shade`, 307 KB / `3.16 / 19.87 ms`).
+- **Fixes (Compute-only shader edits + 1 replacement shader + GPU housekeeping — 0 of ~81k warmed graphics PSO blobs invalidated):**
+  - [`crates/larp-shader/src/emit/lower.rs`](../crates/larp-shader/src/emit/lower.rs):
+    - Fixed `can_use_local_variable_wave` to unlock `self.local_any`, `implicit_derivatives` (`quad_lanes` is strictly `(waveGetLaneIndex() & -4) | {0,1,2}`), dynamic `v_readlane_b32`, and 2D-group quad swizzles/DPP (since `local_var_wave` preserves linear `wave_base() + lane` 1D quad layout).
+    - Masked `v_readlane_b32` under `self.local && self.local_any && self.local_var_wave` by `waveGetLaneCount() - 1` instead of hardcoded `31` so SIMD8/16 waves never read out-of-bounds lanes (preventing the earlier `0a5ecfee6b79e13b` shadow blotches).
+    - Moved native Wave32 uniformity analysis (`own_bits`/`uniform`/`alike`) out of `Lower::new` into `try_unpin_w32_agnostic` (evaluated lazily only after cheap instruction/loop guards pass, and installed onto `self` only when a shader actually unpins to `Wave=NONE`). This fixes a world-entry stall observed in `logs/larp_arc_a580_20261207_232843.log` (frame #839), where unconditional `own_bits`/`uniform` population in `Lower::new` altered `v_readfirstlane_b32` lowering on ~65 massive `300–456 KB` `NumThreads=(32,1,1)` `WaveSize=32` compute shaders (e.g. `27ce027e7188bed3`, `39.2 s` in IGC) that stayed pinned, invalidating their cached blobs and triggering 20–40 s cold IGC recompiles.
+  - [`crates/larp-gpu/src/pipeline/blobs.rs`](../crates/larp-gpu/src/pipeline/blobs.rs), [`crates/larp-gpu/src/pipeline.rs`](../crates/larp-gpu/src/pipeline.rs), [`crates/larp-gpu/src/stall.rs`](../crates/larp-gpu/src/stall.rs): added non-blocking `blobs::active_note()` (`CALLS.try_lock()`) to `stall::say()` so future stalls immediately report the exact shader hash(es) compiling inside `igc-default64.dll`.
+  - [`crates/larp-shader/src/emit/mod.rs`](../crates/larp-shader/src/emit/mod.rs): extended the Intel `deep_heavy` guard (`without_skips(p, true)`) from `dxil.len() > 135_000` to `dxil.len() > 135_000 || ir::left(p).len() >= 100`, stopping `804b342cb4b9d1e9` (`CS_ShadowRenderTiledMiscCB`, 81 KB, 145 stripped skips) and `65de113e23fa4fdd` (`CS_ShadowRenderTiledMisc`) from stripping 145 early-outs and adding 33 barriers (`804b342c`: `81 KB / Wave32 / 33 barr → 61.8 KB / Wave=NONE / 1 barr`).
+  - [`shaders/replace/b22a16a178976e1b.compute.hlsl`](../shaders/replace/b22a16a178976e1b.compute.hlsl): hand-written wave-size-agnostic 1-barrier HLSL replacement for `CS_TransposeVecMatMulAligned` (`21.5 KB / Wave32 / 16 barr → 4.19 KB / Wave=NONE / 1 barr`, hardware `f16tof32`/`f32tof16` + `WaveActiveSum` + `s_partial[64]` stride-16 LDS reduction).
+  - [`apps/larp/src/translate.rs`](../apps/larp/src/translate.rs): added `LARP_HOST_MIN_WAVE` and `LARP_HOST_INTEL` env flags so offline `larp translate` reproduces exact Arc A580 output.
+  - [`crates/larp-gpu/src/shadow.rs`](../crates/larp-gpu/src/shadow.rs): capped read-only CVV mapped windows (`WINDOW_MAPPED_MOST_SMALL_CARD = 192 MiB`) on `<10 GB` cards while preserving `CARD_MOST = 1024 MiB` for GPU-written buffers.
+  - [`crates/larp-gpu/src/xess/sr.rs`](../crates/larp-gpu/src/xess/sr.rs): drop old `inner.generation = None` before calling `new_generation(...)` so quality switches never transiently double XeSS VRAM.
+  - [`crates/larp-gpu/src/cardzones.rs`](../crates/larp-gpu/src/cardzones.rs): gated temporary `2561af9577c47289` indirect readback probe behind `LARP_PROBE_INDIRECT=1`.
+- **Verification:**
+  - `larp translate --validate --pipelines` on all Top-14 compute shaders with `LARP_HOST_MAX_WAVE=32`, `LARP_HOST_MIN_WAVE=8`, `LARP_HOST_INTEL=1`: **`14/14` validated with DXC 1.9 `dxil.dll` and `14/14` compiled cleanly into live Intel Arc A580 pipelines** (`b22a16a1` accepted as replacement, `0` refused; `0a5ecfee` `ws=NONE` with 6× `waveGetLaneCount() - 1` masks verified safe; `a53a7977` 307 KB `ws=NONE`; `804b342c` `ws=NONE` / 1 barrier; all 10 non-target Top-14 shaders bit-identical to pre-Sprint-1).
+  - Full 4-shard offline compute prebuild (`--compute-only`, 4×3 jobs): **`2,668/2,668` passed on attempt #1 (`2,210 cached`, `456 compiled` newly unpinned/improved compute PSOs, `2` pre-existing `atomic_typed64` exclusions, `0` new `warm-bad.txt` hangs, `0` unwritten blobs)**; `--early-only` prebuild: **`3,081/3,081` in `20.4 s` (`compiled=0`, `cached=3,056`)** — proving zero graphics/mesh blob invalidations and pre-warming CPU `cache/shaders/`.
+  - All `51/51` `stripped_gone.rs` compute shaders validated (`0` `gone_slot` SIMD16 bugs).
+  - `cargo test --locked -p larp-shader --lib -- --skip emit::buffer_tests::gpu`: `2 passed; 0 failed`; `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: `130 passed; 0 failed; 9 ignored`; `cargo build --release --locked -p larp`: clean.
+
+---
+
+### Phase 2B Sprint 2 — Hand-Written Clean HLSL Compute Replacements (Top-7 Tier-1 Bottlenecks = `25.67 ms/frame`, `Wave=NONE`, 0 Blobs Invalidated)
+- **Live Sprint 1 Benchmark (`logs/larp_arc_a580_20261208_001806.log`, Series S 720p + XeSS + RT ON, open world):**
+  - All 4 Sprint 1 targets (`0a5ecfee`, `b22a16a1`, `804b342c`, `a53a7977`) vanished from Top 40 (~25–30 ms/frame saved); world entry became instant (`0` stalls).
+  - Remaining Top-7 Tier-1 compute passes accounted for **`25.67 ms/frame`** (~25% of frame time), dominated by Wave32 register spills, 11–18 translated barriers, software FP16 math, and duplicated control flow.
+- **Hand-Written Wave-Agnostic (`Wave=NONE`) HLSL Replacements (strictly under `shaders/replace/`, 0 Rust compiler changes, 0 of ~81k graphics / 2,659 other compute blobs invalidated):**
+  - [`shaders/replace/eae3498e6553afa8.compute.hlsl`](../shaders/replace/eae3498e6553afa8.compute.hlsl) (`CS_CalcRasterClassificationListCounts`, **`6.84 ms`**): `[numthreads(1024,1,1)]`, `3,804 B` DXIL (`Wave=NONE`, `2` barriers vs `14`), `WaveActiveBitOr` sparse class mask + 25-dword LDS + parallel 25-thread store gated by `live0`.
+  - [`shaders/replace/d3e5b737ea7cc150.compute.hlsl`](../shaders/replace/d3e5b737ea7cc150.compute.hlsl) (`CS_ClusterLightsWorldSpace`, **`6.45 ms`**): `[numthreads(4,4,4)]`, `13,476 B` DXIL vs ~266 KB (`Wave=NONE`, `2` barriers for cascade 0 / `4` for cascade > 0 vs `11`), unified cascade path, exact `first_tid` block center without `WaveReadLaneFirst`, exact 8-corner probe-volume + frustum + capsule + 3-point IES spotlight + clip-plane culling.
+  - [`shaders/replace/f8425d3c03df62a0.compute.hlsl`](../shaders/replace/f8425d3c03df62a0.compute.hlsl) (`CS_MatMulAligned`, **`3.65 ms`**): `[numthreads(16,16,1)]`, `7,036 B` DXIL (`Wave=NONE`, `2` barriers/K-tile), 64×64 tiled GEMM with packed `uint2 sA[64][17]`/`sB[64][17]` (17.4 KB SLM, bank-conflict-free) and hardware `f16tof32`/`f32tof16` on native `R16G16B16A16_UINT` buffers.
+  - [`shaders/replace/2f03a2df10503cef.compute.hlsl`](../shaders/replace/2f03a2df10503cef.compute.hlsl) (`CS_DepthProcessingHBO`, **`3.32 ms`**): `[numthreads(8,8,1)]`, `13,816 B` DXIL vs ~158 KB (`Wave=NONE`, **`2` barriers vs `12`**), replaces all `ds_swizzle`/`dpp8`/`permlanex16` wave trees with order-preserving `f2u`/`u2f` + `WaveActive*` + single-lane `Interlocked*` into 25 dwords of SLM, exact displacement depth, occupancy marking, FP16 min/max key packing, and 6-bit tile flag OR.
+  - [`shaders/replace/2cc4c197ee29e291.compute.hlsl`](../shaders/replace/2cc4c197ee29e291.compute.hlsl) (`CS_Tiling_Generate_Opaque`, **`2.12 ms`**): `[numthreads(8,8,1)]`, `6,176 B` DXIL (`Wave=NONE`, **`2` barriers vs `18`**), collapses 125-instruction material switch to `id == 2u || id == 13u` with 2-dword SLM + single-thread append atomics.
+  - [`shaders/replace/0709e8356abd9082.compute.hlsl`](../shaders/replace/0709e8356abd9082.compute.hlsl) (`CS_SmallMatMulAligned`, **`1.71 ms`**): `[numthreads(8,8,1)]`, `7,028 B` DXIL (`Wave=NONE`, `2` barriers/K-tile), 32×32 tiled GEMM with `uint2 sA[32][9]`/`sB[32][9]` (4.6 KB SLM).
+  - [`shaders/replace/e4576c6eca0f8ce3.compute.hlsl`](../shaders/replace/e4576c6eca0f8ce3.compute.hlsl) (`CS_SmallMatMul`, **`1.58 ms`**): `[numthreads(8,8,1)]`, `9,344 B` DXIL (`Wave=NONE`, `2` barriers/K-tile), 32×32 unaligned GEMM with scalar `R16_UINT` bounds handling and swapped `+0=A / +32=B / +64=C` slots.
+- **Verification:**
+  - `cargo build --release --locked -p larp`: clean (DXC 1.9 compiled all 7 replacements for both `1,000,000` and `2,097,152` descriptor heaps with 0 errors/warnings).
+  - `larp translate s2_audit --validate --pipelines --list` (`LARP_HOST_MAX_WAVE=32`, `LARP_HOST_MIN_WAVE=8`, `LARP_HOST_INTEL=1`, DXC 1.9 `dxil.dll`): **`7/7` replaced (`0` refused), `11/11` validated, `11/11` live Arc A580 pipelines created**; `dxc -dumpbin` confirmed `Wave=NONE` on all 7.
+  - `launch_larp_arc_a580.cmd --prebuild-compute`: **`2,668/2,668` in `11.3 s` (`exit=0`, `compiled=7` exact Sprint 2 targets, `cached=2,659`, `unwritten_blobs=0`, `0` new `warm-bad.txt`)**.
+- **Live Arc A580 Verification (`logs/larp_arc_a580_20261208_005847.log`, Series S 720p + XeSS + RT ON, open world):**
+  - **7/7 Sprint 2 shaders vanished completely from Top 25**, zero visual artifacts, zero stalls.
+  - GPU queue time (`cardzones`): `116.98 ms` → **`95.07 ms`** (**−21.91 ms/frame**, −18.7%); open-world FPS (5,200–5,955 draws/frame): `8.3–9.7 fps` → **`10.1–11.4 fps`** (`gpu_sync_wait` `85.3 → 62.6 ms`, peak window `12.1 fps`).
+
+---
+
+### Phase 2C — Lossless 8 GB VRAM Reduction (Zero Graphics Quality Loss, Zero Blob Invalidations)
+- **Baseline (`logs/larp_arc_a580_20261208_005847.log`):**
+  - `DXGI Dedicated: 7,021–7,047 / 6,956–7,031 MiB` (`100–101%`, pinned against OS budget) + `Shared: 997 MiB` (`937 MiB` `Place::Pc` heaps, of which `540 MiB` was idle free slabs!).
+  - Inside Dedicated VRAM: `free = 595 MiB` (`321 MiB` D3D12MA streamed fragmentation + `274 MiB` `heaps.rs` Swiss-cheese fragmentation), `title memory copies = 996 MiB` (`+386 MiB` vs `alias_share=1` because alias-pool buffers were unshared), `texture objects = 1,571 MiB`.
+- **Changes (strictly in `crates/larp-gpu`, 0 shader/PSO blob invalidations, 0 RT/DS texture aliasing):**
+  - [`crates/larp-gpu/src/cardmem.rs`](../crates/larp-gpu/src/cardmem.rs) & [`crates/larp-gpu/src/poolheap.rs`](../crates/larp-gpu/src/poolheap.rs): introduced `AliasShare::{None, BuffersOnly, All}` (`LARP_ALIAS_SHARE=0|buffers|1`). Defaults to **`BuffersOnly`** on Intel Arc `<10 GB` — keeps texture aliasing OFF (0% ULC/CCS rainbow or XeSS corruption risk) while packing alias-pool `D3D12_RESOURCE_DIMENSION_BUFFER` resources into a single `D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS` heap (`~260–300 MiB` saved).
+  - [`crates/larp-gpu/src/heaps.rs`](../crates/larp-gpu/src/heaps.rs) & [`crates/larp-gpu/src/rt.rs`](../crates/larp-gpu/src/rt.rs): split `Kind::Card` into `Kind::Card` (persistent/sparse) and `Kind::CardTransient` (ephemeral per-frame RT scratch, decoded inputs, instance arrays) so persistent 64 KB pieces never pin transient heaps; shrunk small-card heap blocks (`16 → 8 MiB` on card, `128 → 16 MiB` on PC `Upload`/`ReadBack`/`Shared`); drop spare empty heaps when `over_target()` or transient on small cards.
+  - [`crates/larp-gpu/src/texheap.rs`](../crates/larp-gpu/src/texheap.rs) & [`crates/larp-gpu/d3d12ma/shim.cpp`](../crates/larp-gpu/d3d12ma/shim.cpp): shrunk `BLOCK_SMALL_CARD` (`16 → 8 MiB`) and enabled `D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` (best-fit packing) to drain sparse blocks and cut `321 MiB` streamed-texture fragmentation.
+  - [`crates/larp-gpu/src/sparse.rs`](../crates/larp-gpu/src/sparse.rs): reduced idle chunk unmap delay from `2.0 s` to `0.5 s` while `cardmem::over_target()`.
+  - [`crates/larp-gpu/src/shadow.rs`](../crates/larp-gpu/src/shadow.rs): capped `CARD_MOST_SMALL_CARD = 512 MiB` (overridable via `LARP_CARD_COPIES_MB`) while keeping `CARD_LEAST = 1 MiB`; added `card_copies` / `GPU-owned` / `uploaded` MB breakdown to `shadow::memory` log line.
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`130 passed; 0 failed`** (`0` warnings in `larp-gpu` / `d3d12ma`).
+  - `cargo build --release --locked -p larp`: clean (`exit=0`, `0` PSO blobs invalidated).
+
+---
+
+### Upstream Sync — Merged `larpcity/larp` `main` (`ab2b8f9..7c24b49`, 280 commits, `v1.1.11` → `v1.2.4+`)
+- **Backup:** Pre-sync Intel Arc snapshot committed as `09be426` and tagged on branch `backup/intel-arc-pre-upstream-sync`.
+- **Key Upstream Fixes Pulled In:**
+  - **Shader & RT accuracy/speed:** `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` (`7e0a7f0`), UINT tile/cascade views (`eae4837`, `b7a19c6`, `1903165`, `11db1ac`, `4e4e005`), wave-wide descriptor joins (`0d2f75b`, `214411c`, `8f45a5c`), wave32 reflection/probe/shadow/volumetric fixes (`3782be1`), 27% faster wave32 translation (`dc8fb7b`, `2d63cd7`), and 3 new replacement shaders (`07c93bfb77fecebb`, `191ecaed66eea3b1`, `1aa247ed3653b616`).
+  - **GPU / VRAM / Pipeline perf:** Tiered WDDM residency priorities (`6308c71`, extended to `Kind::CardTransient` = `Priority::Elevated`), zero-copy catalog + warm manifest + cached root signatures + worker priority boosting (`111bb0d`, `ecbd66e`), faster mip/upload return (`e159429`), 64 MiB shadow snapshot pool cap (`ed3d31d`), small GPU-owned host copies in shared heaps (`45ea36c`), auto `<10 GiB` stream budget (`a086408`), lock-free `regions`/`bufobj`/`heapfeed` fast paths (`9a11900`, `e81f3a0`, `73c684b`), and macro-tile detile/tile (`bc0ba8d`).
+- **Intel Arc A580 Integration & Regression Fixes:**
+  - Resolved all 12 merge conflicts (`heaps.rs`, `host.rs`, `pipeline.rs`, `pipeline/blobs.rs`, `pipeline/make.rs`, `regions.rs`, `shader_replace.rs`, `d3d12x.rs`, `bitcode.rs`, `bitcode/opt.rs`, `lower.rs`, `emit/mod.rs`) while preserving every Arc A580 invariant (Agility SDK 1.620, `igdext64.dll` CVV + stage1 blobs, XeSS-SR XMX, 1M view heap, sharded prebuilder, `IgcGate`, Sprint 1–2 HLSL replacements, Phase 2C VRAM).
+  - Updated [`crates/larp-gpu/src/pipeline/prebuild.rs`](../crates/larp-gpu/src/pipeline/prebuild.rs) to upstream's zero-copy `created::visit_listed` + `GraphicsStates` deduplication API, and fixed `larp-pipeline/src/cache.rs` borrow with upstream's `Flight` coalescer.
+  - Fixed [`crates/larp-gpu/src/host.rs`](../crates/larp-gpu/src/host.rs) (`require_shader_caps` from upstream `de9b7f4`): exempted Intel Arc (`is_intel()`) from `exit(78)` on `BarycentricsSupported == false` since `larp-shader` already provides the standard attribute interpolation fallback, while keeping the SM 6.6 mesh-shader gate intact.
+  - Switched telemetry reads in `shadow::memory_line`, `profiler.rs`, and `cardzones.rs` to `host_if_initialized()` so debug telemetry never creates a D3D12 device (`a_debug_second_leaves_the_host_uncreated`).
+  - Live-profiled all 9 newly added `3782be1` `WaveWide` compute shaders on Arc A580: `40bc5fd0` (`CS_DeferredFallback_Fallback`) and `55d2bce9` (`CS_ClusterLightsWorldSpaceIntensityBased`) compile cleanly in `7.5 s`, while 7 (`bc76c37f`, `12b0005a`, `f8f71293`, `294e7cdd`, `b2711644`, `09038027`, `a893b565`) hang IGC >25 s and were added to `skip_intel_wide` in [`crates/larp-shader/src/emit/mod.rs`](../crates/larp-shader/src/emit/mod.rs).
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`394 passed; 0 failed`**.
+  - `cargo test --locked -p larp-shader --lib -- --skip ::gpu::` + `--test sources`: **`33 + 1 passed; 0 failed`**.
+  - `cargo test --locked -p larp-pipeline`: passed.
+  - `cargo build --release --locked -p larp`: clean (`usable=94`, `refused=0`, `missing_wide_variants=0`).
+  - Live Arc A580 `larp prebuild --compute-only` on all 16 targeted shaders (7 Sprint 2 + 9 `3782be1`): **`16/16 in 25.4 s` (`compiled=7`, `cached=9`, `bad=0`, `failed=0`, `unwritten_blobs=0`)**.
+
+---
+
+### Phase 2D — Intel IGC Compiler Optimizations, Wave64→Wave32 Folding & Intel XeSS 3 Frame Generation
+Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `v1.2.4+` `intel-arc` branch:
+1. **Intel IGC Shader Optimizations & Surgical LDS Fence Control (`crates/larp-shader/src/emit/{lower.rs,mod.rs}`, `lib.rs`, `crates/larp-gpu/src/shader_cache.rs`):**
+   - `LARP_INTEL_SIZE_UNIFORM` (default ON on Intel): bypasses the AMD `amdxc64` non-uniform `GetDimensions` handle workaround in `size_view_handle`, keeping uniform descriptor handles directly on Intel IGC.
+   - `LARP_INTEL_BARRIER_GROUP` (default ON on Intel): downgrades `s_barrier` UAV fence from global (`2`, `UAVFenceGlobal`) to thread-group (`4`, `UAVFenceThreadGroup`) when `!between_groups && !uav_written_before(p, b, i)`, avoiding unnecessary Xe-core L1 cache flushes.
+   - `LARP_INTEL_WAVE16` (opt-in: `all|1|<hash/name list>`, default OFF): emits `[WaveSize(16)]` on unpinned wave-agnostic compute shaders in `Lower::finish`.
+   - `LARP_INTEL_LDS_FENCE` (`auto|shadow|0`, default `auto`): `auto` preserves our exact `has_unbarriered_lds_rw` detector, `shadow` restricts intra-wave LDS fences to the 17 shadow-mask hashes, and `0` disables them for A/B testing.
+   - All 5 new switches registered in `larp_shader::SWITCHES` and hashed in `shader_cache.rs`.
+2. **Wave64 → Wave32 Folding (`crates/larp-shader/src/fold.rs`, `gfx10/{mod.rs,fields.rs}`, `ir.rs`, `emit/{mod.rs,lower.rs,by_hash.rs,intersect.rs,rayquery.rs,sites.rs}`):**
+   - Ported barrier-free Wave64→Wave32 2-lane-per-thread folding (`fold.rs`, registered in `larp_shader::sources()`), widened `Reg::V(u16)` / `MAX_VGPRS = 512` / `Operand::Vector { reg: u16, dwords: u8 }`, added `vgpr_base: (u16, u16)` and `every_lane` masking (`with_folded`).
+   - Kept opt-in (`LARP_WAVE_FOLDED=1`) plus automatic `last_resort()` fallback (live Arc A580 testing caught that forcing folding ahead of local waves on giant RT shaders like `12b0005a30bc18a9` hangs IGC >25 s).
+3. **Intel XeSS 3 Frame Generation (`libxess_fg.dll` ≥ 1.3 + `libxell.dll` ≥ 1.3, 2x/3x/4x):**
+   - Added [`crates/larp-gpu/src/xess/fg_abi.rs`](../crates/larp-gpu/src/xess/fg_abi.rs) (exact XeSS SDK 3.0.2 `#[repr(C)]` ABI + compile-time size/offset assertions) and [`crates/larp-gpu/src/xess/fg.rs`](../crates/larp-gpu/src/xess/fg.rs).
+   - Wired proxy swapchain creation (`host.rs::presenter`), pre-close `RV_ONLY_NOW` depth+MV tagging + left-handed camera matrices + XeLL markers (`host.rs` before `copy.close()` & after `Present`), resize/window-destroy hooks, `dlssfg::dispatched` / `ForStreamline` / `status()`, F9 HUD (`overlay/perf.rs`), `copystat.rs`, and `frame_generator = xess` (`5`) in `larp-game` & `larp-hle` settings (`LARP_XESS_FG`, `LARP_XELL_SLEEP`, `LARP_XESS_FG_FLAGS`).
+   - Standalone `xess::xell` automatically yields (`will_own_xell()`) when XeSS-FG owns the XeLL context; auto-activates proxy swapchain in passthrough mode on Intel Arc when `libxess_fg.dll` (≥ 1.3) + `libxell.dll` (≥ 1.3) are present so 2x/3x/4x can be toggled live in F10 without restarting.
+   - Staged `libxess_fg.dll` `1.3.1` alongside `libxess.dll` `2.0.2` and `libxell.dll` `1.3.2` in gitignored local `xess/`.
+- **Verification:**
+  - `cargo test --locked -p larp-shader --lib -- --skip ::gpu::` (`33 passed`) + `--test sources` (`1 passed`), `larp-gpu` (`398 passed`, 0 warnings), `larp-hle`, `larp-game` (`63 passed`), `larp-pipeline` (`3 passed`).
+  - `cargo build --release --locked -p larp`: clean (`0` `larp-gpu` / `larp-shader` warnings).
+  - Live Arc A580 `larp prebuild --compute-only --jobs 1 --igc-timeout 25` on all 17 key compute shaders (7 Sprint 2 + 10 `skip_intel_wide` / `3782be1`): `16/16` (`21.4 s`) + `12b0005a30bc18a9` (`7.5 s`), `failed=0`, `unwritten_blobs=0`; unaffected shaders retained cached PSO blobs via identical DXIL hashes.
+
+---
+
+## Phase 2E — Exact Folded/Paired GI & Shadow Lowering, `raw_tables` `twin_cache`, & 8 GB VRAM Tuning
+
+- **Problem:** Even after `wide_typed_views`, `raw_tables`, and unblocking `CS_IrradianceCache_Shade` (`a53a7977fe762268`), world-space dark cloudy blotches remained stuck on the prison floor, lower walls, and skin. Root cause: `skip_intel_wide` forced `a53a7977fe762268` (`CS_IrradianceCache_Shade`), `be14e72d86362031` (`CS_IrradianceCache_ShadeSecondary`), `0a5ecfee6b79e13b` (`CS_GenerateShadowMasks_HairOnly`), and `bc76c37f9fa3672b` (`CS_GenerateShadowMasks`) onto approximate `LOCAL_WAVES`, splitting each 64-lane 8×8 probe/tile wave into two uncoordinated 32-lane halves (upper half reading garbage lane 43 instead of lane 11 `v113` and missing cross-half volume ORs). Additionally, `804b342cb4b9d1e9` (`CS_ShadowRenderTiledMiscCB`) fell back from `Rule::LanePairs`, causing 16×16 local-light shadow blocks.
+- **Changes (`crates/larp-shader/src/emit/mod.rs`):**
+  - Enabled exact barrier-free Wave64→Wave32 folding (`crate::fold`) on Intel (opt-out via `LARP_WAVE_FOLDED=0`) for 8 verified GI/shadow compute shaders (`a53a7977fe762268`, `be14e72d86362031`, `0a5ecfee6b79e13b`, `bc76c37f9fa3672b`, `b7953a05b189dfc1`, `f8f712930c606707`, `294e7cdd91ebd1f1`, `a893b565f10994b2`), keeping `12b0005a30bc18a9` excluded (IGC hang) and leaving all graphics/mesh and other compute DXIL bit-identical.
+  - Enabled `Rule::LanePairs` on Intel for `804b342cb4b9d1e9` (`CS_ShadowRenderTiledMiscCB`, compiles in 2.7 s on Arc A580).
+  - Relinked `target/release/larp.exe` with `c13c822` (`twin_cache` per command list + zero-clone `raw_twins`) and verified `b6df66af105d8b2d` (`CS_VisHair`) refusal is hardware-unsupported `atomic_typed64` on Arc A580 (`CreateComputeShader` debug layer).
+  - Tuned local `menu_style.ini` `stream_budget = 2400` (down from `3000`) to bring resident VRAM below the `7296 MiB` WDDM budget with headroom for XeSS-FG `2x`.
+- **Verification:**
+  - `cargo test --locked -p larp-shader --lib -- --skip ::gpu::`: `34 passed; 0 failed`.
+  - `cargo build --release --locked -p larp`: clean.
+  - Live Arc A580 compute prebuild (`2682/2682`, single-threaded pass for `a53a7977`/`be14e72d` after 4-shard pass): `compiled=9` exact compute PSOs total, `cached=2678` (0 graphics blobs invalidated), `bad=0`, `unwritten_blobs=0`, `warm-bad.txt` empty.
+
+---
+
+## Phase 2F — Scoped Buffer Copy Barriers (PR #771), `known_on_disk` Blob Index (PR #779), & Streaming Thrash Fix
+
+- **Root cause of 2.5–3.5 s open-world stalls in `080333.log`:** `stream_budget = 2400` starved the title's virtual streaming pool (`g_mem_stream_starved`), peaking at `190.7M refusals/min` (~3.1M/s) and freezing the title main thread (`idle_gap=3375.8 ms`, `title=3374.4 ms`, GPU 95% idle) as the game continuously evicted and reloaded objects/textures. Meanwhile `settings.ini` still had `bvh_quality = medium` (above Series S `low`).
+- **Changes (`Cache: NONE`, 0 PSO blob invalidations):**
+  - `crates/larp-gpu/src/barriers.rs`, `crates/larp-gpu/src/list.rs`: added `Wait::BufferCopyBefore` / `Wait::BufferCopyAfter` gated by `LARP_SCOPED_COPY_BARRIER` (default ON, `=0` reverts to `SYNC_ALL`). Buffer-only `copy_owned` copies now sync `INDEX_INPUT | ALL_SHADING | COPY | EXECUTE_INDIRECT | CLEAR_UAV` (+ RTAS build/copy/postbuild bits when `crate::rt::pool().is_some()`), avoiding `RENDER_TARGET`/`DEPTH_STENCIL`/`RESOLVE` pipeline stalls.
+  - `crates/larp-gpu/src/pipeline/blobs.rs`: added lazy `known_on_disk` in-memory index (`OnceLock<RwLock<HashSet<String>>>`) populated once from the scoped 2-hex-char bucket tree (`scan_known_on_disk`), updated by the writer thread before clearing `pending` and evicted on missing/damaged reads. Eliminates per-pipeline `fs::metadata` / `NotFound` syscalls while preserving PR #376 scoping.
+  - Local config: restored `stream_budget = 3400` in `menu_style.ini` (with `texture_detail = 2 levels down` still capping texture VRAM) and reverted `bvh_quality = default` (Series S `low`) in `settings.ini`.
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: `401 passed; 0 failed` (including `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` and `barriers::scoped_copy_barrier_tests`).
+  - `cargo build --release --locked -p larp`: clean, 0 `larp-gpu` warnings.
+
+---
+
+## Phase 2G — Compute `±Inf -> 0` Scrubbing (RGB Window Flare Fix) & Heavy Settings Tuning
+
+- **Problem:** Mission 1 playthrough (`090443.log`, ~38 min, 0 crashes, 0 streamer refusals, `14.0 fps` median at `720p` + XeSS `Quality` + RT ON) revealed (a) intense pure-red/green/blue bloom/GI halos around bright sunlit windows/cracks caused by `nan_guard` clamping `±Inf -> ±64512.0` instead of `0.0`, and (b) 76 non-compile spikes (`961–5149 ms`) when VRAM overflowed to `8.9–9.3 / 7.25 GiB (123–127%)`.
+- **Changes:**
+  - `crates/larp-shader/src/emit/lower.rs` (`Lower::nan_guard`): on compute shaders (`self.s.threads.is_some() && self.s.mesh.is_none()`), scrub both `NaN` and `±Inf` to `0.0` (matching Darner's `scrub_nan` and saving 2 DXIL ops/channel) while keeping vertex/pixel/mesh exports bit-identical so 0 warmed graphics PSO blobs are invalidated.
+  - `launch_larp_arc_a580.cmd`: defaulted `LARP_KEEP_DRAWN_PIPELINES=0` to avoid preloading unused graphics PSOs from prior sessions on 8 GB VRAM.
+  - Local `settings.ini` / `menu_style.ini`: lowered heavy secondary VRAM/GPU settings (`volumetrics_quality`, `volumetrics_lighting_quality`, `reflection_quality`, `local_shadow_quality`, `shadow_soft_shadows`, `water_quality`, `water_lighting_quality`, `mirror_quality`, `particle_quality`, `decal_quality`, `subsurface_scatter_quality` → `low`; `water_reflection_res_x/y = 256/128`) while keeping `1280x720 + XeSS Quality + RTGI`; tuned `stream_budget = 3000`.
+- **Verification:** `cargo test --locked -p larp-shader --lib -- --skip ::gpu::` (`34 passed; 0 failed`), `cargo build --release --locked -p larp` clean.
+
+---
+
+## Upcoming Backlog
+
+1. Live-test prison room & cutscenes to confirm exact folded `CS_IrradianceCache_Shade` + `CS_GenerateShadowMasks*` + paired `CS_ShadowRenderTiledMiscCB` eliminate the world-space dark blotches, and check VRAM (<7.0 GiB) + frame pacing with `twin_cache` + `stream_budget = 2400` and XeSS-FG `2x`.
+2. Optional: test reverting `settings.ini` `bvh_quality = medium` back to Series S `default` (`low`) if additional RT FPS / VRAM headroom is desired.
+3. Optional A/B test of `LARP_INTEL_WAVE16=all` on live open-world FPS.

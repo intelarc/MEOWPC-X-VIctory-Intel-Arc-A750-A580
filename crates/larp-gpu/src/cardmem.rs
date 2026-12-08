@@ -254,25 +254,65 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
-/// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
-pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
+pub(crate) fn small_card() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match SMALL.get() {
+        Some(&small) => small,
+        None => figures().is_some_and(|f| *SMALL.get_or_init(|| f.budget < SHARE_UNDER)),
+    }
+}
+
+pub(crate) fn over_target() -> bool {
+    figures().is_some_and(|f| f.used > f.target())
+}
+
+/// Alias pool sharing mode (`LARP_ALIAS_SHARE=0|buffers|1`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasShare {
+    None,
+    BuffersOnly,
+    All,
+}
+
+fn alias_share_mode() -> AliasShare {
+    static ASKED: std::sync::LazyLock<Option<AliasShare>> =
         std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
+            Ok("1") | Ok("all") => Some(AliasShare::All),
+            Ok("buffers") => Some(AliasShare::BuffersOnly),
+            Ok("0") | Ok("none") => Some(AliasShare::None),
             _ => None,
         });
-    // By the first figures there are, and then for the run: the budget
-    // moves while the title runs, and a pool laid out is not taken apart.
+    if let Some(mode) = *ASKED {
+        return mode;
+    }
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    let under = match BY_BUDGET.get() {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    };
+    if !under {
+        return AliasShare::None;
+    }
+    // Intel Arc ULC/CCS compression metadata corrupts aliased placed textures
+    // (`poolheap`) on fresh boot (glossy-surface rainbow), whereas raw linear
+    // buffers (`ALLOW_ONLY_BUFFERS`) have no CCS metadata and save ~260–300 MiB.
+    if larp_shader::emit::host_is_intel() {
+        AliasShare::BuffersOnly
+    } else {
+        AliasShare::All
+    }
+}
+
+/// Whether the host copies of the title's alias pool textures share memory
+/// (`crate::poolheap`).
+pub(crate) fn share_pool() -> bool {
+    alias_share_mode() == AliasShare::All
+}
+
+/// Whether the host copies of the title's alias pool buffers share memory
+/// (`crate::poolheap`).
+pub(crate) fn share_pool_buffers() -> bool {
+    matches!(alias_share_mode(), AliasShare::BuffersOnly | AliasShare::All)
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -333,7 +373,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_bytes()),
             mb(all.saturating_sub(pooled))
         )
     });

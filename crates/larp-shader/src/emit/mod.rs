@@ -124,8 +124,12 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
-pub use lower::{BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW, set_bary_approx, set_bary_emulate, set_host_barycentrics, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle};
+pub use lower::{
+    host_barycentrics, host_doubles, host_is_intel, host_min_wave, host_uses_wave32,
+    intel_barrier_group_on, intel_size_uniform_on, nan_guard_on, set_host_barycentrics,
+    set_host_doubles, set_host_intel, set_host_max_wave, set_host_min_wave, wave_unpin_on,
+};
+pub use lower::{BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW, set_bary_approx, set_bary_emulate, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle};
 pub use bary::{bary_gs, gives_triangle, wants_triangle};
 /// (Victory-Arc-4-All) The host-barycentrics settings, for a cache key: bit 0 no host
 /// barycentrics, bit 2 stand-ins, bit 3 computed. 0 on a host with barycentrics, where
@@ -435,12 +439,31 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Whether killed pixel lanes stay alive with their quad (`structure::live_quad_sources`).
+/// Disabled by default on Intel GPUs because `isHelperLane` + `quadReadLaneAt` + `discard`
+/// in mesh+pixel pipelines triggers a deterministic null-deref crash in `igc-default64.dll`
+/// (`DXGI_ERROR_DRIVER_INTERNAL_ERROR` / `0x887A0020`) and spurious `0x80070057` refusals.
+/// Override via `LARP_LIVE_QUADS=1|0`.
+pub fn live_quads_on() -> bool {
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_LIVE_QUADS").ok().and_then(|v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "on" | "yes" => Some(true),
+                "0" | "false" | "off" | "no" => Some(false),
+                _ => None,
+            }
+        })
+    });
+    explicit.unwrap_or_else(|| !host_is_intel())
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
-    if native.stage != HwStage::Ps {
+    if native.stage != HwStage::Ps || !live_quads_on() {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
@@ -529,6 +552,7 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
+    lower::note_intel_program(c.raw);
     ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
@@ -590,7 +614,14 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+        // Intel IGC hangs >50s compiling `be6ce5d849d51127` and sibling cascaded shadow
+        // shaders under `Rule::LanePairs`; keep `804b342cb4b9d1e9` (CS_ShadowRenderTiledMiscCB,
+        // local-light shadows — compiles in ~2.7s on Arc A580 and eliminates 16x16 shadow
+        // blocks) enabled on Intel, and fall back to local waves for the others unless opted in.
+        let allow_lane_pairs = !host_is_intel()
+            || by_hash::hash(c) == 0x804b_342c_b4b9_d1e9
+            || std::env::var("LARP_LANE_PAIRS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+        if allow_lane_pairs && by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
@@ -620,7 +651,51 @@ fn emit_forms(
         // lane the console keeps out of a region stays out of it), the per-lane branches
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
+        // On Intel Arc, `Rule::WaveWide` / `Rule::WaveWideMade` on massive shaders with many
+        // cross-half barriers hangs IGC >60-90s; let `6f225b64` take exact `without_skips(true)`
+        // (~23 barriers) and try exact barrier-free wave64->wave32 folding (`crate::fold`) for
+        // the others before falling back to local waves so none hang world entry.
+        let skip_intel_wide = host_is_intel()
+            && (by_hash::hash(c) == 0x6f22_5b64_1c5b_0708
+                || (!exact_only
+                    && matches!(
+                        by_hash::hash(c),
+                        0x0a5e_cfee_6b79_e13b
+                            | 0xa53a_7977_fe76_2268
+                            | 0xb795_3a05_b189_dfc1
+                            | 0xbe14_e72d_8636_2031
+                            | 0xbc76_c37f_9fa3_672b
+                            | 0x12b0_005a_30bc_18a9
+                            | 0xf8f7_1293_0c60_6707
+                            | 0x294e_7cdd_91eb_d1f1
+                            | 0xb271_1644_ca55_66cc
+                            | 0x0903_8027_4598_5664
+                            | 0xa893_b565_f109_94b2
+                    )));
+        // Exact barrier-free wave64->wave32 folding (`crate::fold`) on Intel for the
+        // `skip_intel_wide` GI/shadow compute shaders verified to compile cleanly on Arc A580
+        // (10-30s offline prebuild; avoids approximate local_waves corrupting world-space
+        // IrradianceCache probe hemispheres and 8x8 shadow-mask tiles).
+        let intel_exact_fold = host_is_intel()
+            && matches!(
+                by_hash::hash(c),
+                0xa53a_7977_fe76_2268 // CS_IrradianceCache_Shade
+                    | 0xbe14_e72d_8636_2031 // CS_IrradianceCache_ShadeSecondary
+                    | 0x0a5e_cfee_6b79_e13b // CS_GenerateShadowMasks_HairOnly
+                    | 0xbc76_c37f_9fa3_672b // CS_GenerateShadowMasks
+                    | 0xb795_3a05_b189_dfc1 // CS_DeferredFallbacksAlpha_SkyProbe
+                    | 0xf8f7_1293_0c60_6707 // CS_DeferredFallback_BVH
+                    | 0x294e_7cdd_91eb_d1f1 // CS_DeferredFallback_Voxels
+                    | 0xa893_b565_f109_94b2 // CS_ResolveVBuffer_Voxels
+            );
+        if (crate::fold::enabled() || (intel_exact_fold && crate::fold::last_resort()))
+            && crate::fold::fits_host_regs(native.vgprs)
+            && let Ok(shader) = folded(c, native)
+        {
+            return Ok(shader);
+        }
+        let mut deep_heavy: Option<HostShader> = None;
+        if !skip_intel_wide && by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -631,7 +706,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), the two host waves
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
+        if !skip_intel_wide && by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -660,8 +735,21 @@ fn emit_forms(
                 let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
-                    if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                    if let Ok((shader, wave)) = again
+                        && wave != Some(64)
+                    {
+                        // Deep-flattened DXIL (>135 KB or >=100 stripped skips, e.g.
+                        // CS_ShadowRenderTiled* with 145–316 stripped branches + cross-half
+                        // barriers) hangs Intel IGC or spills heavily at SIMD32; prefer
+                        // barrier-free local waves and keep this exact form as fallback.
+                        if host_is_intel()
+                            && !exact_only
+                            && (shader.dxil.len() > 135_000 || crate::ir::left(p).len() >= 100)
+                        {
+                            deep_heavy = Some(shader);
+                        } else {
+                            return Ok(shader);
+                        }
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -717,6 +805,14 @@ fn emit_forms(
             if done(&local) {
                 return local.map(|(shader, _)| shader);
             }
+        }
+        if let Some(shader) = deep_heavy {
+            return Ok(shader);
+        }
+        if crate::fold::last_resort()
+            && let Ok(shader) = folded(c, native)
+        {
+            return Ok(shader);
         }
         // Last of all: the per-lane branches around the places still stopped taken as the
         // console takes them, by the whole wave at once ([`widen`]), at two group barriers per
@@ -815,6 +911,92 @@ fn emit_forms(
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Translates a console wave64 compute program folded to 32-lane waves (`crate::fold`):
+/// two console lanes (`t`, `t+32`) per host lane, zero cross-half barriers.
+fn folded(c: &Container, native: &NativeProgram) -> Result<HostShader, ShaderError> {
+    let (f, _info) = crate::fold::fold(native)
+        .map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    let p = crate::spill::build(&f)?;
+    let exec_branches: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts
+                    .last()
+                    .is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let wide_exec = || match structure::structure_wide(&p, &exec_branches) {
+        Ok(st) => {
+            let more = fold_wide_branches(&p, &st);
+            if more.is_subset(&exec_branches) {
+                Ok(st)
+            } else {
+                let all: std::collections::HashSet<usize> = exec_branches.union(&more).copied().collect();
+                structure::structure_wide(&p, &all)
+            }
+        }
+        e => e,
+    };
+    let st = if widens_exec(native) {
+        wide_exec()
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_exec(),
+            Ok(st) => {
+                let wide = fold_wide_branches(&p, &st);
+                if wide.is_empty() {
+                    Ok(st)
+                } else {
+                    structure::structure_wide(&p, &wide)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &f)?;
+    let st = st?;
+    lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
+}
+
+fn fold_shares_lanes(i: &ir::Inst) -> bool {
+    let n = i.name();
+    n == "s_barrier"
+        || matches!(i.fields, crate::gfx10::Fields::Ds { .. })
+            && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+}
+
+fn fold_wide_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(fold_shares_lanes) {
+        return std::collections::HashSet::new();
+    }
+    (0..p.blocks.len())
+        .filter(|&b| st.wave_any.get(b).copied().flatten().is_some())
+        .collect()
+}
+
+fn widens_exec(native: &NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let code = native.patched_code();
+    let Ok(list) = crate::gfx10::decode(&code) else {
+        return false;
+    };
+    list.iter().any(|i| {
+        let Some(name) = i.name() else {
+            return false;
+        };
+        let Fields::Sop { dst, src, .. } = i.fields(true) else {
+            return false;
+        };
+        src.iter().any(|s| matches!(s, Operand::Const(193)))
+            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    })
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -989,6 +1171,9 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && !lower::host_barycentrics() {
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
@@ -1084,7 +1269,21 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
-        root_indexed_views: res.root_indexed_views.clone(),
+        root_indexed_views: res
+            .root_indexed_views
+            .iter()
+            .copied()
+            .chain(
+                l.raw_tables
+                    .iter()
+                    .map(|&(slot, descriptor)| crate::resource::RootIndexedView::raw_read(slot, descriptor)),
+            )
+            .chain(
+                l.raw_both
+                    .iter()
+                    .map(|&(slot, descriptor)| crate::resource::RootIndexedView::raw_both(slot, descriptor)),
+            )
+            .collect(),
         half_views: l.half_views,
         half_accesses: l.half_accesses,
         lds_meetings: l.lds_meetings,

@@ -10,6 +10,7 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+pub mod fold;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -75,6 +76,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
+        include_str!("fold.rs"),
         include_str!("gfx10/fields.rs"),
         include_str!("gfx10/mod.rs"),
         include_str!("gfx10/opcodes.rs"),
@@ -92,8 +94,17 @@ pub fn sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_INTEL_BARRIER_GROUP",
+    "LARP_INTEL_LDS_FENCE",
+    "LARP_INTEL_SIZE_UNIFORM",
+    "LARP_INTEL_WAVE16",
+    "LARP_LANE_PAIRS",
+    "LARP_LIVE_QUADS",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_NAN_GUARD",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_WAVE_FOLDED",
+    "LARP_WAVE_UNPIN",
 ];
