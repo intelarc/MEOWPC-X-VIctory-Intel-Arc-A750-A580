@@ -632,6 +632,202 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What `LARP_WEATHER` asks for: `Ok(true)` for `classic`, `Ok(false)` for
+/// unset, `game`, `off` or `0`, and the value itself for anything else.
+fn weather_asked(value: Option<&str>) -> Result<bool, String> {
+    match value
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "game" | "off" | "0" => Ok(false),
+        "classic" => Ok(true),
+        other => Err(other.to_owned()),
+    }
+}
+
+/// The weather fix "Classic" (`larp_game::hooks::WeatherClassic`), only with
+/// `LARP_WEATHER=classic`: the weather walks every weather type on the game
+/// clock instead of staying on the stuck cycle's sunny day. All six sites are
+/// compared before any is written, and a site that cannot be written puts
+/// the ones before it back, so the title runs either wholly patched or as it
+/// was.
+pub fn weather(blake3_hex: &str, base: usize) {
+    match weather_asked(std::env::var("LARP_WEATHER").ok().as_deref()) {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(other) => {
+            tracing::warn!(
+                "LARP_WEATHER={other} unknown (classic, or game for the title's own): the weather is the game's"
+            );
+            return;
+        }
+    }
+    let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather_classic.as_ref())
+    else {
+        tracing::warn!(
+            "hook: none for this build (weather fix Classic): the weather is the game's"
+        );
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; every site is within it. Read only.
+    let differs = w
+        .sites
+        .iter()
+        .find(|s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) } != s.old);
+    if let Some(s) = differs {
+        tracing::warn!(
+            "hook: weather fix Classic not applied: title+{:#x} is not the code it rewrites; the weather is the game's",
+            s.rva
+        );
+        return;
+    }
+    for (i, s) in w.sites.iter().enumerate() {
+        // SAFETY: whole instructions of the same length, compared above; no
+        // title code runs yet.
+        if let Err(e) = unsafe { larp_loader::patch(base + s.rva, s.old, s.new) } {
+            for done in &w.sites[..i] {
+                // SAFETY: as above: puts back the bytes this loop wrote.
+                let _ = unsafe { larp_loader::patch(base + done.rva, done.new, done.old) };
+            }
+            tracing::warn!(
+                "hook: weather fix Classic not applied: title+{:#x}: {e}; the weather is the game's",
+                s.rva
+            );
+            return;
+        }
+    }
+    tracing::info!(
+        "hook: weather fix Classic: the weather walks every weather type on the game clock (rain, storms, fog); \
+         seasons and story chapters are not followed (LARP_WEATHER=classic)"
+    );
+}
+
+/// The aim and fast-movement vignette skipped (`larp_game::hooks::AimVignette`),
+/// only with `LARP_NO_AIM_VIGNETTE=1`. Both jumps are compared before either
+/// is written; the first is put back if the second cannot be.
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    if !std::env::var("LARP_NO_AIM_VIGNETTE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim vignette): the vignette stays");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    // Read only.
+    let differs = [v.aiming, v.fast]
+        .into_iter()
+        .find(|s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) } != s.old);
+    if let Some(s) = differs {
+        tracing::warn!(
+            "hook: aim vignette not removed: title+{:#x} is not the code it rewrites",
+            s.rva
+        );
+        return;
+    }
+    // SAFETY: whole instructions of the same length, compared above; no title
+    // code runs yet.
+    let result = unsafe { larp_loader::patch(base + v.aiming.rva, v.aiming.old, v.aiming.new) }
+        .and_then(|()| {
+            unsafe { larp_loader::patch(base + v.fast.rva, v.fast.old, v.fast.new) }.inspect_err(
+                |_| {
+                    // SAFETY: as above: puts back the jump just written.
+                    let _ = unsafe {
+                        larp_loader::patch(base + v.aiming.rva, v.aiming.new, v.aiming.old)
+                    };
+                },
+            )
+        });
+    match result {
+        Ok(()) => tracing::info!(
+            "hook: aim and fast-movement vignette removed (the spot meter's aiming and fast blocks are skipped; LARP_NO_AIM_VIGNETTE=1)"
+        ),
+        Err(e) => tracing::warn!("hook: aim vignette not removed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod title_fix_tests {
+    use super::{RETAIL_BUILD, weather_asked};
+
+    #[test]
+    fn weather_asked_reads_the_switch() {
+        for off in [None, Some(""), Some("game"), Some(" Off "), Some("0")] {
+            assert_eq!(weather_asked(off), Ok(false), "{off:?}");
+        }
+        assert_eq!(weather_asked(Some("Classic")), Ok(true));
+        assert_eq!(weather_asked(Some("varied")), Err("varied".to_owned()));
+    }
+
+    #[test]
+    fn each_rewrite_is_as_long_as_what_it_replaces() {
+        let h = larp_game::hooks::hooks(RETAIL_BUILD).expect("retail hooks");
+        let w = h.weather_classic.expect("weather sites");
+        let v = h.aim_vignette.expect("vignette sites");
+        for s in w.sites.iter().chain([&v.aiming, &v.fast]) {
+            assert_eq!(s.old.len(), s.new.len(), "title+{:#x}", s.rva);
+        }
+        // The vignette rewrites are one jne -> jmp each, nothing else.
+        for s in [v.aiming, v.fast] {
+            let changed: Vec<usize> = (0..s.old.len()).filter(|&i| s.old[i] != s.new[i]).collect();
+            assert_eq!(changed, [s.old.len() - 2], "title+{:#x}", s.rva);
+            assert_eq!(
+                (s.old[s.old.len() - 2], s.new[s.new.len() - 2]),
+                (0x75, 0xEB)
+            );
+        }
+    }
+
+    #[test]
+    fn no_two_sites_overlap() {
+        let h = larp_game::hooks::hooks(RETAIL_BUILD).expect("retail hooks");
+        let v = h.aim_vignette.expect("vignette sites");
+        let mut spans: Vec<(usize, usize)> = h
+            .weather_classic
+            .expect("weather sites")
+            .sites
+            .iter()
+            .chain([&v.aiming, &v.fast])
+            .map(|s| (s.rva, s.rva + s.old.len()))
+            .collect();
+        spans.sort_unstable();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "{spans:x?}");
+    }
+
+    /// The rewritten code's rip-relative operands reach the weather globals:
+    /// the type count (`+0xAB46530`), the types (`+0xAB46528`) and the state's
+    /// entry (`+0xAB46550`).
+    #[test]
+    fn the_rip_relative_operands_reach_the_weather_globals() {
+        let sites = larp_game::hooks::hooks(RETAIL_BUILD)
+            .expect("retail hooks")
+            .weather_classic
+            .expect("weather sites")
+            .sites;
+        let rel = |site: usize, at: usize, next: usize| {
+            let d = i32::from_le_bytes(sites[site].new[at..at + 4].try_into().unwrap());
+            (sites[site].rva + next) as i64 + i64::from(d)
+        };
+        assert_eq!(rel(0, 10, 14), 0xAB4_6530);
+        assert_eq!(rel(2, 6, 10), 0xAB4_6530);
+        assert_eq!(rel(2, 0x30, 0x34), 0xAB4_6528);
+        assert_eq!(rel(3, 2, 6), 0xAB4_6550);
+    }
+
+    #[test]
+    fn the_previous_entry_is_the_last_tick_s() {
+        for n in [5u32, 100, 181] {
+            for t in 1..2000u32 {
+                let entry = t * 67 % n;
+                assert_eq!((entry + 67 * n - 67) % n, (t - 1) * 67 % n);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::RETAIL_BUILD;

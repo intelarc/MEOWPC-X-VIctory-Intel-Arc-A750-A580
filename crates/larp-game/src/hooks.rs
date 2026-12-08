@@ -338,6 +338,47 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The weather fix "Classic" (`LARP_WEATHER=classic`, `apps/larp` `hooks.rs`
+/// `weather`): the game's active weather cycle never changes, so the same
+/// sunny weather comes back day after day. The fix does not repair the
+/// cycle: the weather walks every weather type on the game clock instead, so
+/// rain, storms and fog come back; seasons and story chapters are no longer
+/// followed. From ZiZc3's VI-Patch for the PS5 build
+/// (github.com/ZiZc3/VI-Patch), as CNF-Larp found it again in the Xbox build
+/// (`apps/larp/src/weather.rs`) and Darner ported it (`darner-loader`
+/// `weather.rs`, 1dd852f7, GPL-3.0-or-later; ported here 2026-12-07).
+///
+/// The weather manager's globals: `+0xAB46528` the weather types (80 bytes
+/// each), `+0xAB46530` their count (u16), `+0xAB46538` the cycle sets,
+/// `+0xAB46548` the state {set, cycle, entry}. `+0x15812E0` turns the game
+/// clock `t` into the state's entry, `t % entries`, then `+0x15813A0` blends
+/// the current entry's type with the previous one's (`+0x2370F00`);
+/// `+0x5EAB520`, `+0x2371ED0` and `+0x2371F30` read the type of the state's
+/// entry. Rewritten, with `n` the type count (read from the title, at most
+/// 181, VI-Patch's count): the entry is `t * 67 % n` and is the type itself,
+/// and the previous type is `(entry - 67) mod n`, the entry of `t - 1`.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherClassic {
+    /// The six same-length rewrites, all compared before any is written.
+    pub sites: [Load; 6],
+}
+
+/// The aim and fast-movement vignette taken off (`LARP_NO_AIM_VIGNETTE=1`,
+/// `apps/larp` `hooks.rs` `aim_vignette`). `+0x496970` applies the exposure
+/// spot meter's modifiers by the camera's state: `SPOTMETER_aiming` when
+/// aiming and `SPOTMETER_fast` (or `_vignettefix`) when moving fast; both
+/// bring a black vignette and move the spot the exposure is metered on. The
+/// `jne` ahead of each block becomes `jmp`, so both are skipped. From ZiZc3's
+/// VI-Patch, ported through VIda (`victory-loader` `vi_patch`) and Darner
+/// (`darner-loader` `vi_patch.rs`, GPL-3.0-or-later; ported here 2026-12-07).
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    /// `cmp byte [aiming], 1; jne` (`+0x496AAF`).
+    pub aiming: Load,
+    /// `test al, 40h; sete cl; or cl, bl; test cl, 1; jne` (`+0x496B47`).
+    pub fast: Load,
+}
+
 /// The title's 16-bit range allocator, whose two defects are issue #395's:
 /// the slot ensure reads a slot's two sizes outside the allocator's lock and
 /// only then runs helpers that each lock around themselves, so two workers
@@ -1256,6 +1297,10 @@ pub struct Hooks {
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
+    /// The weather fix "Classic", applied only with `LARP_WEATHER=classic`.
+    pub weather_classic: Option<WeatherClassic>,
+    /// The aim/fast vignette skipped, only with `LARP_NO_AIM_VIGNETTE=1`.
+    pub aim_vignette: Option<AimVignette>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1710,6 +1755,88 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    weather_classic: Some(WeatherClassic {
+        sites: [
+            // The clock's entry: t * 67 % n, n the type count clamped to 181.
+            Load {
+                rva: 0x158_1320,
+                old: &[
+                    0x48, 0x8B, 0x15, 0x11, 0x52, 0x5C, 0x09, 0x48, 0x8D, 0x0C, 0x49, 0x44, 0x8B,
+                    0x47, 0x04, 0x48, 0x8B, 0x4C, 0xCA, 0x08, 0x4B, 0x8D, 0x14, 0x80, 0x0F, 0xB7,
+                    0x4C, 0xD1, 0x10,
+                ],
+                new: &[
+                    0x44, 0x8B, 0x47, 0x04, 0x6B, 0xC0, 0x43, 0x0F, 0xB7, 0x0D, 0x02, 0x52, 0x5C,
+                    0x09, 0x81, 0xF9, 0xB5, 0x00, 0x00, 0x00, 0x76, 0x05, 0xB9, 0xB5, 0x00, 0x00,
+                    0x00, 0x66, 0x90,
+                ],
+            },
+            // The entry is the type: no lookup through the cycle.
+            Load {
+                rva: 0x158_13DD,
+                old: &[0x48, 0x8B, 0x44, 0xD0, 0x08, 0x42, 0x8B, 0x04, 0x80],
+                new: &[0x44, 0x89, 0xC0, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+            // The previous entry's type: (entry - 67) mod n.
+            Load {
+                rva: 0x237_0F00,
+                old: &[
+                    0x8B, 0x11, 0x48, 0x8B, 0x05, 0x2F, 0x56, 0x7D, 0x08, 0x44, 0x8B, 0x41, 0x04,
+                    0x48, 0x8D, 0x14, 0x52, 0x4F, 0x8D, 0x04, 0x80, 0x48, 0x8B, 0x54, 0xD0, 0x08,
+                    0x8B, 0x41, 0x08, 0x4E, 0x8B, 0x4C, 0xC2, 0x08, 0x42, 0x0F, 0xB7, 0x4C, 0xC2,
+                    0x10, 0xFF, 0xC8, 0x31, 0xD2, 0xF7, 0xF1, 0x41, 0x8B, 0x04, 0x91, 0x48, 0x8D,
+                    0x04, 0x80, 0x48, 0xC1, 0xE0, 0x04, 0x48, 0x03, 0x05, 0xE7, 0x55, 0x7D, 0x08,
+                    0xC3,
+                ],
+                new: &[
+                    0x8B, 0x41, 0x08, 0x0F, 0xB7, 0x0D, 0x26, 0x56, 0x7D, 0x08, 0x81, 0xF9, 0xB5,
+                    0x00, 0x00, 0x00, 0x76, 0x05, 0xB9, 0xB5, 0x00, 0x00, 0x00, 0x6B, 0xD1, 0x43,
+                    0x01, 0xD0, 0x83, 0xE8, 0x43, 0x31, 0xD2, 0xF7, 0xF1, 0x89, 0xD0, 0x48, 0x8D,
+                    0x04, 0x80, 0x48, 0xC1, 0xE0, 0x04, 0x48, 0x03, 0x05, 0xF4, 0x55, 0x7D, 0x08,
+                    0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+                    0xCC,
+                ],
+            },
+            // The three readers of the state's type take the entry itself.
+            Load {
+                rva: 0x5EA_B53A,
+                old: &[
+                    0x44, 0x8B, 0x05, 0x0F, 0xB0, 0xC9, 0x04, 0x48, 0x8B, 0x44, 0xD0, 0x08, 0x42,
+                    0x8B, 0x04, 0x80,
+                ],
+                new: &[
+                    0x8B, 0x05, 0x10, 0xB0, 0xC9, 0x04, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+            },
+            Load {
+                rva: 0x237_1EEC,
+                old: &[0x48, 0x8B, 0x44, 0xD0, 0x08, 0x8B, 0x04, 0x88],
+                new: &[0x89, 0xC8, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+            Load {
+                rva: 0x237_1F50,
+                old: &[0x48, 0x8B, 0x44, 0xD0, 0x08, 0x8B, 0x0C, 0x88],
+                new: &[0x89, 0xC9, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+        ],
+    }),
+    aim_vignette: Some(AimVignette {
+        aiming: Load {
+            rva: 0x49_6AAF,
+            old: &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0x75, 0x27],
+            new: &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0xEB, 0x27],
+        },
+        fast: Load {
+            rva: 0x49_6B47,
+            old: &[
+                0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0x75, 0x43,
+            ],
+            new: &[
+                0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0xEB, 0x43,
+            ],
+        },
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
