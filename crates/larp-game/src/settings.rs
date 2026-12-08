@@ -68,6 +68,12 @@ pub enum Target {
     /// The aim and fast-movement vignette removed (`larp_hle::titlefix`,
     /// applied at load by `apps/larp` `hooks.rs` `aim_vignette`): 0 off, 1 on.
     NoAimVignette,
+    /// larp-on-arc: the View button steps into first person past the farthest
+    /// distance (`larp_hle::firstperson::set_view_cycle`): 0 off, 1 or unset on.
+    FpViewCycle,
+    /// larp-on-arc: first or third person kept per view context
+    /// (`larp_hle::firstperson::set_per_context`): 0 off, 1 or unset on.
+    FpPerContext,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -101,6 +107,8 @@ impl Target {
             Target::FirstPersonVehicleFov => Some("same as 1P FOV"),
             Target::Weather => Some("game"),
             Target::NoAimVignette => Some("off"),
+            Target::FpViewCycle => Some("on"),
+            Target::FpPerContext => Some("on"),
         }
     }
 
@@ -125,6 +133,8 @@ impl Target {
             | Target::FirstPersonVehicleFov
             | Target::Weather
             | Target::NoAimVignette
+            | Target::FpViewCycle
+            | Target::FpPerContext
             | Target::Language => false,
         }
     }
@@ -523,6 +533,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_VEHICLE_FOV"),
+    },
+    Setting {
+        key: "fp_view_cycle",
+        page: Page::Picture,
+        label: "View button reaches first person",
+        about: "The pad's View button goes on from the farthest third-person distance into first person, and from first person back to the nearest distance, as in the previous game. D-pad Down + Y switches the view directly. Game build 1.0.2.1 only.",
+        target: Target::FpViewCycle,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FP_VIEW_CYCLE"),
+    },
+    Setting {
+        key: "fp_per_context",
+        page: Page::Picture,
+        label: "Remember view on foot and per vehicle",
+        about: "First or third person is kept separately on foot and for each kind of vehicle, and comes back when you get in or out, as in the previous game. Game build 1.0.2.1 only.",
+        target: Target::FpPerContext,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FP_PER_CONTEXT"),
     },
     Setting {
         key: "weather",

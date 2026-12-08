@@ -328,7 +328,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
             }
         }
-        Target::NvapiCvv | Target::NoAimVignette => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::NoAimVignette | Target::FpViewCycle | Target::FpPerContext => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -383,6 +383,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Weather => crate::titlefix::set_weather(value == Some(1.0)),
         Target::NoAimVignette => crate::titlefix::set_no_aim_vignette(value == Some(1.0)),
+        Target::FpViewCycle => crate::firstperson::set_view_cycle(value != Some(0.0)),
+        Target::FpPerContext => crate::firstperson::set_per_context(value != Some(0.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value.filter(|v| *v >= 70.0).map(|v| v as f32)),
         Target::FirstPersonVehicleFov => crate::firstperson::set_vehicle_fov(match value {
             None => crate::firstperson::VehicleFov::Follow,
@@ -449,6 +451,8 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPerson
         | Target::FirstPersonFov
         | Target::FirstPersonVehicleFov
+        | Target::FpViewCycle
+        | Target::FpPerContext
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -951,6 +955,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::Weather
             | Target::NoAimVignette
+            | Target::FpViewCycle
+            | Target::FpPerContext
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::FirstPersonVehicleFov
@@ -1001,6 +1007,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::Weather
             | Target::NoAimVignette
+            | Target::FpViewCycle
+            | Target::FpPerContext
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::FirstPersonVehicleFov
