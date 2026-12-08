@@ -419,7 +419,17 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2J (2026-12-09) — Merge-Safe Intel CPU `clzero`/`monitorx`/`mwaitx` Patching (`dsvk/bandaid` Cherry-Pick)
+
+- **Audit of `dsvk/bandaid` (`a0dd1ec`) against `larp-intel-arc` (upstream `7c24b49`):**
+  - Confirmed upstream `larp` already carries `copy_runs_core` (`LARP_COPY_FAST`), `placed_desc_key` + `ownerless_cap` (`LARP_VIEW_LEAKS`), and `BudgetedWait` (`LARP_PIPELINE_WAIT_MS` + `SkipQuadVariant`), while skipping invasive hub rewrites (`DEFER`/`HEAPAHEAD`/`INPLACE`/`COPYSLAB`) keeps future upstream merges clean on GPU-bound Arc A580.
+- **Changes (`Cache: NONE`, 0 PSO invalidations):**
+  - Added isolated [`crates/larp-loader/src/clzero_patch.rs`](../crates/larp-loader/src/clzero_patch.rs) + minimal hooks in [`crates/larp-loader/src/console_insn.rs`](../crates/larp-loader/src/console_insn.rs) and [`crates/larp-loader/src/lib.rs`](../crates/larp-loader/src/lib.rs): atomically patches Zen 2 12-byte `clzero` zeroing loops to plain-store stubs (`LARP_PATCH_CLZERO=1`, 8B/16B `cmpxchg16b`) and `monitorx`/`mwaitx` to `nop`/`pause` (`LARP_PATCH_WAITS=1`) at first fault, eliminating repeated VEH traps on Intel CPUs.
+  - Enabled `LARP_PATCH_CLZERO=1`, `LARP_PATCH_WAITS=1`, and upstream `LARP_PIPELINE_WAIT_MS=16` in [`launch_larp_arc_a580.cmd`](../launch_larp_arc_a580.cmd).
+- **Verification:** `cargo test --locked -p larp-loader --lib` (`17 passed; 0 failed`, including live RWX stub execution test `clzero_patch::tests::replaced_loop_runs_and_zeroes_lines`), `cargo build --release --locked -p larp` clean.
+
+---
+
 ## Upcoming Backlog
 
-1. Port merge-safe, isolated CPU/stutter wins from `dsvk/bandaid` (`LARP_PATCH_CLZERO=1` for Intel CPUs, `LARP_COMPILE_ASYNC=1` / `LARP_PIPE_SKIP=wide`, and clean copy/view picks) without touching heavy upstream hub paths.
-2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
+1. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

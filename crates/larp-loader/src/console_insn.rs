@@ -502,6 +502,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    if bytes[0] == 0xe9 && crate::clzero_patch::patches() && crate::clzero_patch::loop_is_replaced(rip) {
+        return -1;
+    }
+    if room >= 3 && crate::clzero_patch::is_wait_patch(&bytes) && crate::clzero_patch::patches_waits() {
+        return -1;
+    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
@@ -510,6 +516,27 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else { return 0 };
+    if matches!(op, Op::Monitorx | Op::Mwaitx) && crate::clzero_patch::patches_waits() {
+        let (old, new) = match op {
+            Op::Monitorx => ([0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]),
+            Op::Mwaitx => ([0x0f, 0x01, 0xfb], [0xf3, 0x90, 0x90]),
+            _ => unreachable!(),
+        };
+        if bytes[..3] == old && unsafe { crate::clzero_patch::patch_wait(&REPLACING, rip, old, new) } {
+            return -1;
+        }
+    }
+    if let Op::ZeroLoop { limit } = op
+        && crate::clzero_patch::patches()
+        && !crate::clzero_patch::loop_is_refused(rip)
+    {
+        // SAFETY: `rip` is the title's code, the twelve bytes of the loop decoded from it.
+        match unsafe { crate::clzero_patch::patch_loop(&REPLACING, rip, &bytes, limit, decoded.next) } {
+            Ok(()) => return -1,
+            Err(crate::clzero_patch::BUSY) => {}
+            Err(reason) => crate::clzero_patch::loop_refused(rip, reason),
+        }
+    }
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -669,7 +696,23 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
             break;
         }
     }
-    let Some(flags) = flags else { return false };
+    let Some(flags) = flags else {
+        if !crate::clzero_patch::patches() {
+            return false;
+        }
+        // Keep thread at `clzero` or after loop so it never lands inside the 5-byte patch.
+        let line = ctx.Rax & !(LINE - 1);
+        // SAFETY: same write the title's `clzero` would perform; page faults go to layer handlers.
+        unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
+        let run = zero_loop_run(ctx.Rax, limit, 1);
+        ZEROED.fetch_add(LINE, Relaxed);
+        ctx.Rax = run.rax;
+        ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | run.flags;
+        if !run.more {
+            ctx.Rip = end;
+        }
+        return true;
+    };
     ZEROED.fetch_add(zeroed, Relaxed);
     ctx.Rax = rax;
     ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
