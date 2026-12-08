@@ -483,6 +483,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of dynamic heap slots created by `twin_entry` (both `half_views` unsigned
+    /// twins and Intel `raw_tables` RAW twins), keyed by `(heap_key, twin)` under `stage::seq()`.
+    twin_cache: (u64, crate::host::FastMap<(usize, View), u32>),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -859,6 +862,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.twin_cache.1.clear();
         self.tables_gone = true;
     }
 }
@@ -2276,6 +2280,7 @@ impl State {
             lent,
             singles,
             list_views,
+            twin_cache,
             tables_gone,
             upload_blocks,
             part,
@@ -2346,6 +2351,8 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        twin_cache.0 = 0;
+        twin_cache.1.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6237,10 +6244,21 @@ impl State {
         twin: &View,
         kind: ResourceType,
     ) -> Option<u32> {
+        let seq = crate::descriptor::stage::seq();
+        if self.twin_cache.0 != seq {
+            self.twin_cache.1.clear();
+            self.twin_cache.0 = seq;
+        }
+        let key = (heap_key, twin.clone());
+        if let Some(&index) = self.twin_cache.1.get(&key) {
+            readable(list, kind, view, None);
+            return Some(index);
+        }
         let index = self.single(heap_key, host)?;
         if let Some(resource) = host.make_held(index, twin) {
             self.held.push(HeldResource(resource));
         }
+        self.twin_cache.1.insert(key, index);
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
         Some(index)
@@ -7188,16 +7206,18 @@ fn raw_twins(
     let mut twins = Vec::new();
     for &k in entries {
         let handle = table + u64::from(k) * 32;
-        let view = if heap.index(handle).is_none() {
-            None
-        } else if let Some(r) = crate::descriptor::staged_record(handle)
+        if heap.index(handle).is_none() {
+            continue;
+        }
+        if let Some(r) = crate::descriptor::staged_record(handle)
             && let Some(taken) = crate::descriptor::stage::find(&r, live)
         {
-            Some(taken.view().clone())
-        } else {
-            crate::descriptor::view(handle)
-        };
-        if let Some(view) = view
+            if let Some(twin) = crate::halves::raw_twin(taken.view())
+                && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
+            {
+                twins.push((k, taken.view().clone(), twin));
+            }
+        } else if let Some(view) = crate::descriptor::view(handle)
             && let Some(twin) = crate::halves::raw_twin(&view)
             && !twins.iter().any(|w: &(u32, View, View)| w.0 == k)
         {
