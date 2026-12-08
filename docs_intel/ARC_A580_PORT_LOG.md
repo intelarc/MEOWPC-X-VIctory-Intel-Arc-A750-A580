@@ -349,8 +349,23 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2E — Exact Folded/Paired GI & Shadow Lowering, `raw_tables` `twin_cache`, & 8 GB VRAM Tuning
+
+- **Problem:** Even after `wide_typed_views`, `raw_tables`, and unblocking `CS_IrradianceCache_Shade` (`a53a7977fe762268`), world-space dark cloudy blotches remained stuck on the prison floor, lower walls, and skin. Root cause: `skip_intel_wide` forced `a53a7977fe762268` (`CS_IrradianceCache_Shade`), `be14e72d86362031` (`CS_IrradianceCache_ShadeSecondary`), `0a5ecfee6b79e13b` (`CS_GenerateShadowMasks_HairOnly`), and `bc76c37f9fa3672b` (`CS_GenerateShadowMasks`) onto approximate `LOCAL_WAVES`, splitting each 64-lane 8×8 probe/tile wave into two uncoordinated 32-lane halves (upper half reading garbage lane 43 instead of lane 11 `v113` and missing cross-half volume ORs). Additionally, `804b342cb4b9d1e9` (`CS_ShadowRenderTiledMiscCB`) fell back from `Rule::LanePairs`, causing 16×16 local-light shadow blocks.
+- **Changes (`crates/larp-shader/src/emit/mod.rs`):**
+  - Enabled exact barrier-free Wave64→Wave32 folding (`crate::fold`) on Intel (opt-out via `LARP_WAVE_FOLDED=0`) for 8 verified GI/shadow compute shaders (`a53a7977fe762268`, `be14e72d86362031`, `0a5ecfee6b79e13b`, `bc76c37f9fa3672b`, `b7953a05b189dfc1`, `f8f712930c606707`, `294e7cdd91ebd1f1`, `a893b565f10994b2`), keeping `12b0005a30bc18a9` excluded (IGC hang) and leaving all graphics/mesh and other compute DXIL bit-identical.
+  - Enabled `Rule::LanePairs` on Intel for `804b342cb4b9d1e9` (`CS_ShadowRenderTiledMiscCB`, compiles in 2.7 s on Arc A580).
+  - Relinked `target/release/larp.exe` with `c13c822` (`twin_cache` per command list + zero-clone `raw_twins`) and verified `b6df66af105d8b2d` (`CS_VisHair`) refusal is hardware-unsupported `atomic_typed64` on Arc A580 (`CreateComputeShader` debug layer).
+  - Tuned local `menu_style.ini` `stream_budget = 2400` (down from `3000`) to bring resident VRAM below the `7296 MiB` WDDM budget with headroom for XeSS-FG `2x`.
+- **Verification:**
+  - `cargo test --locked -p larp-shader --lib -- --skip ::gpu::`: `34 passed; 0 failed`.
+  - `cargo build --release --locked -p larp`: clean.
+  - Live Arc A580 compute prebuild (`2682/2682`, single-threaded pass for `a53a7977`/`be14e72d` after 4-shard pass): `compiled=9` exact compute PSOs total, `cached=2678` (0 graphics blobs invalidated), `bad=0`, `unwritten_blobs=0`, `warm-bad.txt` empty.
+
+---
+
 ## Upcoming Backlog
 
-1. Run `--prebuild-compute` (~15 s) to pre-warm only the compute shaders whose DXIL changed from `LARP_INTEL_SIZE_UNIFORM` / `LARP_INTEL_BARRIER_GROUP`, then live-test gameplay with XeSS-SR + XeSS-FG (`2x`/`3x`/`4x`) in F10.
-2. Verify whether prison blocky shadows & indoor volumetric rays are resolved by upstream `3782be1` + `0d2f75b`, and check streaming speed after raising `stream_budget = 3000` / `texture_detail = 1 level down`.
-3. Optional A/B test of `LARP_INTEL_WAVE16=all` and `LARP_INTEL_LDS_FENCE=shadow` on live open-world FPS/visuals.
+1. Live-test prison room & cutscenes to confirm exact folded `CS_IrradianceCache_Shade` + `CS_GenerateShadowMasks*` + paired `CS_ShadowRenderTiledMiscCB` eliminate the world-space dark blotches, and check VRAM (<7.0 GiB) + frame pacing with `twin_cache` + `stream_budget = 2400` and XeSS-FG `2x`.
+2. Optional: test reverting `settings.ini` `bvh_quality = medium` back to Series S `default` (`low`) if additional RT FPS / VRAM headroom is desired.
+3. Optional A/B test of `LARP_INTEL_WAVE16=all` on live open-world FPS.

@@ -602,9 +602,12 @@ fn emit_forms(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
-        // Intel IGC hangs >50s compiling `be6ce5d849d51127` and sibling tiled shadow
-        // shaders under `Rule::LanePairs`; fall back to local waves on Intel unless opted in.
+        // Intel IGC hangs >50s compiling `be6ce5d849d51127` and sibling cascaded shadow
+        // shaders under `Rule::LanePairs`; keep `804b342cb4b9d1e9` (CS_ShadowRenderTiledMiscCB,
+        // local-light shadows — compiles in ~2.7s on Arc A580 and eliminates 16x16 shadow
+        // blocks) enabled on Intel, and fall back to local waves for the others unless opted in.
         let allow_lane_pairs = !host_is_intel()
+            || by_hash::hash(c) == 0x804b_342c_b4b9_d1e9
             || std::env::var("LARP_LANE_PAIRS").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
         if allow_lane_pairs && by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
@@ -657,7 +660,23 @@ fn emit_forms(
                             | 0x0903_8027_4598_5664
                             | 0xa893_b565_f109_94b2
                     )));
-        if crate::fold::enabled()
+        // Exact barrier-free wave64->wave32 folding (`crate::fold`) on Intel for the
+        // `skip_intel_wide` GI/shadow compute shaders verified to compile cleanly on Arc A580
+        // (10-30s offline prebuild; avoids approximate local_waves corrupting world-space
+        // IrradianceCache probe hemispheres and 8x8 shadow-mask tiles).
+        let intel_exact_fold = host_is_intel()
+            && matches!(
+                by_hash::hash(c),
+                0xa53a_7977_fe76_2268 // CS_IrradianceCache_Shade
+                    | 0xbe14_e72d_8636_2031 // CS_IrradianceCache_ShadeSecondary
+                    | 0x0a5e_cfee_6b79_e13b // CS_GenerateShadowMasks_HairOnly
+                    | 0xbc76_c37f_9fa3_672b // CS_GenerateShadowMasks
+                    | 0xb795_3a05_b189_dfc1 // CS_DeferredFallbacksAlpha_SkyProbe
+                    | 0xf8f7_1293_0c60_6707 // CS_DeferredFallback_BVH
+                    | 0x294e_7cdd_91eb_d1f1 // CS_DeferredFallback_Voxels
+                    | 0xa893_b565_f109_94b2 // CS_ResolveVBuffer_Voxels
+            );
+        if (crate::fold::enabled() || (intel_exact_fold && crate::fold::last_resort()))
             && crate::fold::fits_host_regs(native.vgprs)
             && let Ok(shader) = folded(c, native)
         {
