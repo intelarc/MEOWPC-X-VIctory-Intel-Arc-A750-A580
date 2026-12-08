@@ -3196,7 +3196,13 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x8086);
         if is_intel {
-            larp_shader::emit::set_host_intel(true);
+            // The translator's workarounds for Intel's Windows compiler (IGC). Under Wine the card's
+            // shaders go through vkd3d-proton and Mesa instead, so they stay as before unless
+            // `LARP_INTEL_IGC=1` asks for them.
+            let igc = !on_wine()
+                || std::env::var("LARP_INTEL_IGC").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+            larp_shader::emit::set_host_intel(igc);
+            tracing::info!(igc, wine = on_wine(), "host device: Intel compiler workarounds in the translation");
             let bg_on = std::env::var("LARP_D3D12_BACKGROUND")
                 .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
             if !bg_on
