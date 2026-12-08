@@ -885,6 +885,7 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+            let making = note_creating(&shaders);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -907,6 +908,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
+            note_made(making, &shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -948,8 +950,35 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
+            // (Victory-Arc-4-All) A pixel program that solves its barycentrics
+            // (a host without them, `LARP_BARY_FALLBACK`) takes the mesh
+            // program's translation that hands it the triangle; without room
+            // for it there, the pixel program's translation with stand-ins.
+            let bc = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+            let mut tri_ms = None;
+            let mut tri_ps = None;
+            if stages.len() > 1 && larp_shader::emit::wants_triangle(dxil(1)) {
+                tri_ms = super::translated_with_triangles(stages[0].0, stages[0].2, 1)
+                    .filter(|t| larp_shader::emit::gives_triangle(&t.dxil));
+                if tri_ms.is_none() {
+                    tracing::info!(?shaders, "mesh program without room for the triangle: its pixel program takes stand-in barycentrics");
+                    tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+                }
+            }
+            let mesh_code = tri_ms.as_ref().map_or_else(|| code(0), |t| bc(&t.dxil));
+            let pixel_code = tri_ps.as_ref().map_or_else(|| code(1), |t| bc(&t.dxil));
+            let code = |i: usize| match i {
+                0 => mesh_code,
+                1 => pixel_code,
+                _ => code(i),
+            };
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            // Named by the code it is made of: a barycentrics translation
+            // (`tri_ms`/`tri_ps`) has a name of its own on disk.
+            let ms_bytes: &[u8] = tri_ms.as_ref().map_or_else(|| dxil(0), |t| &t.dxil[..]);
+            let ps_bytes: &[u8] = tri_ps.as_ref().map_or_else(|| dxil(1), |t| &t.dxil[..]);
+            let name = super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state);
+            let making = note_creating(&shaders);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -964,6 +993,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
+            note_made(making, &shaders);
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
@@ -996,12 +1026,34 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // (Victory-Arc-4-All) A pixel program that solves its barycentrics (a
+        // host without them, `LARP_BARY_FALLBACK`) gets a geometry stage that
+        // hands it its triangle (`larp_shader::emit::bary_gs`); triangle lists
+        // only. Without it, the pixel program's translation with stand-ins.
+        let mut tri_gs: Option<Vec<u8>> = None;
+        let mut tri_ps = None;
+        if stages.len() > 1 && larp_shader::emit::wants_triangle(dxil(1)) {
+            if rect_gs.is_none() && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE {
+                match larp_shader::emit::bary_gs(dxil(0), dxil(1)) {
+                    Ok(gs) => tri_gs = gs,
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentrics geometry stage"),
+                }
+            }
+            if tri_gs.is_none() {
+                tri_ps = super::translated_with_triangles(stages[1].0, stages[1].2, 2);
+            }
+        }
+        let code1 = match &tri_ps {
+            Some(p) => D3D12_SHADER_BYTECODE { pShaderBytecode: p.dxil.as_ptr().cast(), BytecodeLength: p.dxil.len() },
+            None => code(1),
+        };
+        let code = |i: usize| if i == 1 { code1 } else { code(i) };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(tri_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1030,9 +1082,12 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
+        // (The pixel program as made: a barycentrics translation, `tri_ps`,
+        // has a name of its own on disk.)
+        let ps_bytes: &[u8] = tri_ps.as_ref().map_or_else(|| dxil(1), |p| &p.dxil[..]);
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), ps_bytes, &gs[..]], &state),
+            None => super::blobs::name("graphics", &root_blob, &[dxil(0), ps_bytes], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1048,16 +1103,19 @@ impl HostPipeline {
                 },
             )
         };
+        let making = note_creating(&shaders);
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
+        // Only the rectangle stage is tried again without: the barycentrics
+        // stage (`tri_gs`, made only where there is no rectangle stage) stays.
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
-                if !with_gs {
+                if !with_gs && rect_gs.is_some() {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs).or(tri_gs.as_ref())))
             },
             super::blobs::passed_over,
             || {
@@ -1081,6 +1139,7 @@ impl HostPipeline {
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
+        note_made(making, &shaders);
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::trace!(
             ?shaders,
@@ -1633,4 +1692,41 @@ mod quad_mask_tests {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
     }
+}
+
+/// Before the driver compiles a pipeline: the crash handler names it if the compiler crashes
+/// ("the faulting thread was making: [...]", `larp_core::task`), and `LARP_LOG_CREATING=1`
+/// logs it at info (`tools/intel/find-crashers.py` reads both). The note lasts as long as
+/// the [`Making`] returned: every way out of the creation, a refusal too, clears it, so a
+/// later crash on the thread is never put on this pipeline.
+#[must_use]
+fn note_creating(shaders: &impl std::fmt::Debug) -> Making {
+    larp_core::task::set(format!("{shaders:?}"));
+    if log_creating() {
+        tracing::info!(?shaders, "host pipeline: creating");
+    }
+    Making
+}
+
+/// The crash handler's note of the pipeline being made ([`note_creating`]); cleared when dropped.
+struct Making;
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        larp_core::task::set(String::new());
+    }
+}
+
+/// After the driver made it: the note is cleared, and `LARP_LOG_CREATING=1` logs it.
+fn note_made(making: Making, shaders: &impl std::fmt::Debug) {
+    drop(making);
+    if log_creating() {
+        tracing::info!(?shaders, "host pipeline: made");
+    }
+}
+
+/// `LARP_LOG_CREATING=1`: each pipeline's "creating" and "made" lines at info, not only trace.
+fn log_creating() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_LOG_CREATING").is_some_and(|v| v == "1"))
 }

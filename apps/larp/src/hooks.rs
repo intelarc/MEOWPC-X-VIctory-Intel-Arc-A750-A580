@@ -632,6 +632,176 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The weather fix "Classic" (`larp_game::hooks::WeatherClassic`), when asked
+/// for (menu: Game fixes > Weather, `weather = classic` in `settings.ini`, or
+/// `LARP_WEATHER=classic`; `larp_hle::titlefix`, set by `settings::load`
+/// before this runs): the weather walks every weather type on the game clock
+/// instead of staying on the stuck cycle's sunny day. What it did is kept for
+/// the menu's status line.
+pub fn weather(blake3_hex: &str, base: usize) {
+    if larp_hle::titlefix::weather_classic() {
+        larp_hle::titlefix::record_weather(weather_classic(blake3_hex, base));
+    }
+}
+
+/// Puts the weather fix in; whether it did. All six sites are compared before
+/// any is written, and a site that cannot be written puts the ones before it
+/// back, so the title runs either wholly patched or as it was.
+fn weather_classic(blake3_hex: &str, base: usize) -> bool {
+    let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather_classic.as_ref()) else {
+        tracing::warn!("hook: none for this build (weather fix Classic): the weather is the game's");
+        return false;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; every site is within it. Read only.
+    let differs = w
+        .sites
+        .iter()
+        .find(|s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) } != s.old);
+    if let Some(s) = differs {
+        tracing::warn!(
+            "hook: weather fix Classic not applied: title+{:#x} is not the code it rewrites; the weather is the game's",
+            s.rva
+        );
+        return false;
+    }
+    for (i, s) in w.sites.iter().enumerate() {
+        // SAFETY: whole instructions of the same length, compared above; no
+        // title code runs yet.
+        if let Err(e) = unsafe { larp_loader::patch(base + s.rva, s.old, s.new) } {
+            for done in &w.sites[..i] {
+                // SAFETY: as above: puts back the bytes this loop wrote.
+                let _ = unsafe { larp_loader::patch(base + done.rva, done.new, done.old) };
+            }
+            tracing::warn!("hook: weather fix Classic not applied: title+{:#x}: {e}; the weather is the game's", s.rva);
+            return false;
+        }
+    }
+    tracing::info!(
+        "hook: weather fix Classic: the weather walks every weather type on the game clock (rain, storms, fog); \
+         seasons and story chapters are not followed (menu: Game fixes > Weather)"
+    );
+    true
+}
+
+/// The aim and fast-movement vignette skipped (`larp_game::hooks::AimVignette`),
+/// when asked for (menu: Game fixes > No aim vignette, `no_aim_vignette = on`,
+/// or `LARP_NO_AIM_VIGNETTE=1`; `larp_hle::titlefix`). What it did is kept for
+/// the menu's status line.
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    if larp_hle::titlefix::no_aim_vignette() {
+        larp_hle::titlefix::record_vignette(no_aim_vignette(blake3_hex, base));
+    }
+}
+
+/// Puts the vignette removal in; whether it did. Both jumps are compared
+/// before either is written; the first is put back if the second cannot be.
+fn no_aim_vignette(blake3_hex: &str, base: usize) -> bool {
+    let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim vignette): the vignette stays");
+        return false;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    // Read only.
+    let differs = [v.aiming, v.fast]
+        .into_iter()
+        .find(|s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) } != s.old);
+    if let Some(s) = differs {
+        tracing::warn!("hook: aim vignette not removed: title+{:#x} is not the code it rewrites", s.rva);
+        return false;
+    }
+    // SAFETY: whole instructions of the same length, compared above; no title
+    // code runs yet.
+    let result = unsafe { larp_loader::patch(base + v.aiming.rva, v.aiming.old, v.aiming.new) }.and_then(|()| {
+        unsafe { larp_loader::patch(base + v.fast.rva, v.fast.old, v.fast.new) }.inspect_err(|_| {
+            // SAFETY: as above: puts back the jump just written.
+            let _ = unsafe { larp_loader::patch(base + v.aiming.rva, v.aiming.new, v.aiming.old) };
+        })
+    });
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                "hook: aim and fast-movement vignette removed (the spot meter's aiming and fast blocks are skipped; menu: Game fixes > No aim vignette)"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("hook: aim vignette not removed: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod title_fix_tests {
+    use super::RETAIL_BUILD;
+
+    #[test]
+    fn each_rewrite_is_as_long_as_what_it_replaces() {
+        let h = larp_game::hooks::hooks(RETAIL_BUILD).expect("retail hooks");
+        let w = h.weather_classic.expect("weather sites");
+        let v = h.aim_vignette.expect("vignette sites");
+        for s in w.sites.iter().chain([&v.aiming, &v.fast]) {
+            assert_eq!(s.old.len(), s.new.len(), "title+{:#x}", s.rva);
+        }
+        // The vignette rewrites are one jne -> jmp each, nothing else.
+        for s in [v.aiming, v.fast] {
+            let changed: Vec<usize> = (0..s.old.len()).filter(|&i| s.old[i] != s.new[i]).collect();
+            assert_eq!(changed, [s.old.len() - 2], "title+{:#x}", s.rva);
+            assert_eq!(
+                (s.old[s.old.len() - 2], s.new[s.new.len() - 2]),
+                (0x75, 0xEB)
+            );
+        }
+    }
+
+    #[test]
+    fn no_two_sites_overlap() {
+        let h = larp_game::hooks::hooks(RETAIL_BUILD).expect("retail hooks");
+        let v = h.aim_vignette.expect("vignette sites");
+        let mut spans: Vec<(usize, usize)> = h
+            .weather_classic
+            .expect("weather sites")
+            .sites
+            .iter()
+            .chain([&v.aiming, &v.fast])
+            .map(|s| (s.rva, s.rva + s.old.len()))
+            .collect();
+        spans.sort_unstable();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "{spans:x?}");
+    }
+
+    /// The rewritten code's rip-relative operands reach the weather globals:
+    /// the type count (`+0xAB46530`), the types (`+0xAB46528`) and the state's
+    /// entry (`+0xAB46550`).
+    #[test]
+    fn the_rip_relative_operands_reach_the_weather_globals() {
+        let sites = larp_game::hooks::hooks(RETAIL_BUILD)
+            .expect("retail hooks")
+            .weather_classic
+            .expect("weather sites")
+            .sites;
+        let rel = |site: usize, at: usize, next: usize| {
+            let d = i32::from_le_bytes(sites[site].new[at..at + 4].try_into().unwrap());
+            (sites[site].rva + next) as i64 + i64::from(d)
+        };
+        assert_eq!(rel(0, 10, 14), 0xAB4_6530);
+        assert_eq!(rel(2, 6, 10), 0xAB4_6530);
+        assert_eq!(rel(2, 0x30, 0x34), 0xAB4_6528);
+        assert_eq!(rel(3, 2, 6), 0xAB4_6550);
+    }
+
+    #[test]
+    fn the_previous_entry_is_the_last_tick_s() {
+        for n in [5u32, 100, 181] {
+            for t in 1..2000u32 {
+                let entry = t * 67 % n;
+                assert_eq!((entry + 67 * n - 67) % n, (t - 1) * 67 % n);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::RETAIL_BUILD;
@@ -2372,90 +2542,31 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
-/// The title's camera selector as it was, the accessor of the object that
-/// holds the view mode, and the mode's offset in it
-/// (`larp_game::hooks::FirstPerson`).
-static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
-
-/// At the entry of the title's camera selector, on its camera thread: the
-/// view mode is held at first person or given back
-/// (`larp_hle::firstperson`).
-extern "C" fn first_person_selecting() {
-    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
-    // as the title calls it.
-    let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
-    if state != 0 {
-        // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { larp_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
-    }
-}
-
-/// In place of the camera selector, whose arguments are not known: the
-/// flags and every register a caller may pass something in are kept over
-/// [`first_person_selecting`] (called with its shadow space, the stack on
-/// 16 bytes), then the selector as it was runs with them.
-#[unsafe(naked)]
-extern "C" fn first_person_select() {
-    core::arch::naked_asm!(
-        "pushfq",
-        "push rax",
-        "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "push r10",
-        "push r11",
-        "sub rsp, 0x88",
-        "movups [rsp + 0x20], xmm0",
-        "movups [rsp + 0x30], xmm1",
-        "movups [rsp + 0x40], xmm2",
-        "movups [rsp + 0x50], xmm3",
-        "movups [rsp + 0x60], xmm4",
-        "movups [rsp + 0x70], xmm5",
-        "call {selecting}",
-        "movups xmm0, [rsp + 0x20]",
-        "movups xmm1, [rsp + 0x30]",
-        "movups xmm2, [rsp + 0x40]",
-        "movups xmm3, [rsp + 0x50]",
-        "movups xmm4, [rsp + 0x60]",
-        "movups xmm5, [rsp + 0x70]",
-        "add rsp, 0x88",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rdx",
-        "pop rcx",
-        "pop rax",
-        "popfq",
-        "jmp qword ptr [rip + {original}]",
-        selecting = sym first_person_selecting,
-        original = sym FIRST_PERSON_SELECT,
-    )
-}
-
-/// Detours the title's camera selector in the image at `base`, if it is a
-/// build we have it for: the `first_person` option (the settings file, the
-/// menu's row, F7) then switches the title's first-person view. Call
-/// before the title runs.
+/// Installs the title's native view-state update hooks in the image at `base`,
+/// if it is a build we have them for: the `first_person` option (the settings
+/// file, the menu's row, F7) and the title's native 1P/3P prompt then drive
+/// the title's own first-person view transitions. Call before the title runs.
 pub fn first_person(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.first_person.as_ref()) else {
-        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
         return;
     };
-    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
-    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
-    let f = &p.select;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
-    // code runs yet; the hook keeps the selector's registers and stack.
-    match unsafe {
-        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
-    } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
-        Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    // threads run yet.
+    unsafe {
+        larp_hle::firstperson::install_view_state(base, p);
     }
+    // SAFETY: mapped image before title threads start.
+    unsafe {
+        larp_hle::firstperson::install_fov(
+            base,
+            p.finalize.rva,
+            p.finalize.entry,
+            p.vfov_at,
+            p.fov_mult_at,
+            p.zoom_x_at,
+        )
+    };
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

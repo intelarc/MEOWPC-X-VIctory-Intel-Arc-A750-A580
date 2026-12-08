@@ -338,6 +338,47 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
+/// The weather fix "Classic" (`LARP_WEATHER=classic`, `apps/larp` `hooks.rs`
+/// `weather`): the game's active weather cycle never changes, so the same
+/// sunny weather comes back day after day. The fix does not repair the
+/// cycle: the weather walks every weather type on the game clock instead, so
+/// rain, storms and fog come back; seasons and story chapters are no longer
+/// followed. From ZiZc3's VI-Patch for the PS5 build
+/// (github.com/ZiZc3/VI-Patch), as CNF-Larp found it again in the Xbox build
+/// (`apps/larp/src/weather.rs`) and Darner ported it (`darner-loader`
+/// `weather.rs`, 1dd852f7, GPL-3.0-or-later; ported here 2026-12-07).
+///
+/// The weather manager's globals: `+0xAB46528` the weather types (80 bytes
+/// each), `+0xAB46530` their count (u16), `+0xAB46538` the cycle sets,
+/// `+0xAB46548` the state {set, cycle, entry}. `+0x15812E0` turns the game
+/// clock `t` into the state's entry, `t % entries`, then `+0x15813A0` blends
+/// the current entry's type with the previous one's (`+0x2370F00`);
+/// `+0x5EAB520`, `+0x2371ED0` and `+0x2371F30` read the type of the state's
+/// entry. Rewritten, with `n` the type count (read from the title, at most
+/// 181, VI-Patch's count): the entry is `t * 67 % n` and is the type itself,
+/// and the previous type is `(entry - 67) mod n`, the entry of `t - 1`.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherClassic {
+    /// The six same-length rewrites, all compared before any is written.
+    pub sites: [Load; 6],
+}
+
+/// The aim and fast-movement vignette taken off (`LARP_NO_AIM_VIGNETTE=1`,
+/// `apps/larp` `hooks.rs` `aim_vignette`). `+0x496970` applies the exposure
+/// spot meter's modifiers by the camera's state: `SPOTMETER_aiming` when
+/// aiming and `SPOTMETER_fast` (or `_vignettefix`) when moving fast; both
+/// bring a black vignette and move the spot the exposure is metered on. The
+/// `jne` ahead of each block becomes `jmp`, so both are skipped. From ZiZc3's
+/// VI-Patch, ported through VIda (`victory-loader` `vi_patch`) and Darner
+/// (`darner-loader` `vi_patch.rs`, GPL-3.0-or-later; ported here 2026-12-07).
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    /// `cmp byte [aiming], 1; jne` (`+0x496AAF`).
+    pub aiming: Load,
+    /// `test al, 40h; sete cl; or cl, bl; test cl, 1; jne` (`+0x496B47`).
+    pub fast: Load,
+}
+
 /// The title's 16-bit range allocator, whose two defects are issue #395's:
 /// the slot ensure reads a slot's two sizes outside the allocator's lock and
 /// only then runs helpers that each lock around themselves, so two workers
@@ -1256,6 +1297,10 @@ pub struct Hooks {
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
+    /// The weather fix "Classic", applied only with `LARP_WEATHER=classic`.
+    pub weather_classic: Option<WeatherClassic>,
+    /// The aim/fast vignette skipped, only with `LARP_NO_AIM_VIGNETTE=1`.
+    pub aim_vignette: Option<AimVignette>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1711,6 +1756,88 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_a: 0x908_F030,
         head_b: 0x908_F032,
     }),
+    weather_classic: Some(WeatherClassic {
+        sites: [
+            // The clock's entry: t * 67 % n, n the type count clamped to 181.
+            Load {
+                rva: 0x158_1320,
+                old: &[
+                    0x48, 0x8B, 0x15, 0x11, 0x52, 0x5C, 0x09, 0x48, 0x8D, 0x0C, 0x49, 0x44, 0x8B,
+                    0x47, 0x04, 0x48, 0x8B, 0x4C, 0xCA, 0x08, 0x4B, 0x8D, 0x14, 0x80, 0x0F, 0xB7,
+                    0x4C, 0xD1, 0x10,
+                ],
+                new: &[
+                    0x44, 0x8B, 0x47, 0x04, 0x6B, 0xC0, 0x43, 0x0F, 0xB7, 0x0D, 0x02, 0x52, 0x5C,
+                    0x09, 0x81, 0xF9, 0xB5, 0x00, 0x00, 0x00, 0x76, 0x05, 0xB9, 0xB5, 0x00, 0x00,
+                    0x00, 0x66, 0x90,
+                ],
+            },
+            // The entry is the type: no lookup through the cycle.
+            Load {
+                rva: 0x158_13DD,
+                old: &[0x48, 0x8B, 0x44, 0xD0, 0x08, 0x42, 0x8B, 0x04, 0x80],
+                new: &[0x44, 0x89, 0xC0, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+            // The previous entry's type: (entry - 67) mod n.
+            Load {
+                rva: 0x237_0F00,
+                old: &[
+                    0x8B, 0x11, 0x48, 0x8B, 0x05, 0x2F, 0x56, 0x7D, 0x08, 0x44, 0x8B, 0x41, 0x04,
+                    0x48, 0x8D, 0x14, 0x52, 0x4F, 0x8D, 0x04, 0x80, 0x48, 0x8B, 0x54, 0xD0, 0x08,
+                    0x8B, 0x41, 0x08, 0x4E, 0x8B, 0x4C, 0xC2, 0x08, 0x42, 0x0F, 0xB7, 0x4C, 0xC2,
+                    0x10, 0xFF, 0xC8, 0x31, 0xD2, 0xF7, 0xF1, 0x41, 0x8B, 0x04, 0x91, 0x48, 0x8D,
+                    0x04, 0x80, 0x48, 0xC1, 0xE0, 0x04, 0x48, 0x03, 0x05, 0xE7, 0x55, 0x7D, 0x08,
+                    0xC3,
+                ],
+                new: &[
+                    0x8B, 0x41, 0x08, 0x0F, 0xB7, 0x0D, 0x26, 0x56, 0x7D, 0x08, 0x81, 0xF9, 0xB5,
+                    0x00, 0x00, 0x00, 0x76, 0x05, 0xB9, 0xB5, 0x00, 0x00, 0x00, 0x6B, 0xD1, 0x43,
+                    0x01, 0xD0, 0x83, 0xE8, 0x43, 0x31, 0xD2, 0xF7, 0xF1, 0x89, 0xD0, 0x48, 0x8D,
+                    0x04, 0x80, 0x48, 0xC1, 0xE0, 0x04, 0x48, 0x03, 0x05, 0xF4, 0x55, 0x7D, 0x08,
+                    0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+                    0xCC,
+                ],
+            },
+            // The three readers of the state's type take the entry itself.
+            Load {
+                rva: 0x5EA_B53A,
+                old: &[
+                    0x44, 0x8B, 0x05, 0x0F, 0xB0, 0xC9, 0x04, 0x48, 0x8B, 0x44, 0xD0, 0x08, 0x42,
+                    0x8B, 0x04, 0x80,
+                ],
+                new: &[
+                    0x8B, 0x05, 0x10, 0xB0, 0xC9, 0x04, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00,
+                    0x00, 0x00, 0x00,
+                ],
+            },
+            Load {
+                rva: 0x237_1EEC,
+                old: &[0x48, 0x8B, 0x44, 0xD0, 0x08, 0x8B, 0x04, 0x88],
+                new: &[0x89, 0xC8, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+            Load {
+                rva: 0x237_1F50,
+                old: &[0x48, 0x8B, 0x44, 0xD0, 0x08, 0x8B, 0x0C, 0x88],
+                new: &[0x89, 0xC9, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+        ],
+    }),
+    aim_vignette: Some(AimVignette {
+        aiming: Load {
+            rva: 0x49_6AAF,
+            old: &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0x75, 0x27],
+            new: &[0x80, 0x3D, 0xF6, 0x0F, 0x70, 0x07, 0x01, 0xEB, 0x27],
+        },
+        fast: Load {
+            rva: 0x49_6B47,
+            old: &[
+                0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0x75, 0x43,
+            ],
+            new: &[
+                0xA8, 0x40, 0x0F, 0x94, 0xC1, 0x08, 0xD9, 0xF6, 0xC1, 0x01, 0xEB, 0x43,
+            ],
+        },
+    }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
             rva: 0x7E_93F0,
@@ -2026,45 +2153,138 @@ const HOOKS: &[Hooks] = &[Hooks {
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        // Call to `title+0x20B9640` inside `view_state::Update`, immediately before the native 1P toggle block.
+        view_state_pre_toggle_call: 0x422_42BA,
+        view_state_pre_toggle_target: 0x20B_9640,
+        // Call to `title+0x417E80` inside `view_state::Update` that registers the camera-cycle prompt (`0xb36375c2`).
+        register_prompt_call: 0x422_426F,
+        register_prompt_target: 0x41_7E80,
+        // `mov eax, 0x198` refusal in `CanActivate()` of the native 1P/3P prompt (`0x5596a781`).
+        native_prompt_allow_patch: 0x36C_A407,
+        // Call to `title+0xB2CB00` inside `camAnimPostFXBehavior::Update` (`title+0x4238A40`).
+        cam_postfx_start_call: 0x423_8A7D,
+        cam_postfx_start_target: 0xB2_CB00,
+        prompt_mgr: 0xA9B_3E18,
+        prompt_fired: 0x14_C9A0,
+        dominant_director: 0x98C_14E8,
+        gameplay_director: 0x99F_ECE8,
+        set_view_mode: 0x571_1080,
+        get_pref_dist: 0x6D_E5D0,
+        apply_dist_mode: 0x571_0FC0,
+        update_presets: 0x422_4500,
+        view_state_layout: ViewStateLayout {
+            suppress_owner_at: 0x30,
+            suppress_flag_ptr_at: 0x38,
+            mode_at: 0x98,
+            override_target_at: 0xA8,
+            suppress_frame_at: 0xD3,
+            suspended_fp_at: 0xD4,
+            override_active_at: 0xD6,
+            pref_tp_at: 0xD8,
+            ped_forbids_fp_at: 0xDE,
+            user_toggled_at: 0xDF,
+            use_pref_dist_at: 0xE8,
+            director_override_at: 0xE9,
+        },
+        view_context: 0xD4_7B40,
+        // push rsi; push rbx; sub rsp, 0x98.
+        finalize: Function { rva: 0x420_C260, entry: &[0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00], rip_relative: &[] },
+        vfov_at: 0x70,
+        fov_mult_at: 0x4464,
+        zoom_x_at: 0x1B20,
     }),
 }];
 
-/// The title's first-person view, which no control of its reaches
-/// (`larp_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+/// Byte offsets of fields inside the title's view-state object.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewStateLayout {
+    /// Non-null owner pointer guarding `suppress_flag_ptr_at`.
+    pub suppress_owner_at: usize,
+    /// Pointer to an external byte that suppresses first-person view when non-zero.
+    pub suppress_flag_ptr_at: usize,
+    /// Active view mode (`0` third person, `2` first person).
+    pub mode_at: usize,
+    /// Persistent override target view mode (`-1` none, `0` third person, `2` first person).
+    pub override_target_at: usize,
+    /// Per-frame first-person suppress byte cleared during view-state update.
+    pub suppress_frame_at: usize,
+    /// Non-zero when first-person view was dropped to third person and will auto-restore.
+    pub suspended_fp_at: usize,
+    /// Non-zero while a temporary view-mode override is active this frame.
+    pub override_active_at: usize,
+    /// Preferred third-person byte (`0` first-person preferred, `1` third-person preferred).
+    pub pref_tp_at: usize,
+    /// Non-zero when the current ped or vehicle state forbids first-person view.
+    pub ped_forbids_fp_at: usize,
+    /// Non-zero when the user toggled view mode on the current frame.
+    pub user_toggled_at: usize,
+    /// Non-zero when exiting first-person view restores the per-context third-person distance.
+    pub use_pref_dist_at: usize,
+    /// Non-zero while a special camera director overrides view-mode preference updates.
+    pub director_override_at: usize,
+}
+
+/// The title's first-person view (`larp_hle::firstperson`), driven through the
+/// title's native `view_state::Update` transition path (`title+0x42240E0`)
+/// instead of overwriting `view_mode` every frame from the camera selector.
+/// Earlier failed approaches on this build: forcing the camera hash at the
+/// camera switch (`title+0x1DBBD50`) or holding the director's `+0xBEB..+0xBEE`
+/// first-person/phone flags (`+0xBEB` 1P-allowed, `+0xBEC` 1P-active) leaves
+/// the camera at the hips, and `camFirstPersonOrFreeCam` (`title+0x3236360`)
+/// ships no metadata.
 ///
-/// Its field of view stays the title's (issue #490): the hook holds a view
-/// mode and reaches nothing of the camera picked. The one field of view
-/// the layer knows is the drawn frame's in [`Viewports`] (`perspective`),
-/// a copy the title has made by then: nothing is known to make a
-/// projection from it, and a value there other than the upscaler
-/// dispatch's has frame generation leave the frame out
-/// (`larp_gpu::dlssfg` `View::of`). Not found yet: where the picked camera,
-/// or its metadata, holds the field of view its frame is made from, on the
-/// camera thread; and whether on foot and at the wheel it is the same
-/// field (`larp_hle::vehicle` `seat` tells the two apart, while one of its
-/// own options is on). Written there, the record and the dispatch follow
-/// by the title's own path.
+/// Its field of view (issue #490) is written at `cam + vfov_at` inside the
+/// first-person modular camera's finalize routine (`finalize`, on the title's
+/// camera thread), before the title builds projection matrices or dispatches
+/// upscalers and frame generation.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
+    /// RVA of the `call` inside `view_state::Update` immediately preceding the native 1P toggle block.
+    pub view_state_pre_toggle_call: usize,
+    /// RVA of the callee targeted by `view_state_pre_toggle_call` (`rcx` is `view_state *this`).
+    pub view_state_pre_toggle_target: usize,
+    /// RVA of the `call` inside `view_state::Update` that registers the camera prompt via `register_prompt_target`.
+    pub register_prompt_call: usize,
+    /// RVA of the prompt registration helper `RegisterPrompt(mgr, hash, ctx)` (`title+0x417E80`).
+    pub register_prompt_target: usize,
+    /// RVA of `mov eax, 0x198` inside the native 1P prompt's `CanActivate()`, patched to `mov eax, 1`.
+    pub native_prompt_allow_patch: usize,
+    /// RVA of the `call` inside `camAnimPostFXBehavior::Update` that queues camera transition PostFX.
+    pub cam_postfx_start_call: usize,
+    /// RVA of `AnimPostFX::Start(hash, layer, ...)` (`title+0xB2CB00`), no-op when `hash == 0`.
+    pub cam_postfx_start_target: usize,
+    /// RVA of the prompt manager global (`title+0xA9B3E18`; fired count at `+0xE94`, list at `+0xE98`).
+    pub prompt_mgr: usize,
+    /// RVA of `PromptFired(count, list, hash) -> u8` (`title+0x14C9A0`).
+    pub prompt_fired: usize,
+    /// RVA of the `camInterface::ms_DominantRenderedDirector` pointer global.
+    pub dominant_director: usize,
+    /// RVA of the `camInterface::ms_GameplayDirector` pointer global.
+    pub gameplay_director: usize,
+    /// `SetViewMode(view_state *this, u32 mode)` helper (`0` third person, `2` first person).
+    pub set_view_mode: usize,
+    /// `GetPreferredDistance(view_state *this) -> u32` helper for restoring third-person distance.
+    pub get_pref_dist: usize,
+    /// `ApplyDistanceMode(view_state *this, u32 dist, u32 fallback_ac)` helper.
+    pub apply_dist_mode: usize,
+    /// `UpdatePresets(view_state *this)` helper that refreshes view-mode preset slots.
+    pub update_presets: usize,
+    pub view_state_layout: ViewStateLayout,
+    /// `view_context() -> u32` (no arguments; the player's ped): the index
+    /// `GetPreferredDistance` keeps a third-person distance for, at
+    /// `view_state + 0xBC + 4 * index`. 0 on foot (no vehicle at ped
+    /// `+0xC8`); in a vehicle, by its class byte `+0xFA`: 9-11 give 3, 7-8
+    /// give 2, 5-6 give 4, 1 gives 4, any other 1.
+    pub view_context: usize,
+    /// Finalize routine for the first-person modular camera (`rcx` is the
+    /// camera object). Writes vertical FOV in degrees to `rcx + vfov_at`.
+    pub finalize: Function,
+    /// Byte offset of the vertical FOV `f32` (in degrees) on the camera object.
+    pub vfov_at: usize,
+    /// Byte offset of the camera's FOV multiplier `f32` (`~1.0` when unzoomed hipfire).
+    pub fov_mult_at: usize,
+    /// Byte offset of the horizontal zoom look scale `f32` (`~1.0` when unzoomed).
+    pub zoom_x_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

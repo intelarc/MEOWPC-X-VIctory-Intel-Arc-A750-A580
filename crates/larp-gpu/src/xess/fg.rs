@@ -616,7 +616,7 @@ pub(crate) fn before_present(copy: &HostList) {
     }
     let want_fg = selected();
     let count_asked = if want_fg { crate::dlssfg::asked_count() } else { 0 };
-    let fresh = if want_fg && count_asked != 0 { crate::dlssfg::for_streamline() } else { None };
+    let fresh = if want_fg && count_asked != 0 { crate::dlssfg::for_streamline(true) } else { None };
     if let Some(inputs) = &fresh
         && !s.mismatch
         && let Some(made) = s.live.as_ref().map(|l| l.flags)
@@ -759,7 +759,7 @@ fn tag(
         aspect,
         jitter = ?jitter,
         mvec_scale = ?[constants.motion_vector_scale_x, constants.motion_vector_scale_y],
-        camera = inputs.camera,
+        camera = false,
         "XeSS-FG: first frame tagged"
     );
     Ok(())

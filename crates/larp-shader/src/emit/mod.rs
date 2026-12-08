@@ -111,6 +111,7 @@ pub mod host;
 mod lower;
 mod made;
 mod own_bits;
+mod bary;
 mod rect;
 mod sampler;
 mod shader;
@@ -128,6 +129,17 @@ pub use lower::{
     intel_barrier_group_on, intel_size_uniform_on, nan_guard_on, set_host_barycentrics,
     set_host_doubles, set_host_intel, set_host_max_wave, set_host_min_wave, wave_unpin_on,
 };
+pub use lower::{BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW, set_bary_approx, set_bary_emulate, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle};
+pub use bary::{bary_gs, gives_triangle, wants_triangle};
+/// (Victory-Arc-4-All) The host-barycentrics settings, for a cache key: bit 0 no host
+/// barycentrics, bit 2 stand-ins, bit 3 computed. 0 on a host with barycentrics, where
+/// the settings change nothing, so its cache key is the one it always had.
+pub fn bary_settings() -> u8 {
+    if lower::host_barycentrics() {
+        return 0;
+    }
+    1 | u8::from(lower::bary_approx()) << 2 | u8::from(lower::bary_emulate()) << 3
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,

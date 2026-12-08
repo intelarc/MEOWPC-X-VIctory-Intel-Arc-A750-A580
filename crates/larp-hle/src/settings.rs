@@ -295,9 +295,48 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FirstPersonFov => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("title")
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed == "0"
+            {
+                Some(0.0)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
+            }
+        }
+        Target::FirstPersonVehicleFov => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("same")
+                || trimmed.eq_ignore_ascii_case("follow")
+            {
+                Some(-1.0)
+            } else if trimmed.eq_ignore_ascii_case("title")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed == "0"
+            {
+                Some(0.0)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
+            }
+        }
+        Target::NvapiCvv | Target::NoAimVignette => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::Weather => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "game" | "off" | "0" => Some(0.0),
+            "classic" => Some(1.0),
             _ => None,
         },
         Target::Language => {
@@ -343,9 +382,18 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Weather => crate::titlefix::set_weather(value == Some(1.0)),
+        Target::NoAimVignette => crate::titlefix::set_no_aim_vignette(value == Some(1.0)),
+        Target::FirstPersonFov => crate::firstperson::set_fov(value.filter(|v| *v >= 70.0).map(|v| v as f32)),
+        Target::FirstPersonVehicleFov => crate::firstperson::set_vehicle_fov(match value {
+            None => crate::firstperson::VehicleFov::Follow,
+            Some(v) if v < 0.0 => crate::firstperson::VehicleFov::Follow,
+            Some(v) if v < 70.0 => crate::firstperson::VehicleFov::Title,
+            Some(v) => crate::firstperson::VehicleFov::Fixed(v as f32),
+        }),
         Target::Language => {
-            const LANG_TAGS: [&str; 10] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
+            const LANG_TAGS: [&str; 11] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -396,7 +444,14 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Weather => crate::titlefix::weather_status(),
+        Target::NoAimVignette => crate::titlefix::vignette_status(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::FirstPersonFov
+        | Target::FirstPersonVehicleFov
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -407,9 +462,23 @@ fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
 }
 
+/// A settings file's text, decoded as `controls.ini` is
+/// (`mouse::decode_controls`): UTF-16 by its byte order mark, else UTF-8
+/// with any byte that is not (a code page's accented letter in a comment)
+/// replaced, and without a leading byte order mark. Read as strict UTF-8,
+/// such a file was refused whole: none of its values was used, and the
+/// menu's next change wrote it anew from what it had, nothing.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path)?);
+    Ok(match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    })
+}
+
 /// The menu's own file as key and value.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
-    let text = std::fs::read_to_string(menu_path(settings)).unwrap_or_default();
+    let text = read_text(&menu_path(settings)).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
             let (k, v) = l.split_once('=')?;
@@ -432,8 +501,18 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines
 /// settings file at `settings`, as written (its last line); none without
 /// the file or the key.
 pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(settings).ok()?;
-    layer_value_in(&text, key)
+    let text = read_text(settings).ok()?;
+    // A value with a replaced byte (a folder named in a code page) names
+    // no folder that is there: as if the key were not written.
+    let value = layer_value_in(&text, key)?;
+    if value.contains('\u{FFFD}') {
+        tracing::warn!(
+            "settings: {} `{key}` has a byte that is not text in UTF-8 or UTF-16, so it is not used",
+            settings.display()
+        );
+        return None;
+    }
+    Some(value)
 }
 
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
@@ -449,7 +528,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in};
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -462,6 +541,44 @@ mod layer_tests {
         let text = "pipeline_cache_dir = D:\\a\npipeline_cache_dir = default\n";
         assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some("default"));
         assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
+    }
+
+    /// A settings file saved as UTF-16 (PowerShell 5's `>` and `Out-File`,
+    /// Notepad's "Unicode") or with one code-page byte (an accented comment
+    /// saved as ANSI) is read, as `controls.ini` is; a value with a byte
+    /// that is not UTF-8 is taken as not written.
+    #[test]
+    fn a_settings_file_that_is_not_utf8_is_read() {
+        let dir = std::env::temp_dir().join(format!("larp-settings-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        let utf16 = |text: &str| {
+            let mut bytes = vec![0xFF, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes
+        };
+
+        let text = "keep_graphics_pipelines = 0\r\npipeline_cache_dir = D:\\cache\r\n";
+        std::fs::write(&settings, utf16(text)).unwrap();
+        let from_utf16 = (
+            layer_value(&settings, "keep_graphics_pipelines"),
+            layer_value(&settings, "pipeline_cache_dir"),
+        );
+
+        std::fs::write(&settings, b"; r\xE9glages\npipeline_cache_dir = D:\\cache\n").unwrap();
+        let beside_a_code_page_comment = layer_value(&settings, "pipeline_cache_dir");
+
+        std::fs::write(&settings, b"pipeline_cache_dir = D:\\cach\xE9\n").unwrap();
+        let a_code_page_path = layer_value(&settings, "pipeline_cache_dir");
+
+        std::fs::write(dir.join("menu_style.ini"), utf16("console = series-s\n")).unwrap();
+        let menu = menu_value(&settings, "console");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_utf16, (Some("0".to_owned()), Some(r"D:\cache".to_owned())));
+        assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
+        assert_eq!(a_code_page_path, None);
+        assert_eq!(menu.as_deref(), Some("series-s"));
     }
 
     #[test]
@@ -523,7 +640,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -547,6 +664,17 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
+    // Read lossily: a menu change saves the file as UTF-8, and such a byte
+    // stays U+FFFD from then on, so say where it is while it can be fixed.
+    for (i, line) in text.lines().enumerate() {
+        if line.contains('\u{FFFD}') {
+            tracing::warn!(
+                "settings: {} line {}: a byte that is not text in UTF-8 or UTF-16, read as U+FFFD (a change in the menu saves it that way)",
+                path.display(),
+                i + 1
+            );
+        }
+    }
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -651,6 +779,12 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
+    #[cfg(windows)]
+    {
+        larp_gpu::on_presenter_message(Some(
+            crate::modules::gameinput::mouse::handle_window_message,
+        ));
+    }
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
@@ -816,7 +950,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Weather
+            | Target::NoAimVignette
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::FirstPersonVehicleFov
             | Target::Language => None,
         }
     }
@@ -862,7 +1000,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Weather
+            | Target::NoAimVignette
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::FirstPersonVehicleFov
             | Target::Language => {}
         }
     }

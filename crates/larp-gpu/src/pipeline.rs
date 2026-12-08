@@ -420,6 +420,22 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     Ok(native_half(host, programs))
 }
 
+/// (Victory-Arc-4-All) `s`'s translation in a triangle mode
+/// (`larp_shader::emit::with_triangle_mode`: 1 a mesh program that hands its
+/// pixel program the triangle, 2 a pixel program with stand-in barycentrics),
+/// cached apart from its plain one.
+pub(crate) fn translated_with_triangles(s: &Shader, quad_masked: bool, mode: u8) -> Option<larp_shader::emit::HostShader> {
+    larp_shader::emit::with_triangle_mode(mode, || {
+        if quad_masked {
+            crate::shader_cache::host_shader_quad_masked(&s.container)
+        } else {
+            crate::shader_cache::host_shader(&s.container)
+        }
+    })
+    .inspect_err(|error| tracing::warn!(%error, hash = %s.hash, mode, "barycentrics: translation does not translate"))
+    .ok()
+}
+
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;

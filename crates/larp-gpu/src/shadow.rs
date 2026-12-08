@@ -1692,6 +1692,7 @@ pub(crate) fn memory_line() {
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
+    let began = std::time::Instant::now();
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         windows_held(loose.values().map(|s| {
@@ -1712,10 +1713,16 @@ pub(crate) fn memory_line() {
         ),
         None => String::new(),
     };
+    // Timed apart: under Wine the process's counters may come from a walk of
+    // its whole memory map, and this runs once a minute where 1 s hitches
+    // were seen on the B580.
+    let asked = std::time::Instant::now();
+    let private = crate::host::private_resident();
+    let query = asked.elapsed();
     tracing::info!(
         "memory: process {} MB private and resident; {}host copies of title memory {} alive {} MB; placed textures kept \
          {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
-        crate::host::private_resident() >> 20,
+        private >> 20,
         vram,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
@@ -1751,6 +1758,15 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    let took = began.elapsed();
+    if took >= std::time::Duration::from_millis(50) {
+        tracing::warn!(
+            ms = format_args!("{:.1}", took.as_secs_f64() * 1000.0),
+            process_query_ms = format_args!("{:.1}", query.as_secs_f64() * 1000.0),
+            thread = std::thread::current().name().unwrap_or("?"),
+            "memory: the minute's memory line took long on this thread"
+        );
+    }
 }
 
 /// For the memory line: host copies alive and their bytes, of them the

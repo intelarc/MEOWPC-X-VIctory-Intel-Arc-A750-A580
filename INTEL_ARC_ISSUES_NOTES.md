@@ -1,10 +1,13 @@
-# Intel Arc Community Findings & Backlog for `larp-intel-arc`
+# Intel Arc Community Findings & Backlog (Larp On Arc)
 
 Consolidated hardware/driver findings distilled from:
 - **`MRSEEO/VIctory-Intel-Arc`** (open/closed Issues & PRs #1–#25 across Arc A580, A750, A770, B570, B580, Pro B60, Meteor Lake iGPU, Lunar Lake 140V)
 - **`gamingwithhomie/larp`** (Intel Arc Issues #158, #651, #735, #881, #1237 and Wave32/barrier perf PRs #771, #772, #773, #779)
 
 > Only findings still relevant to `larp` (`v1.1.11+`, Enhanced Barriers, `poolheap`, D3D12MA, DXR 1.1) are listed here. Legacy `VIctory`-only issues (old barriers, `host-copy` page faults, `poolheap` water noise, old DirectStorage retry bugs, title watchdog crashes already covered by `LARP_TITLE_WATCHDOG=0`) are omitted.
+
+
+> **Where this stands (8 Dec 2026):** the A580 port (`larp-intel-arc`) is merged into GitGud's `larp-on-arc` as **Larp On Arc**. Items below marked as done in the port are in this build. `larp-intel-arc` below means that port; its history is in [`docs_intel/ARC_A580_PORT_LOG.md`](docs_intel/ARC_A580_PORT_LOG.md). Barycentrics on the A-series now use `LARP_BARY_FALLBACK` (`approx` by default, `exact` computed).
 
 ---
 

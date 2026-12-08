@@ -1602,7 +1602,19 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
 pub fn holding_input() -> bool {
-    HOLD.load(Ordering::Relaxed)
+    !no_input_hold() && HOLD.load(Ordering::Relaxed)
+}
+
+/// `LARP_NO_INPUT_HOLD=1`: the title is not held at its menu, nor at its
+/// world's start ([`wait_until_all_made`]), while pipelines are made. A draw
+/// or dispatch whose pipeline is not made yet asks for it ahead of the queue
+/// and waits for it as it does in play ([`waits_for_all`]: however long, on
+/// a build whose watchdog is fed), so the world can stand still while one is
+/// made. With the hold over, the workers are the steady count, below normal
+/// priority ([`raised_now`]).
+fn no_input_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NO_INPUT_HOLD").is_some_and(|v| v == "1"))
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -1637,6 +1649,14 @@ pub fn wait_until_all_made() {
     }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    if no_input_hold() {
+        tracing::info!(
+            queued = waiting,
+            "pipelines: LARP_NO_INPUT_HOLD=1, the world starts with these still being made (a draw that needs one \
+             waits for it)"
+        );
+        return;
+    }
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
     while WAITING.load(Ordering::Relaxed) > 0 {
@@ -2767,9 +2787,14 @@ mod tests {
     fn hold_priority_switch_parses() {
         assert!(parse_raise_in_hold(Some("normal")));
         assert!(parse_raise_in_hold(Some(" 1 ")));
-        assert_eq!(parse_raise_in_hold(Some("other")), RAISE_IN_HOLD_DEFAULT);
         assert!(!parse_raise_in_hold(Some("Below")));
-        assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+        assert!(!parse_raise_in_hold(Some(" 0 ")));
+        // The default is below normal on every host: `normal` is opt-in only.
+        // Literals, not `RAISE_IN_HOLD_DEFAULT`, so flipping the default fails.
+        assert!(!parse_raise_in_hold(None));
+        assert!(!parse_raise_in_hold(Some("")));
+        assert!(!parse_raise_in_hold(Some("other")));
+        assert!(!raised_now(true, parse_raise_in_hold(None)));
     }
 
     #[test]

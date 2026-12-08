@@ -1,5 +1,7 @@
 # Intel Arc A580 Port Log (`larp-intel-arc`)
 
+> This is the log of the A580 port as it was made. Since 8 Dec 2026 the port is part of **Larp On Arc** (the `larp-on-arc` branch on GitGud); see the README for the current state.
+
 - **Target Hardware:** Intel Arc A580 8 GB (Xe-HPG / ACM-G10, PCI ID `0x8086:0x56A2`, 8 MB L2, 1M shader-visible view heap cap, ReBAR ON)
 - **Target OS & SDK:** Windows 10 x64 (19045) + DirectX 12 Agility SDK 1.620 (`D3D12\D3D12Core.dll`) + DXC 1.9 (`dxcompiler.dll` / `dxil.dll`)
 - **Upstream Base:** `gamingwithhomie/larp` v1.1.11 (`intel-arc` branch)

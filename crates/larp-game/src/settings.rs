@@ -57,6 +57,17 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Horizontal first-person FOV in 16:9-equivalent degrees (`larp_hle::firstperson`), 70 to 120.
+    FirstPersonFov,
+    /// Horizontal first-person vehicle FOV in 16:9-equivalent degrees (`larp_hle::firstperson`),
+    /// following `FirstPersonFov` at default, keeping title FOV at 0, or 70 to 120.
+    FirstPersonVehicleFov,
+    /// The weather fix "Classic" (`larp_hle::titlefix`, applied at load by
+    /// `apps/larp` `hooks.rs` `weather`): 0 the game's weather, 1 classic.
+    Weather,
+    /// The aim and fast-movement vignette removed (`larp_hle::titlefix`,
+    /// applied at load by `apps/larp` `hooks.rs` `aim_vignette`): 0 off, 1 on.
+    NoAimVignette,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -86,6 +97,10 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("title"),
+            Target::FirstPersonVehicleFov => Some("same as 1P FOV"),
+            Target::Weather => Some("game"),
+            Target::NoAimVignette => Some("off"),
         }
     }
 
@@ -106,6 +121,10 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::FirstPersonVehicleFov
+            | Target::Weather
+            | Target::NoAimVignette
             | Target::Language => false,
         }
     }
@@ -264,6 +283,7 @@ pub const SETTINGS: &[Setting] = &[
             c("es", 7.0),
             c("pt-BR", 8.0),
             c("ru", 9.0),
+            c("it", 10.0),
         ],
         when: When::Now,
         env: Some("LARP_LANGUAGE"),
@@ -310,7 +330,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, Intel XeSS (XMX; libxess.dll in xess\\ beside larp.exe or LARP_XESS_PATH), AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or Intel XeSS (libxess.dll in the folder xess beside larp.exe, or LARP_XESS_PATH; the default on Intel cards), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Reset,
@@ -320,7 +340,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -337,7 +357,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS and XeSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -453,11 +473,76 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+        about: "The view from the character's eyes, on foot and driving. F7 and the title's camera prompt switch it too. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Horizontal first-person field of view (16:9 equivalent, 70 to 120 in steps of 5). Preserves ADS zoom ratios proportionally. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_FOV"),
+    },
+    Setting {
+        key: "first_person_vehicle_fov",
+        page: Page::Picture,
+        label: "First-person vehicle FOV",
+        about: "Horizontal first-person field of view inside vehicles (16:9 equivalent, 70 to 120 in steps of 5, or title default). Follows First-person FOV when left at default. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonVehicleFov,
+        choices: &[
+            c("title", 0.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON_VEHICLE_FOV"),
+    },
+    Setting {
+        key: "weather",
+        page: Page::Picture,
+        label: "Weather",
+        about: "classic: the weather no longer stays on the same sunny day; it goes through every weather type (rain, storms, fog) on the game clock, without following seasons or story chapters. game: the game's own. Takes effect on next start. Game build 1.0.2.1 only.",
+        target: Target::Weather,
+        choices: &[c("game", 0.0), c("classic", 1.0)],
+        when: When::Start("the title's code is patched once, while it loads"),
+        env: Some("LARP_WEATHER"),
+    },
+    Setting {
+        key: "no_aim_vignette",
+        page: Page::Picture,
+        label: "No aim vignette",
+        about: "Removes the dark vignette when aiming or moving fast. Takes effect on next start. Game build 1.0.2.1 only.",
+        target: Target::NoAimVignette,
+        choices: SWITCH,
+        when: When::Start("the title's code is patched once, while it loads"),
+        env: Some("LARP_NO_AIM_VIGNETTE"),
     },
     Setting {
         key: "scaling_mode",
