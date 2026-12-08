@@ -632,44 +632,25 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
-/// What `LARP_WEATHER` asks for: `Ok(true)` for `classic`, `Ok(false)` for
-/// unset, `game`, `off` or `0`, and the value itself for anything else.
-fn weather_asked(value: Option<&str>) -> Result<bool, String> {
-    match value
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "game" | "off" | "0" => Ok(false),
-        "classic" => Ok(true),
-        other => Err(other.to_owned()),
+/// The weather fix "Classic" (`larp_game::hooks::WeatherClassic`), when asked
+/// for (menu: Game fixes > Weather, `weather = classic` in `settings.ini`, or
+/// `LARP_WEATHER=classic`; `larp_hle::titlefix`, set by `settings::load`
+/// before this runs): the weather walks every weather type on the game clock
+/// instead of staying on the stuck cycle's sunny day. What it did is kept for
+/// the menu's status line.
+pub fn weather(blake3_hex: &str, base: usize) {
+    if larp_hle::titlefix::weather_classic() {
+        larp_hle::titlefix::record_weather(weather_classic(blake3_hex, base));
     }
 }
 
-/// The weather fix "Classic" (`larp_game::hooks::WeatherClassic`), only with
-/// `LARP_WEATHER=classic`: the weather walks every weather type on the game
-/// clock instead of staying on the stuck cycle's sunny day. All six sites are
-/// compared before any is written, and a site that cannot be written puts
-/// the ones before it back, so the title runs either wholly patched or as it
-/// was.
-pub fn weather(blake3_hex: &str, base: usize) {
-    match weather_asked(std::env::var("LARP_WEATHER").ok().as_deref()) {
-        Ok(false) => return,
-        Ok(true) => {}
-        Err(other) => {
-            tracing::warn!(
-                "LARP_WEATHER={other} unknown (classic, or game for the title's own): the weather is the game's"
-            );
-            return;
-        }
-    }
-    let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather_classic.as_ref())
-    else {
-        tracing::warn!(
-            "hook: none for this build (weather fix Classic): the weather is the game's"
-        );
-        return;
+/// Puts the weather fix in; whether it did. All six sites are compared before
+/// any is written, and a site that cannot be written puts the ones before it
+/// back, so the title runs either wholly patched or as it was.
+fn weather_classic(blake3_hex: &str, base: usize) -> bool {
+    let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather_classic.as_ref()) else {
+        tracing::warn!("hook: none for this build (weather fix Classic): the weather is the game's");
+        return false;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; every site is within it. Read only.
@@ -682,7 +663,7 @@ pub fn weather(blake3_hex: &str, base: usize) {
             "hook: weather fix Classic not applied: title+{:#x} is not the code it rewrites; the weather is the game's",
             s.rva
         );
-        return;
+        return false;
     }
     for (i, s) in w.sites.iter().enumerate() {
         // SAFETY: whole instructions of the same length, compared above; no
@@ -692,29 +673,33 @@ pub fn weather(blake3_hex: &str, base: usize) {
                 // SAFETY: as above: puts back the bytes this loop wrote.
                 let _ = unsafe { larp_loader::patch(base + done.rva, done.new, done.old) };
             }
-            tracing::warn!(
-                "hook: weather fix Classic not applied: title+{:#x}: {e}; the weather is the game's",
-                s.rva
-            );
-            return;
+            tracing::warn!("hook: weather fix Classic not applied: title+{:#x}: {e}; the weather is the game's", s.rva);
+            return false;
         }
     }
     tracing::info!(
         "hook: weather fix Classic: the weather walks every weather type on the game clock (rain, storms, fog); \
-         seasons and story chapters are not followed (LARP_WEATHER=classic)"
+         seasons and story chapters are not followed (menu: Game fixes > Weather)"
     );
+    true
 }
 
 /// The aim and fast-movement vignette skipped (`larp_game::hooks::AimVignette`),
-/// only with `LARP_NO_AIM_VIGNETTE=1`. Both jumps are compared before either
-/// is written; the first is put back if the second cannot be.
+/// when asked for (menu: Game fixes > No aim vignette, `no_aim_vignette = on`,
+/// or `LARP_NO_AIM_VIGNETTE=1`; `larp_hle::titlefix`). What it did is kept for
+/// the menu's status line.
 pub fn aim_vignette(blake3_hex: &str, base: usize) {
-    if !std::env::var("LARP_NO_AIM_VIGNETTE").is_ok_and(|v| v.trim() == "1") {
-        return;
+    if larp_hle::titlefix::no_aim_vignette() {
+        larp_hle::titlefix::record_vignette(no_aim_vignette(blake3_hex, base));
     }
+}
+
+/// Puts the vignette removal in; whether it did. Both jumps are compared
+/// before either is written; the first is put back if the second cannot be.
+fn no_aim_vignette(blake3_hex: &str, base: usize) -> bool {
     let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
         tracing::warn!("hook: none for this build (aim vignette): the vignette stays");
-        return;
+        return false;
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`.
     // Read only.
@@ -722,45 +707,34 @@ pub fn aim_vignette(blake3_hex: &str, base: usize) {
         .into_iter()
         .find(|s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) } != s.old);
     if let Some(s) = differs {
-        tracing::warn!(
-            "hook: aim vignette not removed: title+{:#x} is not the code it rewrites",
-            s.rva
-        );
-        return;
+        tracing::warn!("hook: aim vignette not removed: title+{:#x} is not the code it rewrites", s.rva);
+        return false;
     }
     // SAFETY: whole instructions of the same length, compared above; no title
     // code runs yet.
-    let result = unsafe { larp_loader::patch(base + v.aiming.rva, v.aiming.old, v.aiming.new) }
-        .and_then(|()| {
-            unsafe { larp_loader::patch(base + v.fast.rva, v.fast.old, v.fast.new) }.inspect_err(
-                |_| {
-                    // SAFETY: as above: puts back the jump just written.
-                    let _ = unsafe {
-                        larp_loader::patch(base + v.aiming.rva, v.aiming.new, v.aiming.old)
-                    };
-                },
-            )
-        });
+    let result = unsafe { larp_loader::patch(base + v.aiming.rva, v.aiming.old, v.aiming.new) }.and_then(|()| {
+        unsafe { larp_loader::patch(base + v.fast.rva, v.fast.old, v.fast.new) }.inspect_err(|_| {
+            // SAFETY: as above: puts back the jump just written.
+            let _ = unsafe { larp_loader::patch(base + v.aiming.rva, v.aiming.new, v.aiming.old) };
+        })
+    });
     match result {
-        Ok(()) => tracing::info!(
-            "hook: aim and fast-movement vignette removed (the spot meter's aiming and fast blocks are skipped; LARP_NO_AIM_VIGNETTE=1)"
-        ),
-        Err(e) => tracing::warn!("hook: aim vignette not removed: {e}"),
+        Ok(()) => {
+            tracing::info!(
+                "hook: aim and fast-movement vignette removed (the spot meter's aiming and fast blocks are skipped; menu: Game fixes > No aim vignette)"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("hook: aim vignette not removed: {e}");
+            false
+        }
     }
 }
 
 #[cfg(test)]
 mod title_fix_tests {
-    use super::{RETAIL_BUILD, weather_asked};
-
-    #[test]
-    fn weather_asked_reads_the_switch() {
-        for off in [None, Some(""), Some("game"), Some(" Off "), Some("0")] {
-            assert_eq!(weather_asked(off), Ok(false), "{off:?}");
-        }
-        assert_eq!(weather_asked(Some("Classic")), Ok(true));
-        assert_eq!(weather_asked(Some("varied")), Err("varied".to_owned()));
-    }
+    use super::RETAIL_BUILD;
 
     #[test]
     fn each_rewrite_is_as_long_as_what_it_replaces() {

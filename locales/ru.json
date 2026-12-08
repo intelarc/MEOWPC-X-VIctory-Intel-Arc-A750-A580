@@ -101,6 +101,7 @@
     "look.section.pad": "Геймпад",
     "look.section.panel_small": "Малая панель",
     "look.section.panels": "Панели производительности",
+    "look.section.title_fixes": "Исправления игры",
     "look.section.untested": "Не проверено: читается игрой, эффект здесь не гарантирован",
     "look.section.upscaler": "Апскейлер",
     "look.section.vehicle": "Транспорт",
@@ -319,6 +320,8 @@
     "setting.motion_blur_limit.label": "Предел размытия",
     "setting.motion_blur_scale.about": "Сила размытия в движении (множитель длины, по умолчанию 1).",
     "setting.motion_blur_scale.label": "Сила размытия",
+    "setting.no_aim_vignette.about": "Убирает тёмную виньетку при прицеливании и быстром движении. Действует со следующего запуска. Только сборка 1.0.2.1.",
+    "setting.no_aim_vignette.label": "Без виньетки при прицеливании",
     "setting.nvapi_cvv.about": "Опциональная память NVAPI CPU-Visible VRAM для NVIDIA с ReBAR (> 256 МиБ), если недоступен D3D12 GPU_UPLOAD (RTX 20 или Win 10). Применяется при следующем запуске.",
     "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM",
     "setting.object_detail_distance.about": "Масштаб дальности детализации объектов.",
@@ -456,6 +459,8 @@
     "setting.water_tessellation_quality.label": "Тесселяция воды",
     "setting.weapon_texture_limit.about": "Максимальное качество текстур оружия.",
     "setting.weapon_texture_limit.label": "Текстуры оружия",
+    "setting.weather.about": "classic: погода больше не застревает на одном и том же солнечном дне, а проходит по всем типам погоды (дождь, грозы, туман) по игровым часам, не следуя временам года и главам сюжета. game: погода игры. Действует со следующего запуска. Только сборка 1.0.2.1.",
+    "setting.weather.label": "Погода",
     "setting.world_height_shadow_quality.about": "Качество теней по карте высот мира.",
     "setting.world_height_shadow_quality.label": "Тени карты высот",
     "share.cancelled": "Импорт отменён.",
@@ -494,6 +499,8 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "status.xess_answers": "XeSS отвечает.",
+    "status.xess_version_answers": "XeSS {0} отвечает."
   }
 }

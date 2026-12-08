@@ -328,9 +328,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
             }
         }
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::NoAimVignette => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::Weather => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "game" | "off" | "0" => Some(0.0),
+            "classic" => Some(1.0),
             _ => None,
         },
         Target::Language => {
@@ -376,6 +381,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Weather => crate::titlefix::set_weather(value == Some(1.0)),
+        Target::NoAimVignette => crate::titlefix::set_no_aim_vignette(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value.filter(|v| *v >= 70.0).map(|v| v as f32)),
         Target::FirstPersonVehicleFov => crate::firstperson::set_vehicle_fov(match value {
             None => crate::firstperson::VehicleFov::Follow,
@@ -436,6 +443,8 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::Weather => crate::titlefix::weather_status(),
+        Target::NoAimVignette => crate::titlefix::vignette_status(),
         Target::Language
         | Target::FirstPerson
         | Target::FirstPersonFov
@@ -940,6 +949,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Weather
+            | Target::NoAimVignette
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::FirstPersonVehicleFov
@@ -988,6 +999,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Weather
+            | Target::NoAimVignette
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::FirstPersonVehicleFov

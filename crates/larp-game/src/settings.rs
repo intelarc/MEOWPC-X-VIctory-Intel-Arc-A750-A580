@@ -62,6 +62,12 @@ pub enum Target {
     /// Horizontal first-person vehicle FOV in 16:9-equivalent degrees (`larp_hle::firstperson`),
     /// following `FirstPersonFov` at default, keeping title FOV at 0, or 70 to 120.
     FirstPersonVehicleFov,
+    /// The weather fix "Classic" (`larp_hle::titlefix`, applied at load by
+    /// `apps/larp` `hooks.rs` `weather`): 0 the game's weather, 1 classic.
+    Weather,
+    /// The aim and fast-movement vignette removed (`larp_hle::titlefix`,
+    /// applied at load by `apps/larp` `hooks.rs` `aim_vignette`): 0 off, 1 on.
+    NoAimVignette,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -93,6 +99,8 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("title"),
             Target::FirstPersonVehicleFov => Some("same as 1P FOV"),
+            Target::Weather => Some("game"),
+            Target::NoAimVignette => Some("off"),
         }
     }
 
@@ -115,6 +123,8 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::FirstPersonVehicleFov
+            | Target::Weather
+            | Target::NoAimVignette
             | Target::Language => false,
         }
     }
@@ -513,6 +523,26 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_VEHICLE_FOV"),
+    },
+    Setting {
+        key: "weather",
+        page: Page::Picture,
+        label: "Weather",
+        about: "classic: the weather no longer stays on the same sunny day; it goes through every weather type (rain, storms, fog) on the game clock, without following seasons or story chapters. game: the game's own. Takes effect on next start. Game build 1.0.2.1 only.",
+        target: Target::Weather,
+        choices: &[c("game", 0.0), c("classic", 1.0)],
+        when: When::Start("the title's code is patched once, while it loads"),
+        env: Some("LARP_WEATHER"),
+    },
+    Setting {
+        key: "no_aim_vignette",
+        page: Page::Picture,
+        label: "No aim vignette",
+        about: "Removes the dark vignette when aiming or moving fast. Takes effect on next start. Game build 1.0.2.1 only.",
+        target: Target::NoAimVignette,
+        choices: SWITCH,
+        when: When::Start("the title's code is patched once, while it loads"),
+        env: Some("LARP_NO_AIM_VIGNETTE"),
     },
     Setting {
         key: "scaling_mode",
