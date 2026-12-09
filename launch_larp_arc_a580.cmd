@@ -69,14 +69,15 @@ if /i "%~1"=="--no-hold" (
 if /i "%~1"=="--no-rt" (
     set "LARP_RT=0"
     if not defined LARP_AMBIENT set "LARP_AMBIENT=0.8"
-    if not defined LARP_AMBIENT_FLOOR set "LARP_AMBIENT_FLOOR=0.045"
+    if not defined LARP_AMBIENT_FLOOR set "LARP_AMBIENT_FLOOR=0.016"
     if not defined LARP_AMBIENT_AIR set "LARP_AMBIENT_AIR=1.5"
     if not defined LARP_AMBIENT_AIR_ROOM set "LARP_AMBIENT_AIR_ROOM=1"
     if not defined LARP_AMBIENT_ONCE set "LARP_AMBIENT_ONCE=1"
     if not defined LARP_AMBIENT_HOLD set "LARP_AMBIENT_HOLD=0.35"
     if not defined LARP_AMBIENT_CHROMA_SCRUB set "LARP_AMBIENT_CHROMA_SCRUB=1"
     if not defined LARP_AMBIENT_SPECULAR set "LARP_AMBIENT_SPECULAR=0.8,0.15"
-    if not defined LARP_AMBIENT_SPECULAR_FILL set "LARP_AMBIENT_SPECULAR_FILL=1"
+    if not defined LARP_AMBIENT_SPECULAR_BOUND set "LARP_AMBIENT_SPECULAR_BOUND=1"
+    if not defined LARP_RAYMISS_ESTIMATED set "LARP_RAYMISS_ESTIMATED=1"
     shift
     goto :parse_args
 )

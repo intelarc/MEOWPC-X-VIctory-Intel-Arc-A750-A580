@@ -532,8 +532,24 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2Q (2026-12-09) — Selective Empty-TLAS for `--no-rt` Car Headlights & 3D Hemisphere Night Shading (`Cache: NONE`)
+
+- **Motivation:** Live `--no-rt` testing (`larp_arc_a580_20261209_091613.log`) confirmed `21.2–24.4 FPS` (`FG 42–49`, `3.4–6.9 ms` CPU, `7.15–7.21 / 7.30 GiB` VRAM, zero spill), but revealed two night-time visual regressions:
+  1. **Missing car headlights / RT-shadowed local lights:** Because `LARP_RT=0` dropped all RT dispatches including `CS_TraceShadowRays_*`, the local-light shadow visibility atlas remained cleared (`0` = fully shadowed).
+  2. **Flat night lighting & flat reflections:** Isotropic `LARP_AMBIENT_FLOOR=0.045` washed out shadows under night auto-exposure (+5 EV), `clear_air` clamped night volumetric headlight cones to `air * floor_level`, and `LARP_AMBIENT_SPECULAR_FILL=1` bypassed depth lookup so directional `reflect_light` ran `0` times.
+- **Changes (`Cache: NONE`, 0 PSO invalidations):**
+  - **Selective empty-TLAS local-light shadow mode ([`crates/larp-gpu/src/rt.rs`](../crates/larp-gpu/src/rt.rs)):** Upgraded `LARP_RT=0`/`off`/`false` to `Mode::EmptyShadows` (keeping `LARP_RT=drop` for full drop): builds only a single 256-byte `make_empty()` TLAS on DXR Tier 1.1+ (0 BVH builds, 0 positions pool, `rt::active() == false`, `rt::pool() == None`) and lets only the 9 local-light shadow shaders (`CS_TraceShadowRays_{Full,Half,Quarter,Eighth,FullAdaptive,Checkerboard,Fullres}`, `RTDistantLODLightShadow`, `LaserLightShadowRaytracing`) trace against it so shadow rays miss (`1.0` = lit, restoring car headlights & local lights) while heavy GI/reflection/sun RT shaders stay dropped. Added `empty_shadow_mode_parsing_and_shader_allowlist` unit test.
+  - **Hemisphere moonlit night floor + night volumetric cones ([`crates/larp-gpu/src/ambient.rs`](../crates/larp-gpu/src/ambient.rs)):** Replaced the flat isotropic night floor in `raise()` with a smoothstepped view-space normal hemisphere gradient (`lerp(float3(0.14, 0.14, 0.16), float3(0.74, 0.84, 1.0), ...)`) modulated by squared SSAO (`open * open`) for 3D surface shading and deep under-vehicle contact shadows; raised the night `clear_air()` cap floor (`air * max(floor_level * 8.0, 0.25)`) so headlight and streetlamp volumetric beams remain visible at night.
+  - **Directional specular reflections & calibrated night floor ([`launch_larp_arc_a580.cmd`](../launch_larp_arc_a580.cmd)):** Updated `--no-rt` defaults to `LARP_AMBIENT_FLOOR=0.016`, replaced `LARP_AMBIENT_SPECULAR_FILL=1` with `LARP_AMBIENT_SPECULAR_BOUND=1` + `LARP_RAYMISS_ESTIMATED=1` so normal-based directional `reflect_light` runs whenever scene depth is present.
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`416 passed; 0 failed`** (all 9 `ambient.rs` HLSL passes + `empty_shadow_mode_parsing_and_shader_allowlist`).
+  - `cargo build --release --locked -p larp`: clean, 0 warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `0` graphics blobs invalidated**, `unwritten_blobs=0`, `8.7 s`, `exit=0`.
+
+---
+
 ## Upcoming Backlog
 
-1. Live A/B test of `launch_larp_arc_a580.cmd --no-rt` after Phases 2O+2P (verify night readability under `LARP_AMBIENT_FLOOR=0.045`, zero-copy HDR RCAS + `LARP_MIP_BIAS=auto-soft` sharpness, CPU frame time, audio smoothness, and VRAM).
+1. Live gameplay test of Phase 2Q `--no-rt` (verify car headlights + local lights restored, 3D night depth/contrast, directional wet-road/car specular reflections, and unchanged 21–24 FPS / 0 VRAM spill).
 2. Port non-RT `Wave=NONE` compute replacements from VODKA (`b1317a69b11072be` radix sort, `#2806` shadow-mask atlas, `#3531` idle LDS, adapted `0908c3a8` `CS_CloudDensityField`, etc., `Cache: PARTIAL`, ~11 s `--prebuild-compute`).
 3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

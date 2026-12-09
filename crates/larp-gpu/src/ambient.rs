@@ -422,7 +422,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 #else
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
 #endif
-    if (floor_level > 0.0) cap = max(cap, air * floor_level);
+    if (floor_level > 0.0) cap = max(cap, air * max(floor_level * 8.0, 0.25));
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -578,8 +578,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     if (floor_level > 0.0) {
-        // Moonlit night baseline modulated by SSAO (`open`): leaves bright scenes untouched.
-        found = max(found, float3(0.76, 0.86, 1.0) * (floor_level * open));
+        // Hemisphere moonlit baseline (cool sky top vs dark ground bounce) with squared SSAO
+        // so night scenes keep 3D surface shading and deep contact shadows under vehicles.
+        float up = saturate(n.y * 0.5 + 0.5);
+        float ao = open * open;
+        float3 hemi = lerp(float3(0.14, 0.14, 0.16), float3(0.74, 0.84, 1.0), up * up * (3.0 - 2.0 * up));
+        found = max(found, hemi * (floor_level * ao));
     }
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);

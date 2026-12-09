@@ -194,6 +194,88 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Hardware,
+    EmptyShadows,
+    Drop,
+}
+
+fn parse_mode(value: &str) -> Mode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "shadows" => Mode::EmptyShadows,
+        "drop" => Mode::Drop,
+        _ => Mode::Hardware,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(&std::env::var("LARP_RT").unwrap_or_default()))
+}
+
+// Local-light shadow ray shaders (car headlights, streetlights, spotlights, distant LOD & laser lights).
+// Running only these against a 256-byte empty TLAS under LARP_RT=0 makes shadow rays miss (1.0 = lit)
+// so local lights stay visible while heavy GI/reflection/sun RT tracers remain dropped.
+fn is_local_shadow_shader(hash: &str) -> bool {
+    matches!(
+        hash,
+        "07c93bfb77fecebb"
+            | "002e93a6cc2aa355"
+            | "0e64f14fae060d04"
+            | "96ccb14ef981fd85"
+            | "dbdbf36298727135"
+            | "559d9f0184e15fe3"
+            | "4e816e1ef600ddcf"
+            | "b0f711280e298008"
+            | "32ed072b9f845048"
+    )
+}
+
+struct EmptyOnly {
+    resource: ID3D12Resource,
+    gpu: u64,
+}
+// SAFETY: D3D12 resource is free-threaded.
+unsafe impl Send for EmptyOnly {}
+// SAFETY: D3D12 resource is free-threaded.
+unsafe impl Sync for EmptyOnly {}
+
+static EMPTY_ONLY: OnceLock<Option<EmptyOnly>> = OnceLock::new();
+
+fn init_empty_only() -> Option<&'static EmptyOnly> {
+    if !crate::bvh::hooked() || mode() != Mode::EmptyShadows {
+        return None;
+    }
+    EMPTY_ONLY
+        .get_or_init(|| {
+            let host = host()?;
+            let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+            TIER.store(tier as u64, Ordering::Relaxed);
+            if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+                tracing::warn!(
+                    tier = %crate::host::tier_text(tier),
+                    "host ray tracing: LARP_RT=0 empty-TLAS shadow mode needs tier 1.1; dropping all RT dispatches"
+                );
+                return None;
+            }
+            let device = host.device.cast::<ID3D12Device5>().ok()?;
+            let resource = make_empty(host, &device)?;
+            // SAFETY: live buffer owned by `EMPTY_ONLY` for the process lifetime.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            tracing::info!(
+                tier = %crate::host::tier_text(tier),
+                "host ray tracing: disabled via LARP_RT=0 (selective empty-TLAS active for local-light shadows)"
+            );
+            Some(EmptyOnly { resource, gpu })
+        })
+        .as_ref()
+}
+
+fn empty_only() -> Option<&'static EmptyOnly> {
+    EMPTY_ONLY.get().and_then(Option::as_ref)
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -204,7 +286,7 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_none() && empty_only().is_none() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -220,15 +302,22 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-/// Whether host ray tracing is active (false when disabled via `LARP_RT=0`, unhooked, or <Tier 1.1).
+/// Whether full hardware host ray tracing is active (false when disabled via `LARP_RT=0`/`drop`, unhooked, or <Tier 1.1).
 pub(crate) fn active() -> bool {
-    ready().is_some()
+    mode() == Mode::Hardware && ready().is_some()
 }
 
 fn make_ready() -> Option<Ready> {
-    if std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
-        tracing::info!("host ray tracing: disabled via LARP_RT=0");
-        return None;
+    match mode() {
+        Mode::Hardware => {}
+        Mode::EmptyShadows => {
+            init_empty_only();
+            return None;
+        }
+        Mode::Drop => {
+            tracing::info!("host ray tracing: disabled via LARP_RT=drop");
+            return None;
+        }
     }
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -1226,6 +1315,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     let _ = view;
     let ready = made();
     let Some(ready) = ready else {
+        if let Some(empty) = empty_only() && is_local_shadow_shader(hash) {
+            list.keep(&empty.resource);
+            count(hash, P_BOUND_EMPTY);
+            return Some((empty.gpu, 0));
+        }
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1742,6 +1836,9 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if mode() != Mode::Hardware {
+        return None;
+    }
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -1868,6 +1965,9 @@ impl Drop for Remake {
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() {
+        if empty_only().is_some() && is_local_shadow_shader(hash) {
+            return true;
+        }
         count(hash, P_DROPPED);
         return false;
     }
@@ -5203,5 +5303,26 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn empty_shadow_mode_parsing_and_shader_allowlist() {
+        use super::{Mode, is_local_shadow_shader, parse_mode};
+
+        assert_eq!(parse_mode(""), Mode::Hardware);
+        assert_eq!(parse_mode("hardware"), Mode::Hardware);
+        assert_eq!(parse_mode("0"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("off"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("false"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("shadows"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("drop"), Mode::Drop);
+
+        assert!(is_local_shadow_shader("0e64f14fae060d04")); // CS_TraceShadowRays_Quarter
+        assert!(is_local_shadow_shader("07c93bfb77fecebb")); // CS_TraceShadowRays_Full
+        assert!(is_local_shadow_shader("559d9f0184e15fe3")); // CS_TraceShadowRays_Checkerboard
+        assert!(is_local_shadow_shader("b0f711280e298008")); // RTDistantLODLightShadow
+        assert!(!is_local_shadow_shader("0f9382de73901605")); // ScreenProbes_TraceRays
+        assert!(!is_local_shadow_shader("08e50a381bf0a55d")); // RaytraceVBuffer
+        assert!(!is_local_shadow_shader("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
     }
 }
