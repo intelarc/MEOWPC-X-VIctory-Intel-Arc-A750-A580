@@ -2308,7 +2308,9 @@ pub struct ViewStateLayout {
 /// Its field of view (issue #490) is written at `cam + vfov_at` inside the
 /// first-person modular camera's finalize routine (`finalize`, on the title's
 /// camera thread), before the title builds projection matrices or dispatches
-/// upscalers and frame generation.
+/// upscalers and frame generation (larp-on-arc's "First-person FOV" rows).
+/// Upstream's `larp_hle::fov` rows widen the viewport copy instead; both
+/// default to the title's own, so only one is set at a time.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
     /// RVA of the `call` inside `view_state::Update` immediately preceding the native 1P toggle block.
