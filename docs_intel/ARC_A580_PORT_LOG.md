@@ -462,7 +462,25 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2M (2026-12-09) — Stage 2B Per-Hash `Wave=NONE` Unpinning (8× Secondary `CS_Gather_Classified` + `34fb51b8a0312e82`) & Live A/B Verification
+
+- **Live A/B results from Stage 1 (`d6a7b0d`) + Stage 2 (`9b45a64`):**
+  - `070215.log` (Stage 1, normal play without `--profile`): median gameplay frame time **`75.9 -> 65.2 ms` (`13.2 -> 15.3 FPS`, `-10.7 ms` / `+16%`, ~`30.6 FPS` with XeSS-FG 2x)**.
+  - `073000.log` (Stage 1 + Stage 2, `--profile`): `sampled gfx_q` median **`107.7 -> 98.8 ms`**, max **`185.2 -> 115.4 ms` (`-70 ms`)**; `CS_GenerateRayBinOffsets` (`2809db6c` + `9d1d228b`, was `2.50 ms`) dropped out of top-40 (`<0.55 ms`); `CS_Gather_Classified_3` (`915ed81e`) dropped **`4.44 -> 2.03 ms`** (**>2× faster**); DXGI Dedicated VRAM dropped **`7,875 -> 7,673 MiB`**.
+- **Top-18 remaining `WaveSize=32` compute audit (`073000.log`, `12.6 ms/frame`):**
+  - **Unpinned via per-FNV-1a `crates/larp-shader/src/emit/by_hash/code.rs` (`Cache: PARTIAL`, 0 graphics PSO invalidations):**
+    1. **8× secondary 14 KB `CS_Gather_Classified` family** (`8a7b68076089f7a8` `0.69–2.30 ms/frame`, peak `4.74 ms` in `041716.log`, plus siblings `bc6ca78d5425c179`, `26cf79a814c4a7c8`, `bba90b2f0ff2eada`, `2862e80ae0bfbd1f`, `db18772fff8e2c62`, `756fa3f4e4b4e935`, `9c6637ef8c1f1d96`): eliminated `s2/s3 <-> v90` round-trips and redirected the two uniform `buffer_load_format_xyz` volume colors (`v[94:99]`) to unused `v[128:133]` (`max_v=127`), removing all 6 `v_readfirstlane_b32 s41..s46` transfers and multiplying directly from `v[128:133]` -> all 8 unpin to `WaveSize=NONE`, `0` barriers.
+    2. **`34fb51b8a0312e82`** (`0.58 ms/frame`, native `Wave32`, `numthreads(8,4,1)`): replaced `0x1050..0x1074` (`v_readfirstlane_b32 s3, v26` infinity-sign normalization) with equivalent vector ops using unused `v64` (`max_v=62`), sank the single joined `image_store` (`s[8:15]`, overwritten at `0x12e8`) into both arms of the uniform `s51 == 0` branch (`0x1204` / `0x1294..0x12cc`) to eliminate the sole descriptor phi forcing `split_join` widening of `0x007c`/`0x01ac`/`0x0244` into `st.wide`, and folded constant `R9G9B9E5(0,0,0)` at `0x1780..0x17e0` to `s_mov_b32 s0, 0` -> unpins to `WaveSize=NONE`, `0` barriers, `0` wave ops (DXIL `32,352 -> 30,756 B`).
+  - **Not safely unpinnable via `code.rs` (kept pinned):** 8× `336–372 KB` RT/lighting giants (`a5dcdb5a`, `46539424`, `2fe07814`, `3b9d6c2d`, `8c9910d1`, `9d4962b0`, `0926a680`, `ebd66fe3` — `image_sample` implicit 2×2 quad derivatives + dynamic `v_readlane_b32` + 7–10 `s_or_saveexec` sections), 3× `89 KB` trio (`8b566eec`, `d3a9cedc`, `0b07d50b` — genuine per-lane `buffer_load_dword` -> `v_readfirstlane_b32` + wave-wide skips), `cabb87599722e59a` (`ds_swizzle` + `image_sample`), and `a3d1a26ad0c8c2cd` (`WaveActiveMin`/`Max` + LDS).
+- **Verification:**
+  - `cargo build --release --locked -p larp` clean; `larp-shader` `34 passed; 0 failed` (`--skip ::gpu::`); `larp-gpu` `404 passed; 0 failed` (`--test-threads=1`).
+  - Offline DXIL 1.9 + live Arc A580 pipeline validation on all 9 containers: `9 emitted, 9 validated, 9 pipelines`, `refused=0`, all 9 verified `WaveSize=NONE` and `0` barriers via `dxc -dumpbin`.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **exact `9` compute pipelines compiled (`5+2+2+0`), `2,670` compute cached, `0` graphics blobs invalidated**, `unwritten_blobs=0`, `11.7 s`, `exit=0`.
+
+---
+
 ## Upcoming Backlog
 
-1. Live A/B frame-time check (`--profile` optional) for Stage 1 (`d6a7b0d`) + Stage 2 (`CS_GenerateRayBinOffsets` + 8× `CS_Gather_Classified` `Wave=NONE`).
-2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
+1. Live non-`--profile` frame-time check after Phase 2L + 2M (`19` newly unpinned / replaced compute pipelines).
+2. Optional `shaders/replace/` evaluation for `55679a0547649d0b` (`1.18 ms`, 6 barr), `89d08e561897d4e5` (`0.79 ms`, 6 barr), and `0a5d4f9047b3dce4` (`0.77–1.68 ms`, 24 barr, `CS_IrradianceCache_IntegrateIrradianceSH`) if still top-ranked in a fresh `--profile` capture.
+3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
