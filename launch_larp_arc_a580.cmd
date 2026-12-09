@@ -101,6 +101,7 @@ if /i "%~1"=="--dred" (
     goto :parse_args
 )
 if /i "%~1"=="--profile" (
+    set "LARP_FRAME_PROF=1"
     set "LARP_CARD_TIMES=1"
     set "LARP_GPU_PROF=auto"
     shift
@@ -172,6 +173,7 @@ if not defined LARP_PATCH_CLZERO         set "LARP_PATCH_CLZERO=1"
 if not defined LARP_PATCH_WAITS          set "LARP_PATCH_WAITS=1"
 if not defined LARP_PIPELINE_WAIT_MS     set "LARP_PIPELINE_WAIT_MS=16"
 if not defined LARP_MIP_BIAS             set "LARP_MIP_BIAS=auto-soft"
+if not defined LARP_FRAME_PROF           set "LARP_FRAME_PROF=0"
 if not defined LARP_GPU_PROF             set "LARP_GPU_PROF=0"
 :: Optional overrides:
 ::   set LARP_RT=0                  (disable DXR 1.1 RT for A/B)

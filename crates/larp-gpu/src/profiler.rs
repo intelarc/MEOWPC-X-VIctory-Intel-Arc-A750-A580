@@ -84,14 +84,14 @@ static ACC: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 #[inline]
 pub(crate) fn add(m: Metric, v: u64) {
-    if v != 0 {
+    if v != 0 && (cfg!(test) || enabled()) {
         ACC[m as usize].fetch_add(v, Relaxed);
     }
 }
 
 #[inline]
 pub(crate) fn sub(m: Metric, v: u64) {
-    if v != 0 {
+    if v != 0 && (cfg!(test) || enabled()) {
         ACC[m as usize].fetch_sub(v, Relaxed);
     }
 }
@@ -105,7 +105,7 @@ pub(crate) fn get(m: Metric) -> u64 {
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_FRAME_PROF").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("LARP_FRAME_PROF").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 fn every_frames() -> u64 {

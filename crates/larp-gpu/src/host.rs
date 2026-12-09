@@ -14603,7 +14603,13 @@ const BUFFERS: u32 = 2;
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else if crate::xess::fg::live() || crate::xess::fg::wanted_for_swapchain() {
+        crate::xess::fg::buffers()
+    } else {
+        BUFFERS
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -15178,6 +15184,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::mesh_rest::line(line_frames);
+            crate::xess::fg::line(line_frames);
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

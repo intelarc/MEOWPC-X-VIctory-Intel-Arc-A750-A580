@@ -263,9 +263,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     let is_card = kind == Kind::Card as usize
         || kind == Kind::CardTransient as usize
         || kind == Kind::CardStreamed as usize;
-    let drop_spare = crate::cardmem::over_target()
-        || ((kind == Kind::CardTransient as usize || kind == Kind::CardStreamed as usize)
-            && crate::cardmem::small_card());
+    let drop_spare = !crate::cardmem::small_card() && crate::cardmem::over_target();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];

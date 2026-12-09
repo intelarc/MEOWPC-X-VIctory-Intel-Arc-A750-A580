@@ -7,7 +7,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -106,10 +106,17 @@ static XELL_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 static LAST_SHOWN: AtomicU32 = AtomicU32::new(1);
 static MAX_INTERPOLATED: AtomicU32 = AtomicU32::new(0);
+static SWAPCHAIN_BUFFERS: AtomicU32 = AtomicU32::new(2);
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
 static PRESENTS_OFF: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
+static DISABLED_SDK: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+static LAST_ERR: AtomicI32 = AtomicI32::new(0);
+
+pub(crate) fn buffers() -> u32 {
+    4
+}
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -614,11 +621,13 @@ pub(crate) fn swap_chain(
                 width = desc.Width,
                 height = desc.Height,
                 format = desc.Format.0,
+                buffers = desc.BufferCount,
                 flags = format_args!("{flags:#x}"),
                 max_x = max + 1,
                 "XeSS-FG: proxy swapchain active (up to {}x)",
                 max + 1
             );
+            SWAPCHAIN_BUFFERS.store(desc.BufferCount, Relaxed);
             MAX_INTERPOLATED.store(max, Relaxed);
             s.live = Some(live);
             LIVE.store(true, Release);
@@ -860,8 +869,12 @@ pub(crate) fn after_present() {
             if status.is_frame_gen_enabled != 0 { status.frames_presented.max(1) } else { 1 },
             Relaxed,
         );
+        if live.enabled && status.is_frame_gen_enabled == 0 {
+            DISABLED_SDK.fetch_add(1, Relaxed);
+        }
         if live.enabled && !abi::ok(status.frame_gen_result) {
             FAILED.fetch_add(1, Relaxed);
+            LAST_ERR.store(status.frame_gen_result, Relaxed);
             once!(
                 warn,
                 code = status.frame_gen_result,
@@ -883,23 +896,28 @@ pub(crate) fn after_present() {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn line(frames: f64) {
     if !live() {
         return;
     }
-    let [on, off, shown, failed] = [&PRESENTS_ON, &PRESENTS_OFF, &SHOWN, &FAILED].map(|c| c.swap(0, Relaxed));
+    let [on, off, shown, disabled, failed] =
+        [&PRESENTS_ON, &PRESENTS_OFF, &SHOWN, &DISABLED_SDK, &FAILED].map(|c| c.swap(0, Relaxed));
     if on + off == 0 {
         return;
     }
     let denom = frames.max(1.0);
-    tracing::debug!(
-        "  XeSS-FG per frame: {:.2} on, {:.2} off, {:.2} shown, {:.2} failed (max {}x)",
+    let err = LAST_ERR.swap(0, Relaxed);
+    tracing::info!(
+        "  XeSS-FG (bufs={}, max {}x): {:.2} on, {:.2} off, {:.2} shown/frame, {:.2} sdk_disabled, {:.2} failed (last_err={} {})",
+        SWAPCHAIN_BUFFERS.load(Relaxed),
+        MAX_INTERPOLATED.load(Relaxed) + 1,
         on as f64 / denom,
         off as f64 / denom,
         shown as f64 / denom,
+        disabled as f64 / denom,
         failed as f64 / denom,
-        MAX_INTERPOLATED.load(Relaxed) + 1,
+        err,
+        abi::result_name(err),
     );
 }
 
