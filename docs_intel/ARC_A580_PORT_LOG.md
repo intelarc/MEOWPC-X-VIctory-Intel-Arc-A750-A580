@@ -588,10 +588,44 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
   - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`usable=103`, `refused=0`**, **`compiled 7, cached 2,672, unwritten_blobs 0` (`8.7 s`, `exit=0`)** — all 7 replaced and compiled into live Arc A580 IGC pipeline blobs with `0` graphics PSOs invalidated.
   - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`416 passed; 0 failed`**.
   - `cargo build --release --locked -p larp`: clean, 0 warnings.
+  - **Live Phase 2S telemetry (`larp_arc_a580_20261209_103414.log`, `--lite-rt`):** Confirmed zero WDDM Shared VRAM spill (`468–522 MiB`), `0` warnings/errors, `+30%` FPS on light scenes (`17.6 -> 22.9 FPS`, min `5.8 -> 14.3`), `+20%` on medium scenes (`15.6 -> 18.7 FPS`, min `9.5 -> 16.2`), and p99 `-25 ms` (`97.7 -> 72.7 ms`).
+
+---
+
+## Phase 2T (2026-12-09) — Upstream `release/arc-v1.3.1` (`b9256fb`) `Cache: NONE` Stability, I/O, Audio & Intel Arc Parity Pack
+
+- **Motivation:** Selective audit of upstream `larpcity/larp@release/arc-v1.3.1` (`b9256fb`) identified 28 high-value `Cache: NONE` fixes and optimizations across Intel Arc Windows stability, NVMe DirectStorage throughput, descriptor/barrier/pipeline validation, and audio while intentionally excluding Battlemage-only `LARP_COMMAND_MEMORY=keep` (unbounded RAM leak), `df50774` (Wave32 re-pinning), and Arc A-series startup refusal (`4d82d91`).
+- **Changes (`Cache: NONE`, `0` shader or PSO cache invalidations):**
+  - **Intel Arc Windows stability & diagnostics (`crates/larp-gpu/`):**
+    - `host.rs`: Added `host::is_intel()` (native Windows `0x8086`) and `host::is_intel_vendor()` (any `0x8086`), plus Windows UMD driver package version logging (`driver_version_text`, `1eb440c`).
+    - `pipeline/host.rs` (`accb28b`): Neutralize no-op color blend on masked non-integer RTs on Intel Windows to prevent IGC blend-state miscompilation.
+    - `barriers.rs` + `draw.rs` (`cbbd4f1`, `8c87086`, `365b248`): Added `LARP_EXPOSURE_WAIT` (`EXPOSURE_FLUSH` + `EXPOSURE_WAIT` before auto-exposure histogram/metering dispatches `214cae4f6e1ef745` & `e622b718b6d9b057`) preventing white-screen exposure runaway on Intel Arc, plus enhanced barrier `SYNC_NONE`/`SYNC_ALL` scope normalization (`#2389`).
+    - `rt.rs` + `descriptor.rs` (`f9bbabc`): Made `make_empty()` TLAS + scratch committed with UAV barrier + `list.keep(&structure)` + `settle_for_fence()` on Intel Windows, and deferred `HostHeap` drop via `host::retire()` on Intel Windows.
+    - `mesh_rest.rs` + `host.rs` + `draw.rs` + `list.rs` (`f94dd2f`): Upgraded local `rest_mesh` to upstream `crate::mesh_rest` (resets `host_roots[0]`, tracks per-list `mesh_rests` + per-frame telemetry line, and covers all barriers, copies, clears, resolves, heap switches, `bound_split`, `twin_out`, and `with_recording`).
+    - `pipeline/make.rs` (`0429605` retire-only hunk, `659555b`, `2a5bc74`): Retire unused pipelines via `host::retire()` on Intel Windows (without leaking command memory), deduplicate concurrent shader compiles across pipeline workers (`Queue::pop_graphics`, `#4434`), and add SEH `AddVectoredExceptionHandler` compiler crash guard + `warm-bad.txt` quarantine (`#208`) while preserving `disable_worker_power_throttling` and worker priority boosting.
+  - **GPU correctness, memory & performance (`crates/larp-gpu/`, `crates/larp-pipeline/`):**
+    - `descriptor/stage.rs` + `host.rs` (`e33e369`, `#3986`): Incremental descriptor-stage sweep outside submit lock.
+    - `fence.rs` + `host.rs` + `queue.rs` (`6e1c82a`, `#3033`): Retain COM `FenceRef` across waits.
+    - `descriptor/host.rs` (`c5afd02`, `4c16968`, `83e3cf9`): Null stale sampler records (`#3196`), quiet zero-element buffer views (`#2493`), and cached `CheckFeatureSupport` typed buffer SRV/UAV format validation (`#4179`).
+    - `resource.rs` (`d165fd6`, `#1825`): 64-byte `ResourceDesc1` ABI, `allocation_info2` stride, and `SAMPLERS_UNBOUNDED` clamp.
+    - `bvh.rs` (`e94d3ce`, `#2282`): Scan all packed index block records.
+    - `copyback/readbacks.rs` (`590f3e7`, `#1774`): Fix seqlock ordering & stale-hash race.
+    - `draw.rs` (`f243a15`, `cc28bd6`, `68017d4`, `bcbba29`): Guard `State::rectangles` scratch overflow & u64 `vertices_fit` wrap, and validate `State::stand` `names_the_same` + `sized_for` bounds (`#3844`).
+    - `copyheaps.rs` + `cardmem.rs` + `ownedslab.rs` + `regions.rs` + `shadow.rs` (`ea37180`, `c4efb70`, `824bef8`): 256 KiB small-copy heap packing (`LARP_PACK_COPIES=0|1`, overflow-safe `Cutter`) and `LARP_OWNED_SLAB=0` A/B valve.
+    - `crates/larp-pipeline/src/cache.rs` (`29ca96b`, `1cfbb4d`): Retry stale `.tmp` (`#2161`) and regression test for concurrent publisher rename hits (`#2219`).
+  - **Storage & Audio (`crates/larp-hle/`, `crates/larp-formats/`, `crates/larp-game/`, `apps/larp/`):**
+    - `dstorage.rs` (`447b9cb`, `f9ca48b`, `#3951`): 4× faster NVMe DirectStorage via per-worker `ReOpenFile` handles + retain pending command capacity.
+    - `xma.rs` (`4869b47`, `#2428`), `dsp.rs` (`355755b`, `#2023`), `spatial_fallback.rs` (`fd0e1aa`, `#3179`): Stop XMA `next_frame` scan on `0x7fff`, add `LARP_DSP_REVERB` bypass, and add COM spatial audio fallback.
+    - `shader_replace.rs` (`072fb47`, `#3238`): Avoid initializing D3D12 device during shader replace lookup.
+- **Verification:**
+  - `cargo test --locked -p larp-pipeline -p larp-formats -p larp-hle --lib -q`: **`333 passed; 0 failed`** (`54 + 274 + 5`).
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1 -q`: **`462 passed; 0 failed`** (up from 416; all new barrier, draw, host, copyheaps, descriptor, pipeline, readbacks tests green).
+  - `cargo build --release --locked -p larp`: clean, `0` warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `unwritten_blobs 0`, `8.8 s`, `exit=0`** (100% `Cache: NONE` verified on live Arc A580).
 
 ---
 
 ## Upcoming Backlog
 
-1. Live gameplay test of Phase 2S on both `launch_larp_arc_a580_lite_rt.cmd` (verify DXGI Dedicated stays under 7.3 GiB budget with zero `5.8 FPS` spill dips + GPU uplift from the 7 `Wave=NONE` compute shaders) and `launch_larp_arc_a580_no_rt.cmd`.
+1. Phase 2U (`Cache: PARTIAL`): Port 14 standalone `Wave=NONE` VODKA graphics shaders (`mesh`/`pixel`/`vertex` + 3 `.hlsli`) and `b69ac24` HLSL `LARP_COMMITTED_GUARD` ray-query branch guards.
 2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

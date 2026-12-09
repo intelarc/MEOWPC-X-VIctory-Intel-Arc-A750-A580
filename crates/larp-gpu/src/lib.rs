@@ -34,6 +34,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -92,6 +93,7 @@ mod host;
 mod igdext;
 pub mod nvapi;
 mod indirect;
+mod mesh_rest;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

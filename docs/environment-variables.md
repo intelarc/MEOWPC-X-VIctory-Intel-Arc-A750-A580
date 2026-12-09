@@ -90,6 +90,11 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
+### Audio
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
@@ -156,3 +161,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
+| `LARP_EXPOSURE_WAIT` | `0`, `1` | `1` on Intel cards, `0` elsewhere | Records auto-exposure barriers ahead of `214cae4f6e1ef745` (`EXPOSURE_WAIT`, plus `EXPOSURE_FLUSH` ahead of `214cae4f6e1ef745` & `e622b718b6d9b057` on native Windows Intel) to prevent white-screen exposure runaway (#1156, #2246). |
+| `LARP_MESH_REST` | `off`/`0`, `bind`/`1`/`on`, `draw`/`2` | `bind` on native Windows Intel, `off` elsewhere | Unbinds an active mesh pipeline via a plain vertex rest pipeline before non-mesh work, heap switches, barriers, copies, clears, or list close (#2246). `LARP_MESH_REST_DIRECT=1` rests after every mesh draw; `LARP_MESH_FENCE=1` adds a UAV barrier after each rest. |
+| `LARP_PACK_COPIES` | `0`, `1` | `1` on AMD `<10 GB`, `0` elsewhere | Packs `<=192 KiB` host buffer copies into shared 256 KiB heaps (`copyheaps.rs`) instead of committed buffers. |
+| `LARP_OWNED_SLAB` | `0`/`off` to disable | on | Disables shared owned-copy slab packing (`ownedslab.rs`) for A/B testing. |
+| `LARP_COMPILER_GUARD` | `0` to disable | on | Catches first-page AVs inside driver shader compilation on pipeline workers (`#208`), replaces the worker, and records the pipeline key in `warm-bad.txt` (`LARP_WARM_BAD=0` ignores the list). |

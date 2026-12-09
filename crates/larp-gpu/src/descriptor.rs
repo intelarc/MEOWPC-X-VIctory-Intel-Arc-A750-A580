@@ -327,6 +327,11 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
+        if crate::host::is_intel()
+            && let Some(Some(host)) = self.host.take()
+        {
+            crate::host::retire(host);
+        }
     }
 }
 
