@@ -260,7 +260,14 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            // On an Intel card under Windows the pipeline nobody took goes once the
+            // submissions running now have finished (the fork cnf-larp-arc-b580's
+            // `ed0a635e`, #2246); on every other host here, as before.
+            if crate::host::is_intel() {
+                crate::host::retire(made);
+            } else {
+                drop(made);
+            }
         }
         {
             let (lock, done) = &DONE;

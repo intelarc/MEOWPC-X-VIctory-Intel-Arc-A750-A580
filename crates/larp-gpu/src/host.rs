@@ -2557,10 +2557,14 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
 
-/// An Intel card under Windows (not Wine), once the host device is up: where the fixes ported
-/// from upstream's Arc line (`release/arc-v1.3.1`) act.
+/// Set when the host device is made (before its first list): its adapter is Intel's and this
+/// is not Wine.
+static INTEL_WINDOWS_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An Intel card under Windows (not Wine), from the moment the host device is made: where the
+/// fixes ported from upstream's Arc line (`release/arc-v1.3.1`) act.
 pub(crate) fn is_intel() -> bool {
-    !on_wine() && host().is_some_and(Host::is_intel)
+    INTEL_WINDOWS_HOST.load(Ordering::SeqCst)
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
@@ -3363,6 +3367,9 @@ fn create() -> windows::core::Result<Host> {
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x8086);
+        // Before any list of this device is opened: `is_intel()` is read (and kept) by the list
+        // and allocator code from the first one on.
+        INTEL_WINDOWS_HOST.store(is_intel && !on_wine(), Ordering::SeqCst);
         if is_intel {
             // The translator's workarounds for Intel's Windows compiler (IGC). Under Wine the card's
             // shaders go through vkd3d-proton and Mesa instead, so they stay as before unless

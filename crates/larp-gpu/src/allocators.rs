@@ -22,9 +22,37 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// Whether each opened host list takes its own dedicated allocator instead of
+/// sharing one per thread/frame (`LARP_ALLOCATOR_PER_LIST`; on by default on an Intel
+/// card under Windows, `crate::host::is_intel`, off on every other host, whose lists
+/// take their allocators as before). From MaxiMaster3557's cnf-larp-arc-b580
+/// (`ed0a635e`, #2246).
+///
+/// On Intel Arc Battlemage (`32.0.101.9175`), sharing one allocator across many
+/// lists grows its command memory past the first 64 KiB piece (`0x8000_xxxx_f000`),
+/// triggering `DXGI_ERROR_DEVICE_HUNG` GPU page faults; paired with
+/// `LARP_LIST_CUT`, one allocator per list keeps every allocator within its
+/// first piece and `FREE` keeps all allocators alive for reuse.
+fn per_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => false,
+            Some("1" | "on" | "true") => true,
+            _ => crate::host::is_intel(),
+        };
+        if on {
+            tracing::info!(
+                "command allocators: one allocator per host list (LARP_ALLOCATOR_PER_LIST=0: share per thread/frame)"
+            );
+        }
+        on
+    })
+}
 
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
@@ -186,30 +214,36 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
-        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
-            let mut taken = taken.borrow_mut();
-            if taken.frame != frame {
-                taken.let_go();
-                taken.frame = frame;
-            }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
-            match found {
-                Some(p) => Ok(p),
-                None => {
-                    let p = take(kind, true)?;
-                    claim(&p, frame);
-                    taken.by_kind[kind].push(p.clone());
-                    Ok(p)
+    let pooled = if per_list() {
+        let p = take(kind, false)?;
+        claim(&p, frame);
+        p
+    } else {
+        TAKEN
+            .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+                let mut taken = taken.borrow_mut();
+                if taken.frame != frame {
+                    taken.let_go();
+                    taken.frame = frame;
                 }
-            }
-        })
-        .unwrap_or_else(|_| {
-            // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false)?;
-            claim(&p, frame);
-            Ok(p)
-        })?;
+                let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+                match found {
+                    Some(p) => Ok(p),
+                    None => {
+                        let p = take(kind, true)?;
+                        claim(&p, frame);
+                        taken.by_kind[kind].push(p.clone());
+                        Ok(p)
+                    }
+                }
+            })
+            .unwrap_or_else(|_| {
+                // The thread is ending: one allocator for this list alone.
+                let p = take(kind, false)?;
+                claim(&p, frame);
+                Ok(p)
+            })?
+    };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
     crate::profiler::add(crate::profiler::Metric::AllocLists, 1);
