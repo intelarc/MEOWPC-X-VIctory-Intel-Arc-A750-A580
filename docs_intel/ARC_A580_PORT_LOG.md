@@ -548,8 +548,30 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2R (2026-12-09) — `--no-rt` Daytime Car & Water Reflection Fixes + Trimmed Hardware `--lite-rt` (`LARP_RT=gi`) (`Cache: NONE`)
+
+- **Motivation:** Live testing of Phase 2Q (`larp_arc_a580_20261209_093823.log`, `18–23.8 FPS`, rock-solid `0.9 ms` frame-to-frame delta, `0 MiB` RT VRAM) confirmed restored car headlights and directional specular reflections (`389` directional/10s), but surfaced two daytime visual artifacts plus interest in a trimmed hardware RT mode:
+  1. **Dark backlit cars in daytime:** `LARP_AMBIENT_ONCE=1` multiplied shadow-region radiance samples by `was / now = 0` under `LARP_RT=0` (starving indirect light compared to `klbf-lab-main`), and aggressive negative-dot clamps (`0.2×` in `raise`, `0.1×` in `reflect_light`) crushed backlit car paint toward black.
+  2. **Frozen/stuck reflection on water:** `draw.rs` skipped `Role::Miss` on water (`116 water/alpha` skipped in 10 s), leaving the dropped `RaytraceVBuffer` water reflection buffer stuck on a stale frame.
+- **Changes (`Cache: NONE`, 0 PSO invalidations):**
+  - **Trimmed Hardware RT `Mode::LiteGi` (`LARP_RT=gi` / `--lite-rt`) + `PREFER_FAST_TRACE` ([`crates/larp-gpu/src/rt.rs`](../crates/larp-gpu/src/rt.rs)):**
+    - Runs real hardware BVH tracing for **GI** (`ScreenProbes_TraceRays_*`, `IrradianceCache_*`, `GatherVBuffer*`, `DeferredGather_*`) and **local-light shadows** (`CS_TraceShadowRays_*`, `RTDistantLODLightShadow`, `LaserLightShadowRaytracing`), while dropping the 7 heavy RT reflection shaders (`RaytraceVBuffer_*`, `PPR_Raytrace`) and 20 directional sun/distant RT shadow shaders (`RTShadowTrace32*`, `CS_RTDistantShadowTrace*`, `CS_RaytraceShadows_*`, keeping raster CSM sun shadows).
+    - Skips all BLAS triangle-position copy allocations and `TRIANGLES` compute dispatches in `Mode::LiteGi` and shrinks the sparse positions pool default from `512 MiB` to `16 MiB` (TLAS instance arrays only, `~1 MiB` mapped), eliminating ~250–512 MiB of RT VRAM.
+    - Ported `fast_trace_flags()` (`PREFER_FAST_TRACE` on static BLAS + TLAS, `LARP_RT_FAST_TRACE=0` disables) for faster Intel Xe-HPG ray traversal.
+    - Added `rt::reflections_active()` so `ambient::Role::Miss` + `Role::Radiance` still provide live car/water reflections under `Mode::LiteGi` while real RT GI runs untouched.
+  - **Daytime car shading & live water reflections ([`crates/larp-gpu/src/ambient.rs`](../crates/larp-gpu/src/ambient.rs), [`crates/larp-gpu/src/draw.rs`](../crates/larp-gpu/src/draw.rs)):**
+    - Raised backlit lower clamps (`0.2→0.45` + sky-hemisphere diffuse fill in `raise`; `0.1→0.35` + sky-dome reflection fill for `ray.y > 0` in `reflect_light`) while keeping night unwashed.
+    - Enabled `Role::Miss` on the water layer (`layer >= 2`, supporting `R11G11B10_FLOAT` and `R16G16B16A16_FLOAT`) with `Views::overwrite = true` (`sky = 0.0`) so stale water reflection textures are 100% overwritten with live dynamic sky/horizon reflections every frame.
+  - **Launcher presets ([`launch_larp_arc_a580.cmd`](../launch_larp_arc_a580.cmd), [`launch_larp_arc_a580_lite_rt.cmd`](../launch_larp_arc_a580_lite_rt.cmd)):** Removed `LARP_AMBIENT_ONCE=1` from `--no-rt` (matching `klbf-lab-main` daytime brightness), added `--lite-rt` (`LARP_RT=gi`, `LARP_RT_FAST_TRACE=1`, live specular/water reflections), and created `launch_larp_arc_a580_lite_rt.cmd`.
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`416 passed; 0 failed`** (all 9 `ambient.rs` HLSL passes + `LiteGi` allowlist & `runs_with_refl` tests).
+  - `cargo build --release --locked -p larp`: clean, 0 warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `0` graphics blobs invalidated**, `unwritten_blobs=0`, `exit=0`.
+
+---
+
 ## Upcoming Backlog
 
-1. Live gameplay test of Phase 2Q `--no-rt` (verify car headlights + local lights restored, 3D night depth/contrast, directional wet-road/car specular reflections, and unchanged 21–24 FPS / 0 VRAM spill).
+1. Live A/B test comparing `launch_larp_arc_a580_no_rt.cmd` (Phase 2R daytime cars + live water + headlights) vs `launch_larp_arc_a580_lite_rt.cmd` (real hardware RT GI + local shadows without 512 MiB positions pool / RT reflections).
 2. Port non-RT `Wave=NONE` compute replacements from VODKA (`b1317a69b11072be` radix sort, `#2806` shadow-mask atlas, `#3531` idle LDS, adapted `0908c3a8` `CS_CloudDensityField`, etc., `Cache: PARTIAL`, ~11 s `--prebuild-compute`).
 3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

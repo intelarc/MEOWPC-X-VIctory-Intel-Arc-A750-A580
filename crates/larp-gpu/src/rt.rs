@@ -113,11 +113,12 @@ use crate::sparse::{Class, Span, Sparse};
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    let default_mb = if mode() == Mode::LiteGi { 16 } else { POOL_MB };
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
+        .unwrap_or(default_mb);
     mb << 20
 }
 
@@ -197,12 +198,14 @@ static READY: OnceLock<Option<Ready>> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Hardware,
+    LiteGi,
     EmptyShadows,
     Drop,
 }
 
 fn parse_mode(value: &str) -> Mode {
     match value.trim().to_ascii_lowercase().as_str() {
+        "gi" | "lite" | "lite-rt" | "lite_rt" => Mode::LiteGi,
         "0" | "off" | "false" | "shadows" => Mode::EmptyShadows,
         "drop" => Mode::Drop,
         _ => Mode::Hardware,
@@ -212,6 +215,50 @@ fn parse_mode(value: &str) -> Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| parse_mode(&std::env::var("LARP_RT").unwrap_or_default()))
+}
+
+// Heavy RT reflection (`RaytraceVBuffer_*`, `PPR_Raytrace`) and directional sun/distant shadow
+// shaders dropped under `LARP_RT=gi` (`Mode::LiteGi`). Skipping `RaytraceVBuffer_*` eliminates
+// the 512 MiB triangle-position copy pool and per-BLAS copy dispatches while keeping real RT GI
+// (`ScreenProbes`, `IrradianceCache`, `GatherVBuffer`) and local-light shadows active.
+fn is_dropped_in_lite_gi(hash: &str) -> bool {
+    matches!(
+        hash,
+        // RT reflection tracers (require copied triangle positions) + PPR_Raytrace
+        "08e50a381bf0a55d"
+            | "0fa0a1fcb90a8d21"
+            | "381ef16494cc782d"
+            | "41d9434155880e8a"
+            | "6d7fe7745ab9c6d8"
+            | "8e5d070d8d4793ea"
+            | "be59cd593738e557"
+            // Directional sun / distant RT shadows (raster CSM handles sun shadows)
+            | "0873f80dd84a3c5c"
+            | "51ada146938b49a2"
+            | "1250dc0656b3c091"
+            | "221925bf9ed4e06e"
+            | "22f3f0f74693bff9"
+            | "43ce3255529b200a"
+            | "534b3645dd344ab2"
+            | "693d1d787d4a22eb"
+            | "7ec122fc9eedf367"
+            | "813783478ebb80e6"
+            | "881646f629ed5b13"
+            | "9701445db7a7e2f9"
+            | "9ad3577822ed8af2"
+            | "a41f0b553a07e79d"
+            | "a96bb7e19625fc8d"
+            | "b1e1f8b58b12a8bb"
+            | "c2d3fdeffa839418"
+            | "d50c03da6d935d87"
+            | "e9c39e7efe3c508d"
+            | "fb515ca95d694c18"
+            | "ffd9788ba9fec033"
+            | "17829ac71aab4e8d"
+            | "a1b20bc47e3c9597"
+            | "afeea48bbb9913ad"
+            | "e8c962358d862e3f"
+    )
 }
 
 // Local-light shadow ray shaders (car headlights, streetlights, spotlights, distant LOD & laser lights).
@@ -302,14 +349,19 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
-/// Whether full hardware host ray tracing is active (false when disabled via `LARP_RT=0`/`drop`, unhooked, or <Tier 1.1).
+/// Whether hardware host ray tracing for GI/shadows is active (`Hardware` or `LiteGi`).
 pub(crate) fn active() -> bool {
+    matches!(mode(), Mode::Hardware | Mode::LiteGi) && ready().is_some()
+}
+
+/// Whether hardware RT reflections (`RaytraceVBuffer_*`) are active (false in `LiteGi` and `--no-rt`).
+pub(crate) fn reflections_active() -> bool {
     mode() == Mode::Hardware && ready().is_some()
 }
 
 fn make_ready() -> Option<Ready> {
     match mode() {
-        Mode::Hardware => {}
+        Mode::Hardware | Mode::LiteGi => {}
         Mode::EmptyShadows => {
             init_empty_only();
             return None;
@@ -339,7 +391,14 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    if mode() == Mode::LiteGi {
+        tracing::info!(
+            mb = size >> 20,
+            "host ray tracing: LiteGi (LARP_RT=gi) active — GI + local shadows on hardware BVH, triangle copies & RT reflections/sun shadows skipped"
+        );
+    } else {
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
@@ -1313,6 +1372,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
+    if mode() == Mode::LiteGi && is_dropped_in_lite_gi(hash) {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let ready = made();
     let Some(ready) = ready else {
         if let Some(empty) = empty_only() && is_local_shadow_shader(hash) {
@@ -1836,7 +1899,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    if mode() != Mode::Hardware {
+    if !matches!(mode(), Mode::Hardware | Mode::LiteGi) {
         return None;
     }
     let mut s = heap_slots();
@@ -2743,6 +2806,22 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Prefer fast ray traversal on static BLAS and TLAS builds (`LARP_RT_FAST_TRACE=0` disables).
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+    });
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    if enabled && (top || flags & allow_update == 0) {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2758,7 +2837,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3405,6 +3484,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // build: positions of before, bounded by that copy's own counts.
             let range = if job.top {
                 job.array.clone()
+            } else if mode() == Mode::LiteGi {
+                // `Mode::LiteGi` drops all `RaytraceVBuffer_*` shaders that read copied triangle
+                // positions: skip BLAS position-copy allocations and `TRIANGLES` compute passes.
+                None
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
                 let own = m
@@ -5307,10 +5390,13 @@ mod live_parts_tests {
 
     #[test]
     fn empty_shadow_mode_parsing_and_shader_allowlist() {
-        use super::{Mode, is_local_shadow_shader, parse_mode};
+        use super::{Mode, is_dropped_in_lite_gi, is_local_shadow_shader, parse_mode};
 
         assert_eq!(parse_mode(""), Mode::Hardware);
         assert_eq!(parse_mode("hardware"), Mode::Hardware);
+        assert_eq!(parse_mode("gi"), Mode::LiteGi);
+        assert_eq!(parse_mode("lite"), Mode::LiteGi);
+        assert_eq!(parse_mode("lite-rt"), Mode::LiteGi);
         assert_eq!(parse_mode("0"), Mode::EmptyShadows);
         assert_eq!(parse_mode("off"), Mode::EmptyShadows);
         assert_eq!(parse_mode("false"), Mode::EmptyShadows);
@@ -5324,5 +5410,11 @@ mod live_parts_tests {
         assert!(!is_local_shadow_shader("0f9382de73901605")); // ScreenProbes_TraceRays
         assert!(!is_local_shadow_shader("08e50a381bf0a55d")); // RaytraceVBuffer
         assert!(!is_local_shadow_shader("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
+
+        assert!(is_dropped_in_lite_gi("08e50a381bf0a55d")); // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+        assert!(is_dropped_in_lite_gi("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
+        assert!(is_dropped_in_lite_gi("be59cd593738e557")); // PPR_Raytrace
+        assert!(!is_dropped_in_lite_gi("0f9382de73901605")); // ScreenProbes_TraceRays (kept for GI)
+        assert!(!is_dropped_in_lite_gi("0e64f14fae060d04")); // CS_TraceShadowRays_Quarter (kept for local shadows)
     }
 }

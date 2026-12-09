@@ -7158,8 +7158,13 @@ impl State {
             _ => 0,
         };
         let alpha_too = !std::env::var("LARP_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        let water_too = !crate::rt::reflections_active()
+            && !std::env::var("LARP_AMBIENT_SPECULAR_WATER").is_ok_and(|v| v.trim() == "0");
+        let is_water = role == Role::Miss && layer >= 2;
         if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || (alpha_too && layer == crate::ambient::MISS_ALPHA)
+                || (water_too && is_water))
         {
             crate::ambient::note_miss(MissNote::Water);
             return false;
@@ -7214,7 +7219,7 @@ impl State {
                 if let Some(found) =
                     self.ambient_entry(heap_key, host, used, ResourceType::Uav, (u.slot, u.table_offset_dwords))
                     && found.0.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                    && found.0.Format.0 == 26
+                    && matches!(found.0.Format.0, 10 | 26)
                 {
                     image = Some(found);
                     break;
@@ -7225,7 +7230,7 @@ impl State {
         let without_depth = |of: &D3D12_RESOURCE_DESC, img: D3D12_GPU_DESCRIPTOR_HANDLE| {
             role == Role::Miss
                 && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && of.Format.0 == 26
+                && matches!(of.Format.0, 10 | 26)
                 && crate::ambient::without_depth(
                     list,
                     &Views {
@@ -7234,6 +7239,7 @@ impl State {
                         size: [of.Width as u32, of.Height],
                         slices: 1,
                         depth_size: [of.Width as u32, of.Height],
+                        overwrite: is_water,
                     },
                 )
         };
@@ -7356,7 +7362,11 @@ impl State {
             }
             return bound;
         };
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format_ok = match role {
+            Role::Resolve => of.Format.0 == 42,
+            Role::Miss => matches!(of.Format.0, 10 | 26),
+            _ => of.Format.0 == 26,
+        };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         let sizes = match role {
             Role::Miss => {
@@ -7373,7 +7383,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
+        if !format_ok || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "ambient: skipped (unexpected image format or dimensions)");
             if without_depth(&of, img) {
                 crate::ambient::note_miss(MissNote::Bound);
@@ -7402,6 +7412,7 @@ impl State {
                 size: [of.Width as u32, of.Height],
                 slices: u32::from(of.DepthOrArraySize),
                 depth_size: [seen.Width as u32, seen.Height],
+                overwrite: is_water,
             },
         );
         if let Some((_, back)) = &bracket {
@@ -7417,7 +7428,7 @@ impl State {
 fn miss_left_out(keep: Option<bool>, estimated: impl FnOnce() -> bool) -> bool {
     match keep {
         Some(keep) => !keep,
-        None => !crate::rt::active() && !estimated(),
+        None => !crate::rt::reflections_active() && !estimated(),
     }
 }
 

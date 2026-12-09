@@ -106,11 +106,36 @@ pub(crate) fn on(role: Role) -> bool {
         return false;
     }
     let rt_on = crate::rt::active();
-    runs(role, true, matches!(set, Set::Estimate(_)), rt_on, rt_on && rt_band().is_some())
+    let refl_on = crate::rt::reflections_active();
+    runs_with_refl(
+        role,
+        true,
+        matches!(set, Set::Estimate(_)),
+        rt_on,
+        rt_on && rt_band().is_some(),
+        refl_on,
+        specular().is_some(),
+    )
 }
 
+#[cfg(test)]
 fn runs(role: Role, any: bool, estimate: bool, rt_on: bool, band: bool) -> bool {
+    runs_with_refl(role, any, estimate, rt_on, band, rt_on, false)
+}
+
+fn runs_with_refl(
+    role: Role,
+    any: bool,
+    estimate: bool,
+    rt_on: bool,
+    band: bool,
+    refl_on: bool,
+    spec_on: bool,
+) -> bool {
     if rt_on {
+        if !refl_on && spec_on && matches!(role, Role::Miss | Role::Radiance) {
+            return true;
+        }
         band && estimate && matches!(role, Role::Resolve | Role::Radiance)
     } else {
         any
@@ -467,8 +492,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         sum += wgt;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 3.0 * all);
+    float3 found = all + 1.8 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.35 * all, 2.8 * all);
+    // Sky-dome reflection fill for upward reflection vectors (car paint, glass, water) so backlit
+    // vehicles do not collapse into black silhouettes while dark nights stay unwashed.
+    float sky_up = saturate(ray.y * 0.65 + 0.35);
+    found = max(found, cells[CELLS].rgb * lerp(0.25, 0.85, sky_up * sky_up));
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
@@ -573,8 +602,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
+    found = all + 1.0 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found = clamp(found, 0.45 * all, 2.2 * all);
+    // Preserve sky-hemisphere diffuse bounce on backlit surfaces (cars/peds facing the camera).
+    float3 sky_fill = cells[CELLS].rgb * lerp(0.30, 0.70, saturate(n.y * 0.5 + 0.5));
+    found = max(found, sky_fill * 0.65);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     if (floor_level > 0.0) {
@@ -753,6 +785,9 @@ pub(crate) struct Views {
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
     pub(crate) depth_size: [u32; 2],
+    /// When true (water reflection layer), force `sky = 0.0` so stale frozen RT reflection pixels
+    /// are completely overwritten with live dynamic reflections.
+    pub(crate) overwrite: bool,
 }
 
 struct Said {
@@ -865,7 +900,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     list.keep(&pass.points);
     let mut words = [0u32; WORDS];
     words[0] = share.to_bits();
-    words[1] = sky.to_bits();
+    words[1] = if views.overwrite { 0.0f32 } else { sky }.to_bits();
     let l = &list.list;
     crate::cardzones::own(list, "layer: ambient stand-in");
     uav_barrier(list, false);
@@ -889,7 +924,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         return false;
     };
     let (level, constant) = match (role, set(), specular()) {
-        (Role::Miss, _, Some(s)) => (s.share, s.sky),
+        (Role::Miss, _, Some(s)) => (s.share, if views.overwrite { 0.0 } else { s.sky }),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
@@ -1052,5 +1087,11 @@ mod tests {
         assert!(runs(Role::Radiance, true, true, true, true));
         assert!(!runs(Role::Air, true, true, true, true));
         assert!(!runs(Role::Miss, true, true, true, true));
+        // LiteGi: hardware GI active (`rt_on=true`), hardware reflections off (`refl_on=false`):
+        // specular Role::Miss + Role::Radiance run while Role::Resolve stays off for real RT GI.
+        assert!(runs_with_refl(Role::Miss, true, false, true, false, false, true));
+        assert!(runs_with_refl(Role::Radiance, true, false, true, false, false, true));
+        assert!(!runs_with_refl(Role::Resolve, true, false, true, false, false, true));
+        assert!(!runs_with_refl(Role::Air, true, false, true, false, false, true));
     }
 }

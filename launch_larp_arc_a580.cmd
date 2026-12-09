@@ -12,6 +12,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 ::     launch_larp_arc_a580.cmd --hold            (wait on menu hold until preload finishes)
 ::     launch_larp_arc_a580.cmd --no-hold         (default: skip menu hold; compile on demand)
 ::     launch_larp_arc_a580.cmd --no-rt
+::     launch_larp_arc_a580.cmd --lite-rt         (LARP_RT=gi: RT GI + local shadows, no 512 MB positions pool / RT reflections)
 ::     launch_larp_arc_a580.cmd --profile         (LARP_CARD_TIMES=1 GPU pass profiler)
 ::     launch_larp_arc_a580.cmd --dred
 ::     launch_larp_arc_a580.cmd "C:\Path\To\game_scarlett_master.exe"
@@ -72,9 +73,17 @@ if /i "%~1"=="--no-rt" (
     if not defined LARP_AMBIENT_FLOOR set "LARP_AMBIENT_FLOOR=0.016"
     if not defined LARP_AMBIENT_AIR set "LARP_AMBIENT_AIR=1.5"
     if not defined LARP_AMBIENT_AIR_ROOM set "LARP_AMBIENT_AIR_ROOM=1"
-    if not defined LARP_AMBIENT_ONCE set "LARP_AMBIENT_ONCE=1"
-    if not defined LARP_AMBIENT_HOLD set "LARP_AMBIENT_HOLD=0.35"
+    if not defined LARP_AMBIENT_HOLD set "LARP_AMBIENT_HOLD=0.25"
     if not defined LARP_AMBIENT_CHROMA_SCRUB set "LARP_AMBIENT_CHROMA_SCRUB=1"
+    if not defined LARP_AMBIENT_SPECULAR set "LARP_AMBIENT_SPECULAR=0.8,0.15"
+    if not defined LARP_AMBIENT_SPECULAR_BOUND set "LARP_AMBIENT_SPECULAR_BOUND=1"
+    if not defined LARP_RAYMISS_ESTIMATED set "LARP_RAYMISS_ESTIMATED=1"
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--lite-rt" (
+    set "LARP_RT=gi"
+    if not defined LARP_RT_FAST_TRACE set "LARP_RT_FAST_TRACE=1"
     if not defined LARP_AMBIENT_SPECULAR set "LARP_AMBIENT_SPECULAR=0.8,0.15"
     if not defined LARP_AMBIENT_SPECULAR_BOUND set "LARP_AMBIENT_SPECULAR_BOUND=1"
     if not defined LARP_RAYMISS_ESTIMATED set "LARP_RAYMISS_ESTIMATED=1"
