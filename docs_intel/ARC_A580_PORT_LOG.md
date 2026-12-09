@@ -570,8 +570,28 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2S (2026-12-09) — LiteGi 8 GB BVH VRAM Reserve (`pager.rs`) & 7 `Wave=NONE` Non-RT Compute Shader Replacements (`Cache: PARTIAL`)
+
+- **Motivation:** Live A/B log comparison between `--lite-rt` (`100553.log`, `16.0 FPS` med, `5.8–30.0 FPS`, `max_ms 100.9 ms`, `7546/7939 MiB` DXGI Dedicated vs `7292 MiB` budget, `RT pool 121–309 MiB`) and `--no-rt` (`101136.log`, `20.6 FPS` med, `12.0–27.0 FPS`, `max_ms 64.2 ms`, `6871/7090 MiB` under budget, `RT pool 0 MiB`) showed that `--lite-rt` matches full-RT visual fidelity (real GI + local shadows + live directional water/car reflections `535/10s`, `0 skipped`) while its only pacing dips came from ~300 MiB of BVH memory pushing DXGI slightly over 7.3 GiB when `--stream-budget` was set to `3000 MB`.
+- **Changes (`Cache: PARTIAL` — 7 compute blobs only, `0` graphics PSOs invalidated):**
+  - **LiteGi 8 GB BVH VRAM reserve ([`crates/larp-gpu/src/rt.rs`](../crates/larp-gpu/src/rt.rs), [`crates/larp-gpu/src/pager.rs`](../crates/larp-gpu/src/pager.rs)):** Added `rt::is_lite_gi()` and `pager::auto_category_target_for_mode()` subtracting `512 MiB` (`LITE_GI_SMALL_CARD_RESERVE`, floored at `1800 MiB`, `<10 GiB` adapters only) from the streamed category target under `LARP_RT=gi` (e.g., `3000 -> 2488 MB`) while keeping the native `3977 MB` total pool intact for phone/map/UI. Leaves `--no-rt`, full RT, and `>=10 GiB` GPUs unchanged. Added unit tests covering `<10 GiB` reserve, floor clamping, and `>=10 GiB` passthrough.
+  - **7 `Wave=NONE` non-RT compute replacements ported from `skuza-oss/vodka` and adapted for Intel Arc A580 ([`shaders/replace/`](../shaders/replace/)):** Adapted all 6 NVIDIA `[WaveSize(32)]` shaders to wave-size-agnostic `Wave=NONE` (preventing SIMD32 GRF spill into 8 MB L2) and `#include "view_heap_layout.hlsli"` (1M + 2M descriptor heap compatibility), plus `b1317a69b11072be` (already `Wave=NONE`):
+    - `f0c91b4d2578f5bf.compute.hlsl` (`CS_GenerateMaterialMasks`, `24,304 B` DXIL, 4-lane quad `WaveReadLaneAt(v, lane ^ 1/2)` valid across SIMD8/16/32)
+    - `940c2635dc1312f4.compute.hlsl` (Screen-Space Radiance Probe GI — SSS/translucent, `20,724 B` DXIL)
+    - `2dc364df5d3278b8.compute.hlsl` (Screen-Space Radiance Probe GI sampling, `18,324 B` DXIL)
+    - `34fb51b8a0312e82.compute.hlsl` (Temporal GI reprojection & accumulation, `15,244 B` DXIL)
+    - `0908c3a85098c08c.compute.hlsl` (`CS_CloudDensityField`, `5,776 B` DXIL, 4–6× fewer cloud texture samples)
+    - `b1317a69b11072be.compute.hlsl` (256-bucket 8-bit MSB radix histogram + prefix sum + scatter, `3,500 B` DXIL, 4 TGSM barriers)
+    - `a25ed0e3d4d521ba.compute.hlsl` (`CS_ProjectionIteration` 3D Poisson Jacobi, `3,400 B` DXIL, 1 TGSM barrier + native `isnan`)
+- **Verification:**
+  - `dxc.exe -dumpbin` on all 7 `target/shader-replace/*.compute.dxil`: confirmed **`Wave=NONE`** on all 7.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`usable=103`, `refused=0`**, **`compiled 7, cached 2,672, unwritten_blobs 0` (`8.7 s`, `exit=0`)** — all 7 replaced and compiled into live Arc A580 IGC pipeline blobs with `0` graphics PSOs invalidated.
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`416 passed; 0 failed`**.
+  - `cargo build --release --locked -p larp`: clean, 0 warnings.
+
+---
+
 ## Upcoming Backlog
 
-1. Live A/B test comparing `launch_larp_arc_a580_no_rt.cmd` (Phase 2R daytime cars + live water + headlights) vs `launch_larp_arc_a580_lite_rt.cmd` (real hardware RT GI + local shadows without 512 MiB positions pool / RT reflections).
-2. Port non-RT `Wave=NONE` compute replacements from VODKA (`b1317a69b11072be` radix sort, `#2806` shadow-mask atlas, `#3531` idle LDS, adapted `0908c3a8` `CS_CloudDensityField`, etc., `Cache: PARTIAL`, ~11 s `--prebuild-compute`).
-3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
+1. Live gameplay test of Phase 2S on both `launch_larp_arc_a580_lite_rt.cmd` (verify DXGI Dedicated stays under 7.3 GiB budget with zero `5.8 FPS` spill dips + GPU uplift from the 7 `Wave=NONE` compute shaders) and `launch_larp_arc_a580_no_rt.cmd`.
+2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

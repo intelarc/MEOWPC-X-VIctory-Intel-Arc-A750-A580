@@ -359,6 +359,11 @@ pub(crate) fn reflections_active() -> bool {
     mode() == Mode::Hardware && ready().is_some()
 }
 
+/// Whether `LARP_RT=gi` (`Mode::LiteGi`) is selected (used by `pager` to reserve BVH VRAM headroom on 8 GB GPUs).
+pub(crate) fn is_lite_gi() -> bool {
+    mode() == Mode::LiteGi
+}
+
 fn make_ready() -> Option<Ready> {
     match mode() {
         Mode::Hardware | Mode::LiteGi => {}

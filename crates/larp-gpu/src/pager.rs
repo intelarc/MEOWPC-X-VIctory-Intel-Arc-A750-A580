@@ -177,14 +177,29 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
+/// Extra streamed-category VRAM reserve on `<10 GiB` cards when `LARP_RT=gi` (`Mode::LiteGi`)
+/// keeps hardware BVHs resident (~300 MiB BLAS/TLAS + driver overhead) so DXGI stays under budget.
+const LITE_GI_SMALL_CARD_RESERVE: u64 = 512 << 20;
+const LITE_GI_MIN_CATEGORY_TARGET: u64 = 1800 << 20;
+
+#[cfg(test)]
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    if asked != 0 {
-        return asked;
-    }
-    if physical == 0 || physical >= (10 << 30) {
+    auto_category_target_for_mode(asked, process_budget, physical, false)
+}
+
+fn auto_category_target_for_mode(asked: u64, process_budget: u64, physical: u64, lite_gi: bool) -> u64 {
+    let base = if asked != 0 {
+        asked
+    } else if physical == 0 || physical >= (10 << 30) {
         return 0;
+    } else {
+        (process_budget.min(physical) / 3) & !0xFFFF
+    };
+    if lite_gi && physical > 0 && physical < (10 << 30) && base > LITE_GI_MIN_CATEGORY_TARGET {
+        base.saturating_sub(LITE_GI_SMALL_CARD_RESERVE).max(LITE_GI_MIN_CATEGORY_TARGET) & !0xFFFF
+    } else {
+        base
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -227,11 +242,22 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_categories() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let raw_asked = ASKED.load(Relaxed) & !0xFFFF;
+    let lite_gi = crate::rt::is_lite_gi();
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_category_target(asked, process, physical);
+    let asked = auto_category_target_for_mode(raw_asked, process, physical, lite_gi);
+    let source = if lite_gi && physical > 0 && physical < (10 << 30) {
+        if raw_asked != 0 {
+            "--stream-budget minus 512 MB LiteGi BVH reserve"
+        } else {
+            "auto for this card's memory minus 512 MB LiteGi BVH reserve"
+        }
+    } else if raw_asked != 0 {
+        "--stream-budget"
+    } else {
+        "auto for this card's memory"
+    };
     if asked == 0 {
         return;
     }
@@ -1368,6 +1394,11 @@ mod tests {
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 0, 0), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
+        // LiteGi reserves 512 MiB of category headroom on <10 GiB GPUs even with an explicit target,
+        // without starving below 1800 MiB or touching >=10 GiB cards.
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 7300 * MIB, 8 << 30, true), 2488 * MIB);
+        assert_eq!(auto_category_target_for_mode(2000 * MIB, 7300 * MIB, 8 << 30, true), 1800 * MIB);
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 16 << 30, 16 << 30, true), 3000 * MIB);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
