@@ -217,14 +217,12 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| parse_mode(&std::env::var("LARP_RT").unwrap_or_default()))
 }
 
-// Heavy RT reflection (`RaytraceVBuffer_*`, `PPR_Raytrace`) and directional sun/distant shadow
-// shaders dropped under `LARP_RT=gi` (`Mode::LiteGi`). Skipping `RaytraceVBuffer_*` eliminates
-// the 512 MiB triangle-position copy pool and per-BLAS copy dispatches while keeping real RT GI
-// (`ScreenProbes`, `IrradianceCache`, `GatherVBuffer`) and local-light shadows active.
-fn is_dropped_in_lite_gi(hash: &str) -> bool {
+// Heavy RT reflection tracers (`RaytraceVBuffer_*`, `PPR_Raytrace`) dropped under `LARP_RT=gi`
+// (`Mode::LiteGi`). Skipping these eliminates the 512 MiB triangle-position copy pool and per-BLAS
+// copy dispatches while `ambient::Role::Miss` supplies sky/ambient specular reflections.
+fn is_lite_gi_dropped_reflection(hash: &str) -> bool {
     matches!(
         hash,
-        // RT reflection tracers (require copied triangle positions) + PPR_Raytrace
         "08e50a381bf0a55d"
             | "0fa0a1fcb90a8d21"
             | "381ef16494cc782d"
@@ -232,8 +230,16 @@ fn is_dropped_in_lite_gi(hash: &str) -> bool {
             | "6d7fe7745ab9c6d8"
             | "8e5d070d8d4793ea"
             | "be59cd593738e557"
-            // Directional sun / distant RT shadows (raster CSM handles sun shadows)
-            | "0873f80dd84a3c5c"
+    )
+}
+
+// Directional sun / distant RT shadow shaders bound to the 256-byte empty TLAS under `Mode::LiteGi`
+// (instead of dropping their dispatches, which leaves temporal shadow & tile-flag UAVs unwritten/stale).
+// Rays miss immediately in <0.05 ms and cleanly write unshadowed `1.0` + `fully lit` tile flags.
+fn is_lite_gi_empty_shadow(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0873f80dd84a3c5c"
             | "51ada146938b49a2"
             | "1250dc0656b3c091"
             | "221925bf9ed4e06e"
@@ -1409,7 +1415,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
-    if mode() == Mode::LiteGi && is_dropped_in_lite_gi(hash) {
+    if mode() == Mode::LiteGi && is_lite_gi_dropped_reflection(hash) {
         count(hash, P_DROPPED);
         return None;
     }
@@ -1431,6 +1437,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
+    if mode() == Mode::LiteGi && is_lite_gi_empty_shadow(hash) {
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -5466,7 +5477,9 @@ mod live_parts_tests {
 
     #[test]
     fn empty_shadow_mode_parsing_and_shader_allowlist() {
-        use super::{Mode, is_dropped_in_lite_gi, is_local_shadow_shader, parse_mode};
+        use super::{
+            Mode, is_lite_gi_dropped_reflection, is_lite_gi_empty_shadow, is_local_shadow_shader, parse_mode,
+        };
 
         assert_eq!(parse_mode(""), Mode::Hardware);
         assert_eq!(parse_mode("hardware"), Mode::Hardware);
@@ -5487,11 +5500,13 @@ mod live_parts_tests {
         assert!(!is_local_shadow_shader("08e50a381bf0a55d")); // RaytraceVBuffer
         assert!(!is_local_shadow_shader("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
 
-        assert!(is_dropped_in_lite_gi("08e50a381bf0a55d")); // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
-        assert!(is_dropped_in_lite_gi("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
-        assert!(is_dropped_in_lite_gi("be59cd593738e557")); // PPR_Raytrace
-        assert!(!is_dropped_in_lite_gi("0f9382de73901605")); // ScreenProbes_TraceRays (kept for GI)
-        assert!(!is_dropped_in_lite_gi("0e64f14fae060d04")); // CS_TraceShadowRays_Quarter (kept for local shadows)
+        assert!(is_lite_gi_dropped_reflection("08e50a381bf0a55d")); // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+        assert!(is_lite_gi_dropped_reflection("be59cd593738e557")); // PPR_Raytrace
+        assert!(!is_lite_gi_dropped_reflection("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled uses empty TLAS
+        assert!(is_lite_gi_empty_shadow("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
+        assert!(is_lite_gi_empty_shadow("1250dc0656b3c091")); // RTShadowTrace32TemporalHQ_Tiled
+        assert!(!is_lite_gi_empty_shadow("0f9382de73901605")); // ScreenProbes_TraceRays (kept on real BVH)
+        assert!(!is_lite_gi_empty_shadow("0e64f14fae060d04")); // CS_TraceShadowRays_Quarter (kept on real BVH)
     }
 
     #[test]

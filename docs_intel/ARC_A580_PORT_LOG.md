@@ -705,8 +705,25 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2Y (2026-12-10) — Revert Cold PSO Eviction, Fix `LiteGi` Unwritten Shadow UAVs & Tighten 8 GB `LiteGi` Stream Reserve (`Cache: NONE`)
+
+- **Findings from live run `234519.log` (`1664×936`, `--lite-rt`) vs `232235.log`:**
+  1. **Intel `igd12umd64.dll` does not return `no_pool` VRAM on `ID3D12PipelineState` drop:** Evicting `800` graphics PSOs (cutting `live_graphics` from `2,608` down to `1,278`) left `no_pool` unchanged (`2,716 MiB` vs `2,689 MiB`), while reloading `428` evicted PSOs (`53.5%` thrash rate) introduced `draw_bind(thr) = 597 ms` spikes and bumped dropped draws/frame (`107 -> 139`). `LARP_KEPT_SWEEP=1` worked cleanly (`62` stale buffer slots swept, `0` errors) and is kept.
+  2. **Stale/corrupted dark horizontal sawtooth shadows on `--lite-rt`:** `Mode::LiteGi` previously returned `None` (dropping the dispatch completely) for all 25 directional/sun/distant RT shadow shaders (`RTShadowTrace32TemporalHQ_*`, `CS_RTDistantShadowTrace*`, `RaytraceShadows_Shared`, `CS_RaytraceShadows_Mixed`), leaving their shadow visibility, tile-classification flag, and penumbra radius UAVs unwritten/stale.
+  3. **`1664×936` + `LiteGi` WDDM paging cliff (`17×` ~600 ms spikes):** With `no_pool ≈ 2,690 MiB` and fixed pools (`~2,839 MiB`), the previous `512 MiB` reserve left `category target = 2,488 MiB` (`Streamed + Geometry = 2,219 MiB`), pushing `DXGI Dedicated` to `7,870–8,066 / 7,140 MiB` (`110–113%`).
+- **Changes (`Cache: NONE`, zero shader/blob key changes):**
+  1. **Reverted cold graphics PSO eviction (`crates/larp-gpu/src/{pipeline/make.rs,pipeline.rs,draw.rs,host.rs}`):** Restored the zero-lock `OnceLock<Option<HostPipeline>>` residency path while retaining `LARP_KEPT_SWEEP=1` in `launch_larp_arc_a580.cmd`.
+  2. **Empty-TLAS sun/distant shadows in `Mode::LiteGi` ([`crates/larp-gpu/src/rt.rs`](../crates/larp-gpu/src/rt.rs)):** Split `is_dropped_in_lite_gi` into `is_lite_gi_dropped_reflection` (7 `RaytraceVBuffer_*` + `PPR_Raytrace` tracers stay dropped; `ambient::Role::Miss` supplies specular reflections) and `is_lite_gi_empty_shadow` (25 sun/distant/GI shadow tracers bind `ready.empty_gpu` instead of dropping, writing clean `1.0` unshadowed + `fully lit` tile flag `32` + `0.0` filter radius in `<0.05 ms` so downstream shadow denoisers fast-path skip).
+  3. **Tightened `<10 GiB` `LiteGi` streaming reserve ([`crates/larp-gpu/src/pager.rs`](../crates/larp-gpu/src/pager.rs)):** Raised `LITE_GI_SMALL_CARD_RESERVE` from `512 MiB` to `1,280 MiB` (`LITE_GI_MIN_CATEGORY_TARGET` `1,800 -> 1,536 MiB`), lowering `3,000 MiB` `settings.ini` target from `2,488 -> 1,720 MiB` to keep `1664×936` + `LiteGi` under the `7,140 MiB` DXGI budget.
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1 -q`: **`468 passed; 0 failed`** (updated `empty_shadow_mode_parsing_and_shader_allowlist` and `auto_category_target_only_lowers_small_cards_without_an_asked_budget`).
+  - `cargo build --release --locked -p larp`: clean, `0` warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `unwritten_blobs 0`, `8.8 s`, `exit=0`** (`Cache: NONE` verified on live Arc A580).
+
+---
+
 ## Upcoming Backlog
 
-1. Live gameplay test of Phase 2X (at `1664×936` and `1280×720`): verify `pipelines: evicted cold graphics PSOs` + `LARP_KEPT_SWEEP=1` keep `no_pool` and `DXGI Dedicated` below the `7,140 MiB` WDDM paging cliff without reload hitches.
+1. Live gameplay test of Phase 2Y (`1664×936` & `1280×720`, `--lite-rt`): verify (a) WDDM 600 ms paging spikes gone (`DXGI Dedicated <= 7,140 MiB` with `category target = 1,720 MiB`), and (b) black serrated shadows on building walls/glass resolved by empty-TLAS shadow UAV initialization (if any artifact remains on building walls, check `43e24028d4a1faef.pixel.hlsl` `sqrt(1 - sqrt(f0))` clamping and `LARP_RT_SANITIZE=0` A/B).
 2. If any heavy-mesh GPU delta remains, isolate with `LARP_COMMITTED_GUARD=0` and `--profile` (`LARP_CARD_TIMES=1`) on the 6 VODKA `128`-thread `.mesh.hlsl` replacements.
 3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

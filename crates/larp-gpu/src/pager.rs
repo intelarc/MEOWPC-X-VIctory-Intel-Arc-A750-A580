@@ -178,9 +178,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
 /// Extra streamed-category VRAM reserve on `<10 GiB` cards when `LARP_RT=gi` (`Mode::LiteGi`)
-/// keeps hardware BVHs resident (~300 MiB BLAS/TLAS + driver overhead) so DXGI stays under budget.
-const LITE_GI_SMALL_CARD_RESERVE: u64 = 512 << 20;
-const LITE_GI_MIN_CATEGORY_TARGET: u64 = 1800 << 20;
+/// keeps hardware BVHs + driver overhead under the 8 GB DXGI budget without WDDM paging spikes.
+const LITE_GI_SMALL_CARD_RESERVE: u64 = 1280 << 20;
+const LITE_GI_MIN_CATEGORY_TARGET: u64 = 1536 << 20;
 
 #[cfg(test)]
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
@@ -249,9 +249,9 @@ fn lower_categories() {
     let asked = auto_category_target_for_mode(raw_asked, process, physical, lite_gi);
     let source = if lite_gi && physical > 0 && physical < (10 << 30) {
         if raw_asked != 0 {
-            "--stream-budget minus 512 MB LiteGi BVH reserve"
+            "--stream-budget minus 1280 MB LiteGi BVH reserve"
         } else {
-            "auto for this card's memory minus 512 MB LiteGi BVH reserve"
+            "auto for this card's memory minus 1280 MB LiteGi BVH reserve"
         }
     } else if raw_asked != 0 {
         "--stream-budget"
@@ -1394,10 +1394,10 @@ mod tests {
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 0, 0), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
-        // LiteGi reserves 512 MiB of category headroom on <10 GiB GPUs even with an explicit target,
-        // without starving below 1800 MiB or touching >=10 GiB cards.
-        assert_eq!(auto_category_target_for_mode(3000 * MIB, 7300 * MIB, 8 << 30, true), 2488 * MIB);
-        assert_eq!(auto_category_target_for_mode(2000 * MIB, 7300 * MIB, 8 << 30, true), 1800 * MIB);
+        // LiteGi reserves 1280 MiB of category headroom on <10 GiB GPUs even with an explicit target,
+        // without starving below 1536 MiB or touching >=10 GiB cards.
+        assert_eq!(auto_category_target_for_mode(3000 * MIB, 7300 * MIB, 8 << 30, true), 1720 * MIB);
+        assert_eq!(auto_category_target_for_mode(2000 * MIB, 7300 * MIB, 8 << 30, true), 1536 * MIB);
         assert_eq!(auto_category_target_for_mode(3000 * MIB, 16 << 30, 16 << 30, true), 3000 * MIB);
     }
 
