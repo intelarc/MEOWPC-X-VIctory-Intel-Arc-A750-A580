@@ -2542,6 +2542,17 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
 }
 
+/// Whether the host's adapter is Intel's, by vendor alone (`VendorId == 0x8086`): Intel's
+/// Windows driver and Mesa ANV under vkd3d-proton alike. `false` until the host is made;
+/// asked once it is.
+pub(crate) fn is_intel_vendor() -> bool {
+    static INTEL: OnceLock<bool> = OnceLock::new();
+    match INTEL.get() {
+        Some(&intel) => intel,
+        None => host_if_initialized().is_some_and(|h| *INTEL.get_or_init(|| h.is_intel())),
+    }
+}
+
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
