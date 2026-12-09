@@ -445,7 +445,24 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2L (2026-12-09) — Stage 2 Compute Shader Replacements & Per-Hash `Wave=NONE` Unpinning (`CS_GenerateRayBinOffsets` + `CS_Gather_Classified`)
+
+- **Goal (`Cache: PARTIAL`, per-hash only — 0 graphics PSO invalidations):** Eliminate the top remaining wave32-pinned / barrier-heavy compute passes on Arc A580 (`~12.7 ms/frame` combined in `041716.log`) without touching `larp_shader::sources()` or invalidating any of the ~81k cached graphics blobs.
+- **Changes:**
+  1. **`shaders/replace/2809db6c31de483d.compute.hlsl` & `9d1d228b02e56a96.compute.hlsl` (`CS_GenerateRayBinOffsets`, `1.21 + 1.34 = 2.55 ms/frame`):**
+     - Replaced translated `WaveSize=32` / 20-barrier / 27-dword-TGSM two-half-wave shaders with clean wave-size-agnostic (`Wave=NONE`) HLSL using native `WaveActiveSum` / `WaveIsFirstLane` `InterlockedAdd` / `WaveReadLaneFirst` / `WavePrefixSum` (`0` barriers, `0` TGSM, DXIL `9,408 -> 3,328 B` and `9,452 -> 3,348 B`, `-65%`).
+  2. **`crates/larp-shader/src/emit/by_hash/code.rs` (`CS_Gather_Classified` ×8 variants, incl. `87df99711607dd60` `5.66 ms` + `915ed81ea580a276` `4.49 ms` = `10.15 ms/frame`):**
+     - All 8 `WaveSize=32`-pinned `CS_Gather_Classified` variants (`87df99711607dd60`, `915ed81ea580a276`, `5d31643ffcd84085`, `919bafe017d59512`, `90f66a7ce8cd6085`, `a76402b7158613cf`, `037ba4fa5aecbf89`, `0a4eca09cad151c0`) round-tripped uniform scalar fog-volume loop state through `v100` (`v_mov_b32 v100, s2` -> `v_readfirstlane_b32 s2, v100`; `v_mov_b32 v100, s6|s20` -> `v_readfirstlane_b32 s3, v100`) inside a per-lane branch, blocking `try_unpin_w32_agnostic`.
+     - Added per-FNV-1a `by_hash::CODE` entries (hashed per-program via `rules_for`, outside `larp_shader::sources()`) to keep `s2`/`s3` directly in SGPRs. All 8 variants now automatically unpin to `Wave=NONE` (`0` barriers, `waveActiveBit` only), matching their fast `Wave=NONE` siblings (`776d835d`, `8bbcbda6`).
+- **Verification:**
+  - `cargo build --release --locked -p larp` clean (96 usable replacements, `refused=0`).
+  - Offline DXIL 1.9 + live Arc A580 pipeline validation on all 12 `CS_GenerateRayBinOffsets` + `CS_Gather_Classified` containers: `12 emitted, 12 validated, 12 pipelines`, `refused=0`, all 12 verified `WaveSize=NONE` and `0` barriers via `dxc -dumpbin`.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **exact `10` compute pipelines compiled (`3+5+0+2`), `2,669` compute cached, `0` graphics blobs invalidated**, `unwritten_blobs=0`, `13.8 s`, `exit=0`.
+  - Unit tests: `larp-shader` `34 passed; 0 failed` (`--skip ::gpu::`), `larp-gpu` `404 passed; 0 failed` (`--test-threads=1`).
+
+---
+
 ## Upcoming Backlog
 
-1. Stage 2 (`shaders/replace/`, 0 graphics PSO invalidations): write `Wave=NONE` HLSL replacements for `CS_GenerateRayBinOffsets` (`2809db6c`, `9d1d228b`, `2.55 ms`) and `CS_Gather_Classified` (`87df9971`, `915ed81e`, `776d835d`, `8bbcbda6`, `14.59 ms`).
+1. Live A/B frame-time check (`--profile` optional) for Stage 1 (`d6a7b0d`) + Stage 2 (`CS_GenerateRayBinOffsets` + 8× `CS_Gather_Classified` `Wave=NONE`).
 2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

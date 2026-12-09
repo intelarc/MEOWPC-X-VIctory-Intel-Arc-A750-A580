@@ -759,5 +759,67 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             // 1d8 s_nop 0
         ],
     },
+    // CS_Gather_Classified (8 variants: 87df99711607dd60, 915ed81ea580a276, 5d31643ffcd84085,
+    // 919bafe017d59512, 90f66a7ce8cd6085, a76402b7158613cf, 037ba4fa5aecbf89, 0a4eca09cad151c0):
+    // native Wave32 volumetric-fog gather passes. Their fog-volume loops round-trip uniform scalar
+    // loop state through VGPR v100 (`v_mov_b32 v100, s2` -> `v_readfirstlane_b32 s2, v100` at
+    // base+0x20; `v_mov_b32 v100, s6|s20` -> `v_readfirstlane_b32 s3, v100` at base+0xa0) inside
+    // a per-lane branch, which blocks wave-size-agnostic unpinning (`try_unpin_w32_agnostic`) even
+    // though both loops are purely scalar over `WaveActiveBitOr` masks and out-of-volume lanes
+    // evaluate to zero weight. Keeping s2 in s2 and carrying s3 directly in s3 removes the two
+    // redundant `v_readfirstlane_b32` round-trips; v100 is overwritten immediately after each
+    // site (+0x24, +0xc8) and s3 is dead at +0x88/+0x90 (last read at +0x7c and inner loop end).
+    // 87df99711607dd60 & 915ed81ea580a276 (base 0x1970)
+    Code { len: 20096, fnv: 0xffd0_bbc4_79ed_3391, from: 0x1970, to: 0x1974, every_host: true, words: &[] },
+    Code { len: 20096, fnv: 0xffd0_bbc4_79ed_3391, from: 0x1980, to: 0x1984, every_host: true, words: &[] },
+    Code { len: 20096, fnv: 0xffd0_bbc4_79ed_3391, from: 0x1990, to: 0x1994, every_host: true, words: &[] },
+    Code { len: 20096, fnv: 0xffd0_bbc4_79ed_3391, from: 0x19f8, to: 0x19fc, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 20096, fnv: 0xffd0_bbc4_79ed_3391, from: 0x1a00, to: 0x1a04, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 20096, fnv: 0xffd0_bbc4_79ed_3391, from: 0x1a10, to: 0x1a14, every_host: true, words: &[] },
+    Code { len: 20096, fnv: 0xafb9_3828_e0c0_f4d3, from: 0x1970, to: 0x1974, every_host: true, words: &[] },
+    Code { len: 20096, fnv: 0xafb9_3828_e0c0_f4d3, from: 0x1980, to: 0x1984, every_host: true, words: &[] },
+    Code { len: 20096, fnv: 0xafb9_3828_e0c0_f4d3, from: 0x1990, to: 0x1994, every_host: true, words: &[] },
+    Code { len: 20096, fnv: 0xafb9_3828_e0c0_f4d3, from: 0x19f8, to: 0x19fc, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 20096, fnv: 0xafb9_3828_e0c0_f4d3, from: 0x1a00, to: 0x1a04, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 20096, fnv: 0xafb9_3828_e0c0_f4d3, from: 0x1a10, to: 0x1a14, every_host: true, words: &[] },
+    // 5d31643ffcd84085 & 919bafe017d59512 (base 0x1a10)
+    Code { len: 20224, fnv: 0xdc59_81cd_a5eb_dad0, from: 0x1a10, to: 0x1a14, every_host: true, words: &[] },
+    Code { len: 20224, fnv: 0xdc59_81cd_a5eb_dad0, from: 0x1a20, to: 0x1a24, every_host: true, words: &[] },
+    Code { len: 20224, fnv: 0xdc59_81cd_a5eb_dad0, from: 0x1a30, to: 0x1a34, every_host: true, words: &[] },
+    Code { len: 20224, fnv: 0xdc59_81cd_a5eb_dad0, from: 0x1a98, to: 0x1a9c, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 20224, fnv: 0xdc59_81cd_a5eb_dad0, from: 0x1aa0, to: 0x1aa4, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 20224, fnv: 0xdc59_81cd_a5eb_dad0, from: 0x1ab0, to: 0x1ab4, every_host: true, words: &[] },
+    Code { len: 20224, fnv: 0xd6db_3ae6_d59e_18d4, from: 0x1a10, to: 0x1a14, every_host: true, words: &[] },
+    Code { len: 20224, fnv: 0xd6db_3ae6_d59e_18d4, from: 0x1a20, to: 0x1a24, every_host: true, words: &[] },
+    Code { len: 20224, fnv: 0xd6db_3ae6_d59e_18d4, from: 0x1a30, to: 0x1a34, every_host: true, words: &[] },
+    Code { len: 20224, fnv: 0xd6db_3ae6_d59e_18d4, from: 0x1a98, to: 0x1a9c, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 20224, fnv: 0xd6db_3ae6_d59e_18d4, from: 0x1aa0, to: 0x1aa4, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 20224, fnv: 0xd6db_3ae6_d59e_18d4, from: 0x1ab0, to: 0x1ab4, every_host: true, words: &[] },
+    // 90f66a7ce8cd6085 & a76402b7158613cf (base 0x1cd0)
+    Code { len: 20864, fnv: 0x9af4_2d6a_3cdc_d625, from: 0x1cd0, to: 0x1cd4, every_host: true, words: &[] },
+    Code { len: 20864, fnv: 0x9af4_2d6a_3cdc_d625, from: 0x1ce0, to: 0x1ce4, every_host: true, words: &[] },
+    Code { len: 20864, fnv: 0x9af4_2d6a_3cdc_d625, from: 0x1cf0, to: 0x1cf4, every_host: true, words: &[] },
+    Code { len: 20864, fnv: 0x9af4_2d6a_3cdc_d625, from: 0x1d58, to: 0x1d5c, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 20864, fnv: 0x9af4_2d6a_3cdc_d625, from: 0x1d60, to: 0x1d64, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 20864, fnv: 0x9af4_2d6a_3cdc_d625, from: 0x1d70, to: 0x1d74, every_host: true, words: &[] },
+    Code { len: 20864, fnv: 0x00c9_0f16_cdf2_ff8d, from: 0x1cd0, to: 0x1cd4, every_host: true, words: &[] },
+    Code { len: 20864, fnv: 0x00c9_0f16_cdf2_ff8d, from: 0x1ce0, to: 0x1ce4, every_host: true, words: &[] },
+    Code { len: 20864, fnv: 0x00c9_0f16_cdf2_ff8d, from: 0x1cf0, to: 0x1cf4, every_host: true, words: &[] },
+    Code { len: 20864, fnv: 0x00c9_0f16_cdf2_ff8d, from: 0x1d58, to: 0x1d5c, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 20864, fnv: 0x00c9_0f16_cdf2_ff8d, from: 0x1d60, to: 0x1d64, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 20864, fnv: 0x00c9_0f16_cdf2_ff8d, from: 0x1d70, to: 0x1d74, every_host: true, words: &[] },
+    // 037ba4fa5aecbf89 & 0a4eca09cad151c0 (base 0x1d70)
+    Code { len: 21056, fnv: 0x2b64_95a4_ad38_c572, from: 0x1d70, to: 0x1d74, every_host: true, words: &[] },
+    Code { len: 21056, fnv: 0x2b64_95a4_ad38_c572, from: 0x1d80, to: 0x1d84, every_host: true, words: &[] },
+    Code { len: 21056, fnv: 0x2b64_95a4_ad38_c572, from: 0x1d90, to: 0x1d94, every_host: true, words: &[] },
+    Code { len: 21056, fnv: 0x2b64_95a4_ad38_c572, from: 0x1df8, to: 0x1dfc, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 21056, fnv: 0x2b64_95a4_ad38_c572, from: 0x1e00, to: 0x1e04, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 21056, fnv: 0x2b64_95a4_ad38_c572, from: 0x1e10, to: 0x1e14, every_host: true, words: &[] },
+    Code { len: 21056, fnv: 0x9ccb_b331_1cfd_eb9c, from: 0x1d70, to: 0x1d74, every_host: true, words: &[] },
+    Code { len: 21056, fnv: 0x9ccb_b331_1cfd_eb9c, from: 0x1d80, to: 0x1d84, every_host: true, words: &[] },
+    Code { len: 21056, fnv: 0x9ccb_b331_1cfd_eb9c, from: 0x1d90, to: 0x1d94, every_host: true, words: &[] },
+    Code { len: 21056, fnv: 0x9ccb_b331_1cfd_eb9c, from: 0x1df8, to: 0x1dfc, every_host: true, words: &[0xBE83_0306] },
+    Code { len: 21056, fnv: 0x9ccb_b331_1cfd_eb9c, from: 0x1e00, to: 0x1e04, every_host: true, words: &[0xBE83_0314] },
+    Code { len: 21056, fnv: 0x9ccb_b331_1cfd_eb9c, from: 0x1e10, to: 0x1e14, every_host: true, words: &[] },
 ]
 }
