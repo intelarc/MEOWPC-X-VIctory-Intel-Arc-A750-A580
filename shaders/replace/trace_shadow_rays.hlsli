@@ -27,6 +27,7 @@
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
 #include "view_heap_layout.hlsli"
+#include "rq_budget.hlsli"
 
 struct BindlessCBV_1_1_1
 {

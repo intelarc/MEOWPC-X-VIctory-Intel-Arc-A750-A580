@@ -166,6 +166,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// (larp-on-arc) `battlemage/`: the program with its ray queries' candidates bounded
+    /// (`rq_budget.hlsli`), which the Arc B-series runs in place of this one.
+    bmg: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -217,7 +220,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "battlemage", "battlemage/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -579,7 +582,29 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut bmg) = load_variant(&dir.join("battlemage").join(&fname), file, "battlemage", refused) {
+            bmg.wide = load_variant(
+                &dir.join("battlemage").join("heap-2097152").join(&fname),
+                file,
+                "battlemage wide",
+                refused,
+            )
+            .map(Box::new);
+            file.bmg = Some(Box::new(bmg));
+        }
     }
+}
+
+/// (larp-on-arc) Whether the B-series copies (`battlemage/`) are used: on an Arc B-series once
+/// the host device is up (before it, nothing is known and the plain copy is used), unless
+/// `LARP_BATTLEMAGE_RQ_BUDGET=0`.
+fn battlemage_copies() -> bool {
+    crate::host::initialized(crate::host::host_cell()).is_some()
+        && crate::host::intel_family() == Some(crate::host::IntelFamily::Battlemage)
+        && !matches!(
+            std::env::var("LARP_BATTLEMAGE_RQ_BUDGET").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
 }
 
 /// The file names of `paths` (those that are not valid Unicode left out).
@@ -792,6 +817,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        bmg: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1102,6 +1128,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 o3_variant?
             }
         }
+    } else if let Some(bmg) = base.bmg.as_deref().filter(|_| battlemage_copies()) {
+        pick_heap_variant(bmg)?
     } else {
         o3_variant?
     };
