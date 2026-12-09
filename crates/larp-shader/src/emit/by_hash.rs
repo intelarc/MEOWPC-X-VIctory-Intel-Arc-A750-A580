@@ -502,7 +502,8 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
 /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
 /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32,
 /// `intersect.rs` for BVH ops, `lower/perm.rs` for `v_perm_b32`/`v_movrel*`,
-/// and `counted.rs` for backward branches); [`NO_RULES`] when none applies.
+/// `counted.rs` for backward branches; tag 18, larp-on-arc: `alike.rs` + `own_bits.rs` for
+/// native wave32 CS under wave unpinning); [`NO_RULES`] when none applies.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
@@ -663,6 +664,18 @@ fn rules_digest_with_scoped(
     }
     if program.is_some_and(|p| tag13_gate(p, host_wave32)) {
         push_tag!(13);
+        f.bytes(scoped_own_bits);
+        any = true;
+    }
+    // (larp-on-arc) Tag 18: `[WaveSize(32)]` unpinning (`try_unpin_w32_agnostic`, Intel
+    // hosts with SIMD8/16) reads `own_bits.rs` and `alike.rs` for native wave32 compute
+    // programs that tags 12 and 13 do not cover.
+    if super::lower::wave_unpin_on()
+        && (8..32).contains(&super::lower::host_min_wave())
+        && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && !p.wave64)
+    {
+        push_tag!(18);
+        f.bytes(scoped_alike);
         f.bytes(scoped_own_bits);
         any = true;
     }

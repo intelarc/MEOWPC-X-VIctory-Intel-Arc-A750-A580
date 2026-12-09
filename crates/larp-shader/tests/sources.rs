@@ -191,6 +191,11 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
+        // larp-on-arc wave unpinning (by_hash tag 18).
+        ("emit/lower.rs", "let mut own_bits_w32: Option<super::own_bits::OwnBits> = None;"),
+        ("emit/lower.rs", "let mut alike_w32: Option<Option<super::alike::Alike>> = None;"),
+        ("emit/lower.rs", "let ob = own_bits_w32.get_or_insert_with(|| super::own_bits::find(p, st));"),
+        ("emit/lower.rs", "let al = alike_w32.get_or_insert_with(|| super::alike::find(p, st, &res.waterfall.reads));"),
         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
         ("emit/lower.rs", ".bvh(inst, b, i)"),
