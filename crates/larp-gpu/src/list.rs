@@ -349,19 +349,25 @@ fn keep_command_memory() -> bool {
     })
 }
 
-/// Work-unit cap per host list (`LARP_LIST_CUT`, default `256` on an Intel card under
-/// Windows, `crate::host::is_intel`, `0` = no cut on every other host) so no host list /
-/// allocator runs past the first 64 KiB piece of its command memory (the fork's
-/// `ed0a635e`, as [`keep_command_memory`]). With 0, [`maybe_cut`] returns at once: a
-/// title's list is recorded into the host lists it was before.
+/// Work-unit cap per host list (`LARP_LIST_CUT`; default `256` on an Intel card under
+/// Windows other than Alchemist, `0` = no cut on Alchemist and every other host) so no
+/// host list / allocator runs past the first 64 KiB piece of its command memory (the
+/// fork's `ed0a635e`, for Battlemage page faults, as [`keep_command_memory`]). With 0,
+/// [`maybe_cut`] returns at once: a title's list is recorded into the host lists it was
+/// before.
+///
+/// Alchemist (Xe-HPG: A750/A580) is left uncut: on an A750 (driver 32.0.101.9175,
+/// 10 Dec 2026) the cut made ~514 host lists a frame, their `Close` and submission took
+/// the frame (card idle ~80 ms of 223 ms at 10k draws, 4.5 fps); uncut, 180 lists, the
+/// card 100% busy, 121 ms (8.2 fps), no device loss.
 fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
-        let units = match std::env::var("LARP_LIST_CUT").ok().as_deref().map(str::trim) {
-            Some(v) => v.parse::<u32>().unwrap_or(0),
-            None if crate::host::is_intel() => 256,
-            None => 0,
-        };
+        let units = list_cut_for(
+            std::env::var("LARP_LIST_CUT").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if units > 0 {
             tracing::warn!(
                 units,
@@ -371,6 +377,31 @@ fn list_cut() -> u32 {
         }
         units
     })
+}
+
+/// [`list_cut`]'s units from `LARP_LIST_CUT` and the host: a set value wins; else 256
+/// on a native-Windows Intel card that is not Alchemist, 0 otherwise.
+fn list_cut_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> u32 {
+    match env.map(str::trim) {
+        Some(v) => v.parse::<u32>().unwrap_or(0),
+        None if intel && !xe_hpg => 256,
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+mod list_cut_tests {
+    use super::list_cut_for;
+
+    #[test]
+    fn alchemist_is_not_cut_battlemage_is_and_the_switch_wins() {
+        assert_eq!(list_cut_for(None, true, true), 0, "Alchemist: no cut");
+        assert_eq!(list_cut_for(None, true, false), 256, "other Intel (Battlemage): cut");
+        assert_eq!(list_cut_for(None, false, false), 0, "not Intel: no cut");
+        assert_eq!(list_cut_for(Some("256"), true, true), 256, "set value on Alchemist");
+        assert_eq!(list_cut_for(Some(" 0 "), true, false), 0, "set 0 on Battlemage");
+        assert_eq!(list_cut_for(Some("x"), true, false), 0, "unreadable: no cut");
+    }
 }
 
 /// Units charged for a mesh dispatch / indirect mesh draw under [`list_cut`]
