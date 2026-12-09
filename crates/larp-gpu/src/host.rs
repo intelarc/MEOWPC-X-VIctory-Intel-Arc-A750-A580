@@ -3436,6 +3436,9 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// `rest_mesh()` in `Bind` mode only overwrote the bound PSO (`SetPipelineState`),
+    /// leaving descriptor heaps, root signatures, and render targets intact.
+    pipeline_dirty: std::sync::atomic::AtomicBool,
     /// True while a mesh-shader PSO is currently bound on this command list.
     /// Intel Windows D3D12 drivers hang (`0x887A0005`/`0x887A0006`) if a mesh
     /// pipeline stays bound across copies, clears, compute dispatches, barriers,
@@ -7957,6 +7960,7 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                pipeline_dirty: std::sync::atomic::AtomicBool::new(false),
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -12073,6 +12077,7 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.pipeline_dirty.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12378,6 +12383,10 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    pub(crate) fn pipeline_dirty_left(&self) -> bool {
+        self.pipeline_dirty.load(Ordering::Relaxed) && self.pipeline_dirty.swap(false, Ordering::Relaxed)
+    }
+
     pub(crate) fn mark_mesh_bound(&self, bound: bool) {
         self.mesh_bound.store(bound, Ordering::Relaxed);
     }
@@ -12406,7 +12415,11 @@ impl HostList {
                 self.list.DrawInstanced(0, 0, 0, 0);
             }
         }
-        self.pass_state.store(true, Ordering::Relaxed);
+        if mode == MeshRestMode::Draw {
+            self.pass_state.store(true, Ordering::Relaxed);
+        } else {
+            self.pipeline_dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     /// At submission: the list that runs just before this one with the
@@ -17983,7 +17996,11 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                // On <=8 GiB cards leave Pool::Copies at WDDM NORMAL so cold title buffers
+                // do not crowd out active RTs/DSVs and streamed textures.
+                if !(crate::cardmem::small_card() && pool == Pool::Copies) {
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                }
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -18036,7 +18053,9 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                        if !crate::cardmem::small_card() {
+                            crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                        }
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -19098,6 +19117,7 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            pipeline_dirty: std::sync::atomic::AtomicBool::new(false),
             mesh_bound: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),

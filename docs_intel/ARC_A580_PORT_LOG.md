@@ -430,6 +430,22 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2K (2026-12-09) — Stage 1 Independent-Audit Fixes (`rest_mesh` `pipeline_dirty`, Profiler Hitch Fix & Small-Card Residency Unpin)
+
+- **Root causes caught by independent second-opinion audit (`041716.log`):**
+  1. `LARP_GPU_PROF=auto` armed `cardzones::draws_by_pipeline()` every 60th frame, emitting ~2,000+ `EndQuery(TIMESTAMP)` `PIPE_CONTROL` drains on Xe-HPG (`+23–55 ms` hitch every ~4.5 s and falsely inflating `gfx_q` from `~68–74 ms` to `107.7 ms`).
+  2. `HostList::rest_mesh()` under default `MeshRestMode::Bind` only called `SetPipelineState(pso)` yet unconditionally set `pass_state = true`, forcing redundant `SetDescriptorHeaps` (`STATE_BASE_ADDRESS` flush) + `OMSetRenderTargets` (render-pass/HiZ flush) on every barrier and `mesh -> compute` transition.
+  3. `heaps::Kind::Card` (`Pool::Geometry`, `632–812 MiB`) pinned cold geometry at `Priority::Critical` and `host.rs` pinned `Pool::Copies` (`~650 MiB`) at `Priority::Elevated`, hard-pinning `~6.2 GiB` out of `7.1 GiB` Dedicated VRAM while `15.5 GiB` Shared RAM sat empty.
+  4. `settings.ini` had `frame_generation = 3x` saved from an earlier toggle.
+- **Changes (`Cache: NONE`, 0 PSO invalidations):**
+  - `crates/larp-gpu/src/cardzones.rs`, `launch_larp_arc_a580.cmd`: restricted `draws_by_pipeline()` to explicit `LARP_CARD_TIMES=1` (`--profile`) and defaulted `LARP_GPU_PROF=0` for normal play (`--profile` sets `LARP_GPU_PROF=auto`).
+  - `crates/larp-gpu/src/{host.rs,draw.rs}`: added `HostList::pipeline_dirty` for `MeshRestMode::Bind` so `rest_mesh()` only clears `self.host_pipeline` (keeping `pass_state` strictly for `MeshRestMode::Draw` / `twin_out`) and consumes `pipeline_dirty_left()` before immediate compute `SetPipelineState`.
+  - `crates/larp-gpu/src/{heaps.rs,sparse.rs,host.rs}`: added `heaps::Kind::CardStreamed` for `Pool::Geometry` (WDDM `NORMAL` residency priority + immediate empty-heap release on `<10 GiB` cards) and left `Pool::Copies` (`uav_buffer` / `owned_title_buffer`) at WDDM `NORMAL` on `<10 GiB` cards.
+  - Local `settings.ini`: reverted `frame_generation = 2x` and tuned safe secondary knobs (`rt_lod_light_shadows = off`, `rt_dynamic_shadows = off`, `shadow_grass_shadows = low`, `shadow_long_shadows = off`, `shadow_particle_shadows = off`, `ssro_sample_count = 1`, `tree_tessellation_enabled = off`, `pom_quality = low`, `hair_gpu_memory_budget = low`, `small_cull_threshold = 1`) while keeping RTGI and primary/local shadow qualities at `default`.
+
+---
+
 ## Upcoming Backlog
 
-1. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
+1. Stage 2 (`shaders/replace/`, 0 graphics PSO invalidations): write `Wave=NONE` HLSL replacements for `CS_GenerateRayBinOffsets` (`2809db6c`, `9d1d228b`, `2.55 ms`) and `CS_Gather_Classified` (`87df9971`, `915ed81e`, `776d835d`, `8bbcbda6`, `14.59 ms`).
+2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

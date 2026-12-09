@@ -3224,6 +3224,8 @@ impl State {
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
             self.set_again(list);
+        } else if list.pipeline_dirty_left() {
+            self.host_pipeline = 0;
         }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
@@ -3271,6 +3273,7 @@ impl State {
         if self.host_pipeline != p.pso.as_raw() as usize {
             if compute {
                 list.rest_mesh();
+                let _ = list.pipeline_dirty_left();
             }
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };

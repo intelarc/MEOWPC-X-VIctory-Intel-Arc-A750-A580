@@ -83,6 +83,7 @@ if /i "%~1"=="--dred" (
 )
 if /i "%~1"=="--profile" (
     set "LARP_CARD_TIMES=1"
+    set "LARP_GPU_PROF=auto"
     shift
     goto :parse_args
 )
@@ -150,6 +151,7 @@ if "%LARP_SKIP_MENU_HOLD%"=="1" if not defined LARP_PRELOAD_THREADS set "LARP_PR
 if not defined LARP_PATCH_CLZERO         set "LARP_PATCH_CLZERO=1"
 if not defined LARP_PATCH_WAITS          set "LARP_PATCH_WAITS=1"
 if not defined LARP_PIPELINE_WAIT_MS     set "LARP_PIPELINE_WAIT_MS=16"
+if not defined LARP_GPU_PROF             set "LARP_GPU_PROF=0"
 :: Optional overrides:
 ::   set LARP_RT=0                  (disable DXR 1.1 RT for A/B)
 ::   set LARP_LANE_PAIRS=1          (re-enable LanePairs rule on Intel; off by default to avoid IGC hang)
