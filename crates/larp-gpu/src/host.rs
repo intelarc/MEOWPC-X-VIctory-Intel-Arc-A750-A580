@@ -32,6 +32,7 @@ mod cardwait;
 const INTEL: u32 = 0x8086;
 static INTEL_HOST: AtomicBool = AtomicBool::new(false);
 static INTEL_VENDOR: AtomicBool = AtomicBool::new(false);
+static INTEL_XE_HPG: AtomicBool = AtomicBool::new(false);
 
 /// Intel GPU on native Windows (`VendorId == 0x8086 && !on_wine()`).
 pub(crate) fn is_intel() -> bool {
@@ -43,8 +44,17 @@ pub(crate) fn is_intel_vendor() -> bool {
     INTEL_VENDOR.load(Ordering::Relaxed)
 }
 
+/// Intel Arc Alchemist (Xe-HPG / DG2, `DeviceId 0x56xx`), exempt from Arc B580 (Xe2) driver workarounds.
+pub(crate) fn is_intel_xe_hpg() -> bool {
+    INTEL_XE_HPG.load(Ordering::Relaxed)
+}
+
 fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
     (vendor == INTEL && !wine, vendor == INTEL)
+}
+
+fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && (device_id & 0xff00) == 0x5600
 }
 
 fn driver_version_text(umd: u64) -> String {
@@ -67,6 +77,9 @@ fn intel_host_is_vendor_8086_and_windows_only_for_the_driver_flag() {
     assert_eq!(intel_for(INTEL, true), (false, true));
     assert_eq!(intel_for(0x10de, false), (false, false));
     assert_eq!(intel_for(0x1002, false), (false, false));
+    assert!(is_xe_hpg_device(INTEL, 0x56a2));
+    assert!(!is_xe_hpg_device(INTEL, 0xe20b));
+    assert!(!is_xe_hpg_device(0x10de, 0x56a2));
 }
 
 /// Resource states without the console's own bits (compression hints from
@@ -3233,13 +3246,14 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let vendor = adapter
+        let (vendor, device_id) = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .map_or(0, |d| d.VendorId);
+            .map_or((0, 0), |d| (d.VendorId, d.DeviceId));
         let (intel_win, intel_vendor) = intel_for(vendor, !native);
         INTEL_HOST.store(intel_win, Ordering::Relaxed);
         INTEL_VENDOR.store(intel_vendor, Ordering::Relaxed);
+        INTEL_XE_HPG.store(is_xe_hpg_device(vendor, device_id), Ordering::Relaxed);
         larp_shader::emit::set_host_intel(vendor == INTEL);
         let driver = native
             .then(|| adapter.as_ref().and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok()))
@@ -3247,8 +3261,10 @@ fn create() -> windows::core::Result<Host> {
             .map_or_else(|| "unknown".to_owned(), |umd| driver_version_text(umd as u64));
         tracing::info!(
             vendor = format_args!("{vendor:#06x}"),
+            device = format_args!("{device_id:#06x}"),
             is_intel = is_intel(),
             intel_vendor = is_intel_vendor(),
+            xe_hpg = is_intel_xe_hpg(),
             wine = !native,
             driver = %driver,
             "host device: adapter vendor"

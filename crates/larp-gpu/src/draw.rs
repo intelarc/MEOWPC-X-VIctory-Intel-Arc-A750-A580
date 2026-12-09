@@ -3237,9 +3237,11 @@ impl State {
         }
         self.host_rests = rests;
         self.host_pipeline = 0;
-        self.host_roots[0] = 0;
-        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw && self.topology_set {
-            emit_topology(list, self.topology);
+        if crate::mesh_rest::mode() == crate::mesh_rest::Mode::Draw {
+            self.host_roots[0] = 0;
+            if self.topology_set {
+                emit_topology(list, self.topology);
+            }
         }
     }
 

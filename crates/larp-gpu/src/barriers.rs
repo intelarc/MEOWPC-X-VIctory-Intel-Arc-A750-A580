@@ -1201,7 +1201,7 @@ fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> boo
 }
 
 fn exposure_flush(list: &HostList, hash: &str) {
-    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel(), hash) {
+    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel() && !crate::host::is_intel_xe_hpg(), hash) {
         return;
     }
     list.noted_barrier();

@@ -161,7 +161,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
     let Some(rest) = rest() else { return false };
     // SAFETY: an open list and live objects.
     unsafe {
-        list.SetGraphicsRootSignature(&rest.root);
+        if mode == Mode::Draw {
+            list.SetGraphicsRootSignature(&rest.root);
+        }
         list.SetPipelineState(&rest.pso);
         if mode == Mode::Draw {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);

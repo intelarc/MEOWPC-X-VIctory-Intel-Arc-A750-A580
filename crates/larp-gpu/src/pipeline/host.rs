@@ -142,7 +142,7 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// is no integer one and has write mask 0 also gets a blend that writes what
 /// is there ([`host_blend_for`]).
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
-    host_blend_for(blend, targets, crate::host::is_intel())
+    host_blend_for(blend, targets, crate::host::is_intel() && !crate::host::is_intel_xe_hpg())
 }
 
 /// [`host_blend`] for a host that is (`intel`) or is not an Intel card under

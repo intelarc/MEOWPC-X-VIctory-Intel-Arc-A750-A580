@@ -647,8 +647,26 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2V (2026-12-09) — Xe-HPG Gating of Arc B580 Workarounds (`host_blend`, `mesh_rest` `Bind`, `EXPOSURE_FLUSH`) (`Cache: NONE`)
+
+- **Root causes diagnosed in live run `223815.log` vs baseline `103414.log`:**
+  1. **37 multi-second title hitches (`300–2,956 ms`, `154.4 s` total blocked, `created_in_play_compiled=97`, `35/37` spikes matched 1:1 with `+compiled > 0`):** `accb28b` (`host_blend_for`) rewrote `RenderTargetWriteMask == 0` on non-integer RTs into `BlendEnable=TRUE, 0*src+1*dst, WriteMask=ALL` inside `Create*PipelineState` without changing `GraphicsState::describe()` (`blobs::name()`). Incremental `--prebuild` skipped ~90.5k pre-2T blobs as `cached`, and Intel D3D12 rejected those cached blobs in play due to `BlendState` mismatch, triggering cold synchronous IGC compiles on title threads. The same no-op blend also forced full ROP read-modify-write traffic on masked MRTs across Arc A580's 8 MB L2 cache, contributing to clean-frame GPU slowdown (`17.5 -> 24.1 ms` at `4k–6k` draws; `23.2 -> 33.3 ms` at `6k–7.5k` draws).
+  2. **`mesh_rest::record` (`f94dd2f`):** Called `SetGraphicsRootSignature(&rest.root)` + cleared `host_roots[0] = 0` `35–58×/frame` even in `Mode::Bind` (where no draw runs), inflating `draw_bind(thr)` (`59.0 -> 79.9 ms` med) vs Phase 2S `SetPipelineState`-only `Bind`.
+  3. **`EXPOSURE_FLUSH` (`8c87086`):** Inserted two global `SYNC_ALL -> SYNC_COMPUTE_SHADING` pipeline drains per frame (Arc B580 workaround unused on A580).
+- **Changes (`Cache: NONE`, preserves all Arc B580 / Xe2 `0xE2xx` workarounds):**
+  - `crates/larp-gpu/src/host.rs`: added `is_intel_xe_hpg()` (`VendorId == 0x8086 && (DeviceId & 0xff00) == 0x5600`), logged `device=` and `xe_hpg=` at startup, and added unit test coverage (`0x56a2` vs `0xe20b`).
+  - `crates/larp-gpu/src/pipeline/host.rs`: gated `host_blend_for` masked-RT rewrite behind `is_intel() && !is_intel_xe_hpg()`.
+  - `crates/larp-gpu/src/{mesh_rest.rs,draw.rs}`: restricted `SetGraphicsRootSignature(&rest.root)` and `self.host_roots[0] = 0` to `Mode::Draw`, restoring lightweight `SetPipelineState`-only `Mode::Bind`.
+  - `crates/larp-gpu/src/barriers.rs`: gated `EXPOSURE_FLUSH` (`SYNC_ALL`) default behind `is_intel() && !is_intel_xe_hpg()` (retaining compute-only `EXPOSURE_WAIT` and `LARP_EXPOSURE_WAIT=0|1` override).
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`463 passed; 0 failed`**.
+  - `cargo build --release --locked -p larp`: clean, `0` warnings.
+  - Purged the `2,422` post-2T blobs written under B580 `host_blend` (`333` from `223815` + `2,089` from `223647`/2U prebuilds) and ran `cmd /c launch_larp_arc_a580.cmd --prebuild`: confirmed `device=0x56a2 xe_hpg=true`, **`compiled 3,182, cached 90,136, bad 1, unwritten_blobs 0` in `66.8 s` (`exit=0`, `attempts=1`)**.
+
+---
+
 ## Upcoming Backlog
 
-1. Live gameplay test of Phases 2T + 2U on `launch_larp_arc_a580_lite_rt.cmd` and `launch_larp_arc_a580_no_rt.cmd` (measure FPS uplift from the 14 `Wave=NONE` graphics shaders + NVMe DirectStorage load speedup + verify hair rendering with `2d0cace65bc05bb2` and zero exposure/RT hangs).
-2. Optional `--prebuild` incremental warm (warms any remaining late-world PSO variants of the 14 graphics shaders; existing ~80k untouched blobs stay cached).
+1. Live gameplay A/B test of Phase 2V (`launch_larp_arc_a580_lite_rt.cmd`): verify `created_in_play_compiled=0`, elimination of the 35/37 compile hitches, and recovery of clean heavy-scene GPU/CPU frame times vs `103414.log`.
+2. If any heavy-mesh GPU delta remains, isolate with `LARP_COMMITTED_GUARD=0` and `--profile` (`LARP_CARD_TIMES=1`) on the 6 VODKA `128`-thread `.mesh.hlsl` replacements.
 3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
