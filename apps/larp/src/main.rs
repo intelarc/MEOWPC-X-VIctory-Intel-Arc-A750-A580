@@ -21,7 +21,9 @@ mod prebuild;
 mod run;
 mod shader;
 mod subrender;
+mod tintfix;
 mod translate;
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;

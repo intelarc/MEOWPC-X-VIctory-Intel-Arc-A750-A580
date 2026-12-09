@@ -665,8 +665,29 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2W (2026-12-09) — Delusion Cherry-Pick Pack (`LARP_KEPT_SWEEP`, D3D12 `list` Guards, `LARP_RT_SANITIZE`, `LARP_TEX_BLOCK_MB`, `LARP_TINT_FIX`, `WM_CLOSE`, `LARP_WEATHER_FIX`) (`Cache: NONE`)
+
+- **Source:** Targeted `Cache: NONE` cherry-picks from `DelusionalWizard/Delusion@main` (`larp-src/`), strictly excluding `LARP_MEM_WATCH`, `LARP_RESIDENCY_ALIAS_POOL`, NVIDIA/AMD-only paths, and all `crates/larp-shader/` edits.
+- **Changes (`Cache: NONE`, `0` shader/blob key changes):**
+  1. **`7a6a4b4` — `LARP_KEPT_SWEEP=1` (opt-in, off by default):** Added [`crates/larp-gpu/src/descriptor/keptsweep.rs`](../crates/larp-gpu/src/descriptor/keptsweep.rs) and wired `sweep_kind` / `HostHeap::sweep_stale_kept` in `descriptor.rs`, `descriptor/host.rs` (adapted to local striped `made_locks` and `NULL_KIND_*` constants, strictly excluding `NULL_KIND_DEFAULT_SRV`), `descriptor/stage.rs` (`order_serial`, `order_passed`), and `host.rs` (`sweep()`). Replaces stale constant/buffer slots whose table entries were released with exact-type null descriptors once all live lists finish so GPU VRAM can be reclaimed.
+  2. **`1dfce89` — D3D12 spec guards in [`crates/larp-gpu/src/list.rs`](../crates/larp-gpu/src/list.rs):** Skips illegal `CopyResource` / `CopyTextureRegion` self-copies (`to.as_raw() == from.as_raw()` / same subresource), skips empty `ClearDepthStencilView` (`flags & 3 == 0`), and uses checked arithmetic (`resolve_range_fits`) in `ResolveQueryData`.
+  3. **`eca7e04` — `LARP_RT_SANITIZE` in [`crates/larp-gpu/src/rt.rs`](../crates/larp-gpu/src/rt.rs):** Added bounds checks on meshlet block/vertex indices in `DECODE` and quiet-NaN (`0x7FC00000`) sanitization for `NaN`/`Inf`/`|x| > 1e10` vertices in `POSITIONS` before BLAS builds. **Defaulted ON for native Windows Intel (`host::is_intel()`, overridable via `LARP_RT_SANITIZE=0|1`)** to protect `--lite-rt` & full RT BLAS builds during high-speed streaming at negligible (~2 integer ops per streamed BLAS vertex/tri) cost.
+  4. **`65c7a8a` (`LARP_TEX_BLOCK_MB` only) in [`crates/larp-gpu/src/texheap.rs`](../crates/larp-gpu/src/texheap.rs):** Added `LARP_TEX_BLOCK_MB` (`8..=256`, `auto` → `32 MiB` on `<= 8 GiB` budget) on top of existing `BLOCK_SMALL_CARD` (`4 MiB` default on `<10 GiB` cards); skipped `LARP_ALIAS_RESIDENCY` / `LARP_STREAM_AUTO`.
+  5. **`e4a2aef` — `LARP_TINT_FIX` (`apps/larp/src/tintfix.rs`, `main.rs`, `run.rs`):** Opt-in (`LARP_TINT_FIX=1`) `vpabsb` empty-slot (`0x80`) termination patch for the retail `title+0x50EB750` instance-map lookup infinite-loop freeze (#553).
+  6. **`3cd77ee` & `8b3bd68` — Clean window close & rumble stop (`crates/larp-hle/src/modules/lifecycle.rs`):** Handled top-level `WM_CLOSE` via `end_title` (`close_request`) so external close requests suspend/exit cleanly instead of destroying the window under a running title. Verified `8b3bd68` rumble stop is already superseded by our existing `gameinput::shutdown()` in `lifecycle::end()` (stops XInput motors, DualSense HID rumble/triggers with 250 ms `Condvar` completion wait, and USB PadHaptics).
+  7. **`b7932ac` — `LARP_WEATHER_FIX` (`apps/larp/src/weather.rs`, `crates/larp-game/src/hooks.rs`, `main.rs`, `run.rs`):** Ported sov87's native Rust dynamic weather & seasonal schedule fixes (enabled by default on retail build, disable via `LARP_WEATHER_FIX=0`).
+  8. Documented all new switches in [`docs/environment-variables.md`](../docs/environment-variables.md).
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`468 passed; 0 failed`** (+5 new tests: `keptsweep`, `descriptor::host`, `list::spec_guard_tests`, `rt::decode_and_positions_guard_and_compile`, `texheap::block_tests`).
+  - `cargo test --locked -p larp-game -p larp-hle --lib`: **`65 + 275 passed; 0 failed`** (including `weather_hook_table_is_consistent` and `close_request_handles_sc_close_and_top_level_wm_close_only`).
+  - `cargo test --locked -p larp --bin larp tintfix`: **`3 passed; 0 failed`**.
+  - `cargo build --release --locked -p larp`: clean, `0` warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `unwritten_blobs 0`, `8.8 s`, `exit=0`** (`Cache: NONE` verified on live Arc A580).
+
+---
+
 ## Upcoming Backlog
 
-1. Live gameplay A/B test of Phase 2V (`launch_larp_arc_a580_lite_rt.cmd`): verify `created_in_play_compiled=0`, elimination of the 35/37 compile hitches, and recovery of clean heavy-scene GPU/CPU frame times vs `103414.log`.
+1. Live gameplay test of Phase 2W (verify `LARP_RT_SANITIZE=1` active in `--lite-rt`, weather transitions, `WM_CLOSE` clean exit, and optional A/B of `LARP_KEPT_SWEEP=1` during long driving sessions).
 2. If any heavy-mesh GPU delta remains, isolate with `LARP_COMMITTED_GUARD=0` and `--profile` (`LARP_CARD_TIMES=1`) on the 6 VODKA `128`-thread `.mesh.hlsl` replacements.
 3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.

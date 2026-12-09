@@ -65,6 +65,43 @@ unsafe extern "C" {
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 const BLOCK_SMALL_CARD: u64 = 4 << 20;
+const BLOCK_LOW_VRAM: u64 = 32 << 20;
+
+/// `LARP_TEX_BLOCK_MB` (#2073): pool heap size in MB (`8..=256`), or `auto`
+/// (`32 MiB` when the card's budget is `<= 8 GiB`, else `64 MiB`).
+fn block_for(asked: Option<&str>, budget: Option<u64>) -> u64 {
+    match asked.map(str::trim) {
+        Some(a) if a.eq_ignore_ascii_case("auto") => {
+            if budget.is_some_and(|b| b != 0 && b <= 8 << 30) { BLOCK_LOW_VRAM } else { BLOCK }
+        }
+        Some(a) => match a.parse::<u64>() {
+            Ok(mb) if (8..=256).contains(&mb) => mb << 20,
+            _ => BLOCK,
+        },
+        None => BLOCK,
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::{BLOCK, BLOCK_LOW_VRAM, block_for};
+
+    #[test]
+    fn the_heap_size_is_the_default_unless_asked() {
+        assert_eq!(block_for(None, Some(6 << 30)), BLOCK);
+        assert_eq!(block_for(Some("auto"), Some(8 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(block_for(Some(" AUTO "), Some(6 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(block_for(Some("auto"), Some((8 << 30) + 1)), BLOCK);
+        assert_eq!(block_for(Some("auto"), Some(0)), BLOCK);
+        assert_eq!(block_for(Some("auto"), None), BLOCK);
+        assert_eq!(block_for(Some("16"), Some(16 << 30)), 16 << 20);
+        assert_eq!(block_for(Some("8"), None), 8 << 20);
+        assert_eq!(block_for(Some("256"), None), 256 << 20);
+        for bad in ["4", "257", "0", "", "lots", "-32"] {
+            assert_eq!(block_for(Some(bad), Some(6 << 30)), BLOCK, "{bad:?}");
+        }
+    }
+}
 
 static BLOCK_USED: OnceLock<u64> = OnceLock::new();
 
@@ -85,8 +122,10 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
-            let block = *BLOCK_USED.get_or_init(|| {
-                if crate::cardmem::small_card() { BLOCK_SMALL_CARD } else { BLOCK }
+            let block = *BLOCK_USED.get_or_init(|| match std::env::var("LARP_TEX_BLOCK_MB") {
+                Ok(asked) => block_for(Some(&asked), crate::cardmem::figures().map(|f| f.budget)),
+                Err(_) if crate::cardmem::small_card() => BLOCK_SMALL_CARD,
+                Err(_) => BLOCK,
             });
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
