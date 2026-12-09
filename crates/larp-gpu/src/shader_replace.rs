@@ -860,6 +860,12 @@ pub(crate) fn intel_wide_ray_queries(stage: &str, traces: bool, dxil: &[u8]) -> 
     if !crate::host::host_if_initialized().is_some_and(crate::host::Host::is_intel) {
         return None;
     }
+    // The B-series runs its battlemage/ copies 32 wide, as upstream's Arc line does on a B580
+    // with committed-hit reads behind a branch; held to 16 here, every pass that traces was left
+    // out (ver8: no traced shadows or light, black shade).
+    if battlemage_copies() {
+        return None;
+    }
     let (_, max) = wave_lanes(dxil)?;
     (max > INTEL_RAY_QUERY_LANES).then(|| {
         format!(
