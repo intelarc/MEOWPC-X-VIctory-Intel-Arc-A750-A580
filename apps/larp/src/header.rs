@@ -87,6 +87,8 @@ pub struct Wine {
 
 fn os_line(system: &System) -> String {
     let windows = match system.windows {
+        // Windows 11 still says 10.0: its builds start at 22000.
+        Some((10, 0, build)) => format!("Windows {} (10.0 build {build})", if build >= 22000 { 11 } else { 10 }),
         Some((major, minor, build)) => format!("Windows {major}.{minor} build {build}"),
         None => "version unknown".to_owned(),
     };
@@ -392,7 +394,7 @@ mod tests {
             [
                 "larp           build v1.3.0-amd (AMD build), commit 0123456789ab",
                 "exe            larp.exe 3 bytes, SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-                "os             Windows 10.0 build 26100",
+                "os             Windows 11 (10.0 build 26100)",
                 "cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors",
                 "memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)",
                 "launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<path> LARP_PROMPTS=keys",
@@ -419,10 +421,10 @@ mod tests {
         };
         assert_eq!(
             os_line(&system),
-            "os             Wine 10.0 (wine-10.0-proton-12) on Linux 6.12.9; shown to the program as Windows 10.0 build 19045"
+            "os             Wine 10.0 (wine-10.0-proton-12) on Linux 6.12.9; shown to the program as Windows 10 (10.0 build 19045)"
         );
         system.wine = Some(Wine { version: "9.0".to_owned(), build_id: Some("9.0".to_owned()), host: None });
-        assert_eq!(os_line(&system), "os             Wine 9.0; shown to the program as Windows 10.0 build 19045");
+        assert_eq!(os_line(&system), "os             Wine 9.0; shown to the program as Windows 10 (10.0 build 19045)");
     }
 
     #[test]

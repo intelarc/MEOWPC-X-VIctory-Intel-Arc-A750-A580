@@ -4368,6 +4368,13 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+/// With device-removed data on: each list's marker texts by the list's
+/// address, from its first marker until it is reset (every submission of
+/// it has run). The report of a removal another thread finds, or of a list
+/// already sent, names its programs from these.
+static SENT_NOTES: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, Vec<String>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
@@ -12068,8 +12075,22 @@ impl Host {
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
+                    // The k-th marker command is the k-th note. A list no
+                    // submission on this thread holds (the removal found by
+                    // another thread, or a flight already sent) has its notes
+                    // in SENT_NOTES, kept until the list is reset.
+                    let sent = || -> Vec<(u32, String)> {
+                        let all = SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(notes) = list.and_then(|l| all.get(&(l as usize))) else { return Vec::new() };
+                        history
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                            .zip(notes.iter())
+                            .map(|((at, _), note)| (at as u32, note.clone()))
+                            .collect()
+                    };
+                    let markers: Vec<(u32, String)> = run.map_or_else(sent, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
                         history
                             .iter()
@@ -12435,6 +12456,9 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if dred_on() {
+            SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self.list.as_raw() as usize));
+        }
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -12872,6 +12896,14 @@ impl HostList {
         unsafe {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
+        if dred_on() {
+            SENT_NOTES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(self.list.as_raw() as usize)
+                .or_default()
+                .push(what.clone());
+        }
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
