@@ -1549,20 +1549,38 @@ fn table_constants(
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
-        // The first copies in each 64 KiB of title memory, named: what the
-        // title keeps there says what would let the view be bound.
-        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-        let (start, len) = shadow.span();
-        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-        if named.len() < 32 && !named.contains(&(address >> 16)) {
-            named.push(address >> 16);
-            tracing::debug!(
-                "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
-                 the copy of {start:#x}+{len:#x}",
-                address - start,
-            );
+        thread_local! {
+            static RECENT: [std::cell::Cell<Option<u64>>; 32] = const { [const { std::cell::Cell::new(None) }; 32] };
         }
-        drop(named);
+        static NAMED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static NAMED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        let key = address >> 16;
+        if !NAMED_FULL.load(Ordering::Relaxed)
+            && RECENT.with(|recent| {
+                let index = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize;
+                recent[index].replace(Some(key)) != Some(key)
+            })
+        {
+            let first = {
+                let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+                let first = named.len() < 32 && !named.contains(&key);
+                if first {
+                    named.push(key);
+                    if named.len() == 32 {
+                        NAMED_FULL.store(true, Ordering::Relaxed);
+                    }
+                }
+                first
+            };
+            if first {
+                let (start, len) = shadow.span();
+                tracing::debug!(
+                    "constant view: copied on the card ({reason}): title {address:#x}, {size} bytes, {:#x} bytes into \
+                     the copy of {start:#x}+{len:#x}",
+                    address - start,
+                );
+            }
+        }
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
@@ -5062,32 +5080,28 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set; List7 inherits DispatchMesh.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
         self.queried(list, ran);
         if !ran {
             {

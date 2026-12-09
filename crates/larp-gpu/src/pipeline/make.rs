@@ -642,35 +642,31 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        match budgeted_wait(
-            p.lasting(),
-            p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
-            pipeline_wait_budget(),
-            quad_variant_waits(),
-        ) {
-            BudgetedWait::SkipQuadVariant => {
-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
-                // back to the already-compiled `base` pipeline while workers compile
-                // this variant in the background. Spend 0 ms of the frame's wait
-                // budget so normal pipelines keep the full budget.
-            }
-            BudgetedWait::Wait(budget) => {
-                wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            wait_for(p, frame);
+        } else {
+            match budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                p.dropped_once.load(Ordering::Relaxed),
+                pipeline_wait_budget(),
+                quad_variant_waits(),
+            ) {
+                BudgetedWait::SkipQuadVariant => {}
+                BudgetedWait::Wait(budget) => {
+                    wait_budgeted(p, frame, budget);
+                    if p.made.get().is_none() {
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                    }
                 }
-            }
-            BudgetedWait::DefaultPath => {
-                if waits_for_all() {
-                    wait_for(p, frame);
-                } else {
-                    wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                        wait_lasting(p, frame);
+                BudgetedWait::DefaultPath => {
+                    if waits_for_all() {
+                        wait_for(p, frame);
+                    } else {
+                        wait(p, frame);
+                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                            wait_lasting(p, frame);
+                        }
                     }
                 }
             }
@@ -2098,6 +2094,27 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
+fn disable_worker_power_throttling() {
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
@@ -2110,6 +2127,7 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                    disable_worker_power_throttling();
                     register_worker(i);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
@@ -2727,6 +2745,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             ambient: None,
             container: Default::default(),
             translated: OnceLock::new(),

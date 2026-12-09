@@ -27,6 +27,8 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
+mod cardwait;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -11454,32 +11456,36 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                        // A submission the card has not finished in 5 s is
-                        // named with what it holds, then waited for as
-                        // before: a title that waits on it gives up
-                        // (the title's watchdog after about 30 s)
-                        // and nothing said which lists were on the card.
-                        #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                        let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
+                        let on_slow = || {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
+                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    }
                                 }
                             }
-                            wait_long(self.event, "a host submission");
-                            tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                        };
+                        if cardwait::mode() != cardwait::Mode::Off {
+                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                        } else {
+                            #[cfg(feature = "diagnostics")]
+                            if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                                on_slow();
+                                wait_long(self.event, "a host submission");
+                                tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                            }
+                            #[cfg(not(feature = "diagnostics"))]
+                            {
+                                let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                                WaitForSingleObject(self.event, INFINITE);
+                            }
                         }
                         stood(started);
                         working(true);
@@ -14217,6 +14223,13 @@ fn wait_long(event: HANDLE, what: &str) {
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    if cardwait::mode() != cardwait::Mode::Off {
+        cardwait::wait(event, what, || {
+            #[cfg(feature = "diagnostics")]
+            unfinished_flights();
+        });
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();

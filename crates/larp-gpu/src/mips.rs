@@ -227,8 +227,8 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1883,6 +1883,25 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    landing: Option<Arc<Landing>>,
+}
+
+#[derive(Default)]
+struct Landing {
+    done: Mutex<bool>,
+    woke: Condvar,
+}
+
+impl Landing {
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.woke.notify_all();
+    }
+
+    fn wait(&self) {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.woke.wait_while(done, |done| !*done).unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -1950,62 +1969,188 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            unsent: None,
+            sent: false,
+            landing: None,
+        })),
     };
-    let mut ops = Vec::new();
-    match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
-                premise(PLACE, || {
-                    format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
-                        l.size, layout.size
-                    )
-                });
-            }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
-            record.shown = Some((0, shape.clone(), hosted.clone()));
+    let mut job = None;
+    let mut upload = None;
+    let has_bytes = !bytes.is_empty();
+    if let (Some(shape), Some(hosted)) = (&shape, &hosted)
+        && has_bytes
+    {
+        let loading = record.loaded.as_mut().expect("new loaded record");
+        record.shown = Some((0, shape.clone(), hosted.clone()));
+        if let Some(snapshot) = Snapshot::reserve(bytes) {
+            let landing = Arc::new(Landing::default());
+            loading.landing = Some(landing.clone());
+            job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
+        } else {
+            add(FALLBACK, 1);
+            (upload, loading.unsent) = loaded_detile(texture, shape, hosted, bytes);
+            loading.sent = upload.is_none();
         }
-        _ => premise(PLACE, || {
+    } else {
+        premise(PLACE, || {
             format!(
                 "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
                  no bytes: it is not uploaded"
             )
-        }),
+        });
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
-        if handle == HANDLE {
-            return handle;
-        }
-        // The entry and the ops under the queue's lock, as at a change's
-        // completion: a drain takes both or neither.
-        if let (Some(shape), Some(hosted)) = (&shape, &hosted)
-            && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
+        if handle != HANDLE
+            && has_bytes
+            && let (Some(shape), Some(hosted)) = (shape, hosted)
         {
-            *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            if job.is_some() {
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted);
+            } else {
+                let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+            }
         }
         handle
     });
     if handle != HANDLE {
+        if let Some(job) = job {
+            match send_loaded_detile(handle, job) {
+                Ok(()) => add(DEFERRED, 1),
+                Err(job) => {
+                    add(FALLBACK, 1);
+                    run_loaded_detile(handle, job);
+                }
+            }
+        }
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
     handle
+}
+
+const STAGED_MAX: u64 = 256 << 20;
+static STAGED: AtomicUsize = AtomicUsize::new(0);
+
+fn staged_cap() -> usize {
+    crate::host::available_physical_ram()
+        .map_or(0, |free| (free / 8).min(STAGED_MAX) as usize)
+}
+
+struct Snapshot(Vec<u8>);
+
+impl Snapshot {
+    fn reserve(bytes: &[u8]) -> Option<Self> {
+        let cap = staged_cap();
+        STAGED
+            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
+            .ok()?;
+        let mut snapshot = Vec::new();
+        if snapshot.try_reserve_exact(bytes.len()).is_err() {
+            STAGED.fetch_sub(bytes.len(), Relaxed);
+            return None;
+        }
+        snapshot.extend_from_slice(bytes);
+        Some(Self(snapshot))
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let len = self.0.len();
+        drop(std::mem::take(&mut self.0));
+        STAGED.fetch_sub(len, Relaxed);
+    }
+}
+
+struct LoadedDetile {
+    texture: usize,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    snapshot: Snapshot,
+    landing: Arc<Landing>,
+}
+
+fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
+    static WORKER: OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>> = OnceLock::new();
+    let sender = WORKER.get_or_init(|| {
+        let (send, receive) = mpsc::channel();
+        match std::thread::Builder::new().name("larp-detile".into()).spawn(move || {
+            if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
+                tracing::warn!("mips: detile worker frame-thread setup panicked");
+            }
+            for (handle, job) in receive {
+                run_loaded_detile(handle, job);
+            }
+        }) {
+            Ok(_) => Some(send),
+            Err(error) => {
+                tracing::warn!(%error, "mips: loaded texture detiling falls back to the placing thread");
+                None
+            }
+        }
+    });
+    match sender {
+        Some(sender) => sender.send((handle, job)).map_err(|mpsc::SendError((_, job))| job),
+        None => Err(job),
+    }
+}
+
+fn run_loaded_detile(handle: u64, job: LoadedDetile) {
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if with_mips(|m| record(m, handle).is_ok()) {
+            let (upload, unsent) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
+            publish_loaded_detile(handle, &job.hosted, upload, unsent);
+        }
+    }));
+    if finished.is_err() {
+        tracing::warn!(handle, "mips: loaded texture detiling panicked");
+        publish_loaded_detile(handle, &job.hosted, None, None);
+    }
+    job.landing.finish();
+}
+
+fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, unsent: Option<Unsent>) {
+    with_mips(|m| {
+        if let Ok(r) = record(m, handle)
+            && let Some(loading) = r.loaded.as_mut()
+            && loading.landing.is_some()
+        {
+            loading.sent = upload.is_none();
+            loading.unsent = unsent;
+            loading.landing = None;
+            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+        }
+    });
+}
+
+fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Option<Unsent>) {
+    let layout = shape.layout();
+    let mips = layout.desc.mips;
+    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let missing = ((mips * slices) as usize).saturating_sub(d.done.len());
+    if d.misplaced || missing > 0 {
+        premise(PLACE, || {
+            format!(
+                "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                 where the layout puts them (size {:#x}): not uploaded",
+                bytes.len(), layout.size
+            )
+        });
+    }
+    let unsent = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
+        Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() })
+    } else {
+        None
+    };
+    (d.upload, unsent)
 }
 
 /// Whether `handle` is a loaded handle that lives.
@@ -2263,8 +2408,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     enum Got {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
+        Wait(Arc<Landing>),
     }
-    let got = with_mips(|m| {
+    let look = || with_mips(|m| {
         let r = match record(m, handle) {
             Ok(r) => r,
             Err(kind) => {
@@ -2287,13 +2433,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
+        if let Some(landing) = &l.landing {
+            return Some(Got::Wait(landing.clone()));
+        }
         let Some(plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
         match &l.unsent {
             Some(u) => {
-                // Each piece where the detiling put it.
                 let mut at = Vec::with_capacity(plan.parts.len());
                 for &(sub, _) in &plan.parts {
                     let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
@@ -2304,8 +2452,6 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     };
                     at.push((sub, f));
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
                 let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
                 add(IMAGES_UPLOAD, 1);
                 Some(Got::Image(plan.image(bytes)))
@@ -2316,10 +2462,17 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 None
             }
         }
-    })?;
-    let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
-        Got::Card(hosted, plan) => (hosted, plan),
+    });
+    let (hosted, plan) = loop {
+        match look()? {
+            Got::Image(image) => return Some(image),
+            Got::Card(hosted, plan) => break (hosted, plan),
+            Got::Wait(landing) => {
+                let began = std::time::Instant::now();
+                landing.wait();
+                add(LANDING_US, began.elapsed().as_micros() as u64);
+            }
+        }
     };
     let began = std::time::Instant::now();
     let read = crate::host::host()
@@ -2661,7 +2814,10 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const DEFERRED: usize = 44;
+const FALLBACK: usize = 45;
+const LANDING_US: usize = 46;
+const COUNTS: usize = 47;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 

@@ -499,7 +499,41 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2O (2026-12-09) — Night Ambient Floor, 8 GB Streaming/Visual Fixes (`#2411`, `#764`, `#2259`), Zero-Copy HDR AMD RCAS/CAS & XeSS Auto MIP Bias (`#2018`) (`Cache: NONE`)
+
+- **Motivation:** First live `--no-rt` gameplay run delivered a huge FPS uplift and exited WDDM VRAM spill completely, but nighttime scenes were nearly pitch-black under `LARP_AMBIENT=0.8` because screen-space `found` had no dark-scene baseline. Meanwhile, our audit of `skuza-oss/vodka` (`v0.4.5`, `81effbd`) identified high-value 8 GB streaming, visual, and upscaling fixes that touch zero shader blobs (`Cache: NONE`).
+- **Changes (`25989b0`, `Cache: NONE`, 0 PSO invalidations):**
+  - **Night ambient floor (`LARP_AMBIENT_FLOOR`):** Added `floor_level` (`WORDS = 15`) to [`crates/larp-gpu/src/ambient.rs`](../crates/larp-gpu/src/ambient.rs), applying a subtle SSAO-modulated moonlit baseline `float3(0.76, 0.86, 1.0) * (floor_level * open)` via `max` in `raise()` and `max(cap, air * floor_level)` in `clear_air()`. Bright daytime scenes are 100% untouched while night retains grounded contact shadows and readable geometry. Enabled `LARP_AMBIENT_FLOOR=0.045` under `--no-rt` in [`launch_larp_arc_a580.cmd`](../launch_larp_arc_a580.cmd).
+  - **8 GB streaming pool starvation fix (`#2411`):** Updated [`crates/larp-gpu/src/pager.rs`](../crates/larp-gpu/src/pager.rs) (`auto_category_target`, `lower_categories`, `scale_categories`, `alloc_map_locked`) so 8 GB cards keep the title's native total pool (`3977 MiB`) for required phone/map/UI loads while scaling category budgets proportionally and reserving only block chunks up front so small chunks reuse existing small pages.
+  - **Black close-up terrain & streamed mip clamping (`#764` + MiniXS `#469/#471`):** Ported `LARP_FILLED_LEVELS` (default on) into [`crates/larp-gpu/src/texevents.rs`](../crates/larp-gpu/src/texevents.rs), [`crates/larp-gpu/src/texlevels.rs`](../crates/larp-gpu/src/texlevels.rs), [`crates/larp-gpu/src/texture.rs`](../crates/larp-gpu/src/texture.rs), [`crates/larp-gpu/src/host.rs`](../crates/larp-gpu/src/host.rs), and `with_host_or_pending` in [`crates/larp-gpu/src/descriptor.rs`](../crates/larp-gpu/src/descriptor.rs) so placed textures with unloaded fine mips clamp to the first filled mip and re-read/remake views automatically once finer pages commit.
+  - **Title-managed readback Enhanced Barrier bracketing (`#2259`):** Added `HostTexture::layout_of`, `HostList::layout_of_now`, `barriers::subresource_in_range`/`resolve_subresource_layout`, and `COPY_SOURCE` layout bracketing in [`crates/larp-gpu/src/list.rs`](../crates/larp-gpu/src/list.rs) (`copy_into_block`) to prevent stale/black CCS readbacks (e.g., phone photos).
+  - **Zero-copy HDR-safe AMD RCAS/CAS + XeSS/DLSS Auto MIP Bias (`#2018`):** Replaced NIS + full-frame copy in [`crates/larp-gpu/src/sharpen.rs`](../crates/larp-gpu/src/sharpen.rs) with zero-copy perceptual-Reinhard HDR AMD RCAS (default, `0.2`) / CAS (`LARP_SHARPENER=cas`) wired directly into both [`crates/larp-gpu/src/xess/sr.rs`](../crates/larp-gpu/src/xess/sr.rs) (before `restore_moved`) and [`crates/larp-gpu/src/dlss.rs`](../crates/larp-gpu/src/dlss.rs). Added [`crates/larp-gpu/src/mip_bias.rs`](../crates/larp-gpu/src/mip_bias.rs) (`LARP_MIP_BIAS=auto-soft` in `launch_larp_arc_a580.cmd` = Intel XeSS `log2(render/display)` formula) wired into `descriptor/host.rs` and `dlss.rs`.
+- **Verification:** `larp-gpu` `414 passed; 0 failed` (`--test-threads=1`); release build clean (`0` warnings).
+
+---
+
+## Phase 2P (2026-12-09) — `--no-rt` CPU Hot-Path, Streaming, Audio Crackling Cure & Pacing (`Cache: NONE`)
+
+- **Motivation:** With `--no-rt` lifting the GPU bottleneck on Arc A580 8 GB, CPU frame preparation, open-world texture decompression/detiling, XMA/Opus audio scheduling, and `LARP_PIPELINE_WAIT_MS=16` culling-chain flicker become the primary frame-time and smoothness limiters.
+- **Changes (`Cache: NONE`, 0 PSO invalidations):**
+  - **AVX2 BCPack texture decompression:** Ported runtime-dispatched AVX2 BCPack decoder + unit tests into [`crates/larp-formats/src/bcpack.rs`](../crates/larp-formats/src/bcpack.rs) and [`crates/larp-formats/src/bcpack/tests.rs`](../crates/larp-formats/src/bcpack/tests.rs).
+  - **Audio crackling cure + 2-worker XMA + MXCSR FTZ/DAZ:** Ported `THREAD_PRIORITY_TIME_CRITICAL` + MMCSS `"Pro Audio"`, 2 partitioned XMA workers (`#2458`), 60 ms decode-ahead (`LARP_AUDIO_BUFFER_MS`) with non-blocking `try_lock` ring refill on `advance_read` (without premature EOF flush while buffered PCM remains), Opus decoder reuse pool in [`crates/larp-hle/src/modules/apu.rs`](../crates/larp-hle/src/modules/apu.rs), and MXCSR FTZ+DAZ (`0x8040`) on title and XMA threads in [`crates/larp-hle/src/modules/placement.rs`](../crates/larp-hle/src/modules/placement.rs) and [`crates/larp-hle/src/modules/audio.rs`](../crates/larp-hle/src/modules/audio.rs).
+  - **Deferred loaded-texture detile worker:** Offloaded loaded texture detiling in [`crates/larp-gpu/src/mips.rs`](../crates/larp-gpu/src/mips.rs) onto a dedicated `larp-detile` worker thread with RAM-bounded snapshots (`min(avail_ram / 8, 256 MiB)`) and `Landing` condvar synchronization for `level_image()`.
+  - **GPU wait watchdog (`cardwait.rs`) & culling-chain sync (`cullfirst.rs`):** Added [`crates/larp-gpu/src/host/cardwait.rs`](../crates/larp-gpu/src/host/cardwait.rs) (1 s slice `GetDeviceRemovedReason()` polling + 30 s bound) in [`crates/larp-gpu/src/host.rs`](../crates/larp-gpu/src/host.rs) and [`crates/larp-gpu/src/cullfirst.rs`](../crates/larp-gpu/src/cullfirst.rs) wired into `pipeline.rs` / `pipeline/make.rs` so depth-pyramid/HiZ/`BatchCull`/`CS_Visibility`/`CullMaskPass` pipelines always compile synchronously (preventing object/tree flicker under `LARP_PIPELINE_WAIT_MS=16`). Preserved our newer upstream non-blocking `retire_release` + `larp-reaper` and `queue::RECHECK`.
+  - **Lock-free recording & sharded hot maps:** Ported 64-way sharded `TRACK`/`SHADOW_VIEWS` + TLS direct-mapped caches in [`apps/larp/src/subrender.rs`](../apps/larp/src/subrender.rs), replaced per-draw `QueryInterface` (`list.cast::<ID3D12GraphicsCommandList6>()`) with cached `list.list7.DispatchMesh` and TLS-gated `NAMED` in [`crates/larp-gpu/src/draw.rs`](../crates/larp-gpu/src/draw.rs), and TLS-gated `SEEN` in [`crates/larp-gpu/src/list.rs`](../crates/larp-gpu/src/list.rs).
+  - **Alt-Tab EcoQoS power-throttling opt-out:** Added `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` opt-out in [`crates/larp-hle/src/runtime.rs`](../crates/larp-hle/src/runtime.rs) (separate call for Win10 compatibility) and `disable_worker_power_throttling()` on pipeline worker threads in [`crates/larp-gpu/src/pipeline/make.rs`](../crates/larp-gpu/src/pipeline/make.rs).
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`415 passed; 0 failed`**
+  - `cargo test --locked -p larp-formats --lib`: **`53 passed; 0 failed`**
+  - `cargo test --locked -p larp-hle --lib`: **`261 passed; 0 failed`**
+  - `cargo test --locked -p larp --bin larp`: **`60 passed; 0 failed`**
+  - `cargo build --release --locked -p larp`: clean, 0 warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `0` graphics blobs invalidated**, `unwritten_blobs=0`, `exit=0`.
+
+---
+
 ## Upcoming Backlog
 
-1. Live A/B test of `launch_larp_arc_a580.cmd --no-rt` (FPS, frame-time stability, DXGI VRAM headroom, interior/exterior lighting & reflections).
-2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
+1. Live A/B test of `launch_larp_arc_a580.cmd --no-rt` after Phases 2O+2P (verify night readability under `LARP_AMBIENT_FLOOR=0.045`, zero-copy HDR RCAS + `LARP_MIP_BIAS=auto-soft` sharpness, CPU frame time, audio smoothness, and VRAM).
+2. Port non-RT `Wave=NONE` compute replacements from VODKA (`b1317a69b11072be` radix sort, `#2806` shadow-mask atlas, `#3531` idle LDS, adapted `0908c3a8` `CS_CloudDensityField`, etc., `Cache: PARTIAL`, ~11 s `--prebuild-compute`).
+3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
