@@ -1,4 +1,4 @@
-# MEOWPC X VIctory
+# MEOWPC X VIctory for Intel Arc A750 / A580
 
 **For Intel Arc A750 / A580 (8 GB).** An Xbox Series X|S compatibility layer for Windows, set up for **Intel Arc 8 GB cards**. It is a build of
 [MRSEEO/VIctory-Intel-Arc](https://github.com/MRSEEO/VIctory-Intel-Arc) with one extra fix (mesh rest) that stops
