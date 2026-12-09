@@ -170,6 +170,9 @@ struct File {
     /// (32-lane waves, committed-hit reads behind a branch), which the Arc B-series runs in place
     /// of this one.
     bmg: Option<Box<File>>,
+    /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
+    /// for an Intel card under Windows ([`host_build`]).
+    intel: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -221,7 +224,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "battlemage", "battlemage/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "battlemage",
+        "battlemage/heap-2097152",
+        "intel",
+        "intel/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -282,7 +294,35 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
+}
+
+fn committed_guard_for(asked: Option<&str>, intel: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => intel,
+    }
+}
+
+fn committed_guard() -> bool {
+    let asked = std::env::var("LARP_COMMITTED_GUARD").ok();
+    let intel = crate::host::is_intel()
+        || std::env::var("LARP_HOST_INTEL")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    committed_guard_for(asked.as_deref(), intel)
+}
+
+fn host_build(file: &File, guard: bool) -> &File {
+    // (larp-on-arc) An Arc B-series takes its `battlemage/` copy in [`apply`]: that is the
+    // outer file's, so it is kept here; the `intel/` copy is for the other Intel cards.
+    if file.bmg.is_some() && battlemage_copies() {
+        return file;
+    }
+    match file.intel.as_deref() {
+        Some(intel) if guard => intel,
+        _ => file,
+    }
 }
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
@@ -593,6 +633,16 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.bmg = Some(Box::new(bmg));
         }
+        if let Some(mut intel) = load_variant(&dir.join("intel").join(&fname), file, "Intel", refused) {
+            intel.wide = load_variant(
+                &dir.join("intel").join("heap-2097152").join(&fname),
+                file,
+                "Intel wide",
+                refused,
+            )
+            .map(Box::new);
+            file.intel = Some(Box::new(intel));
+        }
     }
 }
 
@@ -820,6 +870,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         bmg: None,
+        intel: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1566,5 +1617,14 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+
+    #[test]
+    fn committed_guard_defaults_to_intel_and_honors_override() {
+        use super::committed_guard_for;
+        assert!(committed_guard_for(None, true));
+        assert!(!committed_guard_for(None, false));
+        assert!(committed_guard_for(Some("1"), false));
+        assert!(!committed_guard_for(Some("0"), true));
     }
 }

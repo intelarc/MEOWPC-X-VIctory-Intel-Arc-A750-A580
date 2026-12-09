@@ -113,11 +113,12 @@ use crate::sparse::{Class, Span, Sparse};
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    let default_mb = if mode() == Mode::LiteGi { 16 } else { POOL_MB };
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
+        .unwrap_or(default_mb);
     mb << 20
 }
 
@@ -194,6 +195,140 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Hardware,
+    LiteGi,
+    EmptyShadows,
+    Drop,
+}
+
+fn parse_mode(value: &str) -> Mode {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "gi" | "lite" | "lite-rt" | "lite_rt" => Mode::LiteGi,
+        "0" | "off" | "false" | "shadows" => Mode::EmptyShadows,
+        "drop" => Mode::Drop,
+        _ => Mode::Hardware,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(&std::env::var("LARP_RT").unwrap_or_default()))
+}
+
+// Heavy RT reflection tracers (`RaytraceVBuffer_*`, `PPR_Raytrace`) dropped under `LARP_RT=gi`
+// (`Mode::LiteGi`). Skipping these eliminates the 512 MiB triangle-position copy pool and per-BLAS
+// copy dispatches while `ambient::Role::Miss` supplies sky/ambient specular reflections.
+fn is_lite_gi_dropped_reflection(hash: &str) -> bool {
+    matches!(
+        hash,
+        "08e50a381bf0a55d"
+            | "0fa0a1fcb90a8d21"
+            | "381ef16494cc782d"
+            | "41d9434155880e8a"
+            | "6d7fe7745ab9c6d8"
+            | "8e5d070d8d4793ea"
+            | "be59cd593738e557"
+    )
+}
+
+// Directional sun / distant RT shadow shaders bound to the 256-byte empty TLAS under `Mode::LiteGi`
+// (instead of dropping their dispatches, which leaves temporal shadow & tile-flag UAVs unwritten/stale).
+// Rays miss immediately in <0.05 ms and cleanly write unshadowed `1.0` + `fully lit` tile flags.
+fn is_lite_gi_empty_shadow(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0873f80dd84a3c5c"
+            | "51ada146938b49a2"
+            | "1250dc0656b3c091"
+            | "221925bf9ed4e06e"
+            | "22f3f0f74693bff9"
+            | "43ce3255529b200a"
+            | "534b3645dd344ab2"
+            | "693d1d787d4a22eb"
+            | "7ec122fc9eedf367"
+            | "813783478ebb80e6"
+            | "881646f629ed5b13"
+            | "9701445db7a7e2f9"
+            | "9ad3577822ed8af2"
+            | "a41f0b553a07e79d"
+            | "a96bb7e19625fc8d"
+            | "b1e1f8b58b12a8bb"
+            | "c2d3fdeffa839418"
+            | "d50c03da6d935d87"
+            | "e9c39e7efe3c508d"
+            | "fb515ca95d694c18"
+            | "ffd9788ba9fec033"
+            | "17829ac71aab4e8d"
+            | "a1b20bc47e3c9597"
+            | "afeea48bbb9913ad"
+            | "e8c962358d862e3f"
+    )
+}
+
+// Local-light shadow ray shaders (car headlights, streetlights, spotlights, distant LOD & laser lights).
+// Running only these against a 256-byte empty TLAS under LARP_RT=0 makes shadow rays miss (1.0 = lit)
+// so local lights stay visible while heavy GI/reflection/sun RT tracers remain dropped.
+fn is_local_shadow_shader(hash: &str) -> bool {
+    matches!(
+        hash,
+        "07c93bfb77fecebb"
+            | "002e93a6cc2aa355"
+            | "0e64f14fae060d04"
+            | "96ccb14ef981fd85"
+            | "dbdbf36298727135"
+            | "559d9f0184e15fe3"
+            | "4e816e1ef600ddcf"
+            | "b0f711280e298008"
+            | "32ed072b9f845048"
+    )
+}
+
+struct EmptyOnly {
+    resource: ID3D12Resource,
+    gpu: u64,
+}
+// SAFETY: D3D12 resource is free-threaded.
+unsafe impl Send for EmptyOnly {}
+// SAFETY: D3D12 resource is free-threaded.
+unsafe impl Sync for EmptyOnly {}
+
+static EMPTY_ONLY: OnceLock<Option<EmptyOnly>> = OnceLock::new();
+
+fn init_empty_only() -> Option<&'static EmptyOnly> {
+    if !crate::bvh::hooked() || mode() != Mode::EmptyShadows {
+        return None;
+    }
+    EMPTY_ONLY
+        .get_or_init(|| {
+            let host = host()?;
+            let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+            TIER.store(tier as u64, Ordering::Relaxed);
+            if tier < D3D12_RAYTRACING_TIER_1_1.0 {
+                tracing::warn!(
+                    tier = %crate::host::tier_text(tier),
+                    "host ray tracing: LARP_RT=0 empty-TLAS shadow mode needs tier 1.1; dropping all RT dispatches"
+                );
+                return None;
+            }
+            let device = host.device.cast::<ID3D12Device5>().ok()?;
+            let resource = make_empty(host, &device)?;
+            // SAFETY: live buffer owned by `EMPTY_ONLY` for the process lifetime.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            tracing::info!(
+                tier = %crate::host::tier_text(tier),
+                "host ray tracing: disabled via LARP_RT=0 (selective empty-TLAS active for local-light shadows)"
+            );
+            Some(EmptyOnly { resource, gpu })
+        })
+        .as_ref()
+}
+
+fn empty_only() -> Option<&'static EmptyOnly> {
+    EMPTY_ONLY.get().and_then(Option::as_ref)
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -204,7 +339,7 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_none() && empty_only().is_none() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -220,10 +355,32 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether hardware host ray tracing for GI/shadows is active (`Hardware` or `LiteGi`).
+pub(crate) fn active() -> bool {
+    matches!(mode(), Mode::Hardware | Mode::LiteGi) && ready().is_some()
+}
+
+/// Whether hardware RT reflections (`RaytraceVBuffer_*`) are active (false in `LiteGi` and `--no-rt`).
+pub(crate) fn reflections_active() -> bool {
+    mode() == Mode::Hardware && ready().is_some()
+}
+
+/// Whether `LARP_RT=gi` (`Mode::LiteGi`) is selected (used by `pager` to reserve BVH VRAM headroom on 8 GB GPUs).
+pub(crate) fn is_lite_gi() -> bool {
+    mode() == Mode::LiteGi
+}
+
 fn make_ready() -> Option<Ready> {
-    if std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
-        tracing::info!("host ray tracing: disabled via LARP_RT=0");
-        return None;
+    match mode() {
+        Mode::Hardware | Mode::LiteGi => {}
+        Mode::EmptyShadows => {
+            init_empty_only();
+            return None;
+        }
+        Mode::Drop => {
+            tracing::info!("host ray tracing: disabled via LARP_RT=drop");
+            return None;
+        }
     }
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -245,7 +402,14 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    if mode() == Mode::LiteGi {
+        tracing::info!(
+            mb = size >> 20,
+            "host ray tracing: LiteGi (LARP_RT=gi) active — GI + local shadows on hardware BVH, triangle copies & RT reflections/sun shadows skipped"
+        );
+    } else {
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
@@ -1260,8 +1424,17 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
+    if mode() == Mode::LiteGi && is_lite_gi_dropped_reflection(hash) {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let ready = made();
     let Some(ready) = ready else {
+        if let Some(empty) = empty_only() && is_local_shadow_shader(hash) {
+            list.keep(&empty.resource);
+            count(hash, P_BOUND_EMPTY);
+            return Some((empty.gpu, 0));
+        }
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1273,6 +1446,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
+    if mode() == Mode::LiteGi && is_lite_gi_empty_shadow(hash) {
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
@@ -1778,6 +1956,9 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if !matches!(mode(), Mode::Hardware | Mode::LiteGi) {
+        return None;
+    }
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -1904,6 +2085,9 @@ impl Drop for Remake {
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() {
+        if empty_only().is_some() && is_local_shadow_shader(hash) {
+            return true;
+        }
         count(hash, P_DROPPED);
         return false;
     }
@@ -2679,6 +2863,22 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Prefer fast ray traversal on static BLAS and TLAS builds (`LARP_RT_FAST_TRACE=0` disables).
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off"))
+    });
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    if enabled && (top || flags & allow_update == 0) {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2694,7 +2894,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3095,7 +3295,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for &(g, (source, bias), triangles, swap) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
+                    let constants = [triangles, u32::from(swap), bias as u32, decode_limit(job, g)];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -3113,7 +3313,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
+                    let constants = [vertices, stride, bias as u32, u32::from(rt_sanitize())];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -3341,6 +3541,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // build: positions of before, bounded by that copy's own counts.
             let range = if job.top {
                 job.array.clone()
+            } else if mode() == Mode::LiteGi {
+                // `Mode::LiteGi` drops all `RaytraceVBuffer_*` shaders that read copied triangle
+                // positions: skip BLAS position-copy allocations and `TRIANGLES` compute passes.
+                None
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
                 let own = m
@@ -3899,7 +4103,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint limit; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -3907,9 +4111,10 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint first, uint words, uint blocks) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
+    if (limit != 0u && (tri >> 21) >= blocks) return uint3(0u, 0u, 0u);
     uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint at = first + 4u * words;
@@ -3917,7 +4122,9 @@ uint3 corners(uint t, uint first, uint words) {
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (limit != 0u && (v.x >= limit || v.y >= limit || v.z >= limit)) return uint3(0u, 0u, 0u);
+    return v;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -3926,11 +4133,42 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    uint3 a = corners(2u * p, first, words, blocks);
+    uint3 b = corners(2u * p + 1u, first, words, blocks);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
+
+fn rt_sanitize_for(asked: Option<&str>, intel: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => intel,
+    }
+}
+
+/// `LARP_RT_SANITIZE` (#2004): bounds-checks meshlet decode indices and turns
+/// non-finite / `|x| > 1e10` vertices into quiet NaNs (inactive triangles)
+/// before BLAS builds. Default on native Windows Intel, off elsewhere.
+fn rt_sanitize() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = rt_sanitize_for(std::env::var("LARP_RT_SANITIZE").ok().as_deref(), crate::host::is_intel());
+        if on {
+            tracing::info!("LARP_RT_SANITIZE=1: bounds-checking meshlet indices and sanitizing RT vertices before BLAS builds");
+        }
+        on
+    })
+}
+
+fn decode_limit(job: &Job, g: usize) -> u32 {
+    if !rt_sanitize() {
+        return 0;
+    }
+    // SAFETY: a triangles geometry (a decode is made for those alone).
+    let count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
+    if count == 0 { u32::MAX } else { count }
+}
 
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
@@ -3958,7 +4196,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint sanitize; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
@@ -3972,7 +4210,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    uint3 m = u & 0x7FFFFFFFu;
+    if (sanitize != 0u && (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u)) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, u);
 }
 ";
 
@@ -5282,5 +5525,73 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn empty_shadow_mode_parsing_and_shader_allowlist() {
+        use super::{
+            Mode, is_lite_gi_dropped_reflection, is_lite_gi_empty_shadow, is_local_shadow_shader, parse_mode,
+        };
+
+        assert_eq!(parse_mode(""), Mode::Hardware);
+        assert_eq!(parse_mode("hardware"), Mode::Hardware);
+        assert_eq!(parse_mode("gi"), Mode::LiteGi);
+        assert_eq!(parse_mode("lite"), Mode::LiteGi);
+        assert_eq!(parse_mode("lite-rt"), Mode::LiteGi);
+        assert_eq!(parse_mode("0"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("off"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("false"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("shadows"), Mode::EmptyShadows);
+        assert_eq!(parse_mode("drop"), Mode::Drop);
+
+        assert!(is_local_shadow_shader("0e64f14fae060d04")); // CS_TraceShadowRays_Quarter
+        assert!(is_local_shadow_shader("07c93bfb77fecebb")); // CS_TraceShadowRays_Full
+        assert!(is_local_shadow_shader("559d9f0184e15fe3")); // CS_TraceShadowRays_Checkerboard
+        assert!(is_local_shadow_shader("b0f711280e298008")); // RTDistantLODLightShadow
+        assert!(!is_local_shadow_shader("0f9382de73901605")); // ScreenProbes_TraceRays
+        assert!(!is_local_shadow_shader("08e50a381bf0a55d")); // RaytraceVBuffer
+        assert!(!is_local_shadow_shader("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
+
+        assert!(is_lite_gi_dropped_reflection("08e50a381bf0a55d")); // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+        assert!(is_lite_gi_dropped_reflection("be59cd593738e557")); // PPR_Raytrace
+        assert!(!is_lite_gi_dropped_reflection("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled uses empty TLAS
+        assert!(is_lite_gi_empty_shadow("fb515ca95d694c18")); // RTShadowTrace32HQ_Tiled
+        assert!(is_lite_gi_empty_shadow("1250dc0656b3c091")); // RTShadowTrace32TemporalHQ_Tiled
+        assert!(!is_lite_gi_empty_shadow("0f9382de73901605")); // ScreenProbes_TraceRays (kept on real BVH)
+        assert!(!is_lite_gi_empty_shadow("0e64f14fae060d04")); // CS_TraceShadowRays_Quarter (kept on real BVH)
+    }
+
+    #[test]
+    fn decode_and_positions_guard_and_compile() {
+        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, rt_sanitize_for, s};
+        assert!(rt_sanitize_for(None, true));
+        assert!(!rt_sanitize_for(None, false));
+        assert!(!rt_sanitize_for(Some("0"), true));
+        assert!(rt_sanitize_for(Some("1"), false));
+        assert!(DECODE.contains("(tri >> 21) >= blocks"));
+        assert!(DECODE.contains("v.x >= limit"));
+        assert!(POSITIONS.contains("0x7FC00000u"));
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: a static source; the out pointers are ours.
+            let compiled = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(compiled.is_ok(), "{name} does not compile");
+            assert!(code.is_some(), "{name}");
+        }
     }
 }

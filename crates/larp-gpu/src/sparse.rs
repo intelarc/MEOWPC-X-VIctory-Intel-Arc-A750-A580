@@ -363,7 +363,12 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            let heap_kind = if self.class.pool() == crate::hostmem::Pool::Geometry {
+                crate::heaps::Kind::CardStreamed
+            } else {
+                crate::heaps::Kind::Card
+            };
+            match crate::heaps::tiles(&host.device, heap_kind, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));

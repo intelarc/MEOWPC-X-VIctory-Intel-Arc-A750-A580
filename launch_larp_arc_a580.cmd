@@ -12,6 +12,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 ::     launch_larp_arc_a580.cmd --hold            (wait on menu hold until preload finishes)
 ::     launch_larp_arc_a580.cmd --no-hold         (default: skip menu hold; compile on demand)
 ::     launch_larp_arc_a580.cmd --no-rt
+::     launch_larp_arc_a580.cmd --lite-rt         (LARP_RT=gi: RT GI + local shadows, no 512 MB positions pool / RT reflections)
 ::     launch_larp_arc_a580.cmd --profile         (LARP_CARD_TIMES=1 GPU pass profiler)
 ::     launch_larp_arc_a580.cmd --dred
 ::     launch_larp_arc_a580.cmd "C:\Path\To\game_scarlett_master.exe"
@@ -67,6 +68,24 @@ if /i "%~1"=="--no-hold" (
 )
 if /i "%~1"=="--no-rt" (
     set "LARP_RT=0"
+    if not defined LARP_AMBIENT set "LARP_AMBIENT=0.8"
+    if not defined LARP_AMBIENT_FLOOR set "LARP_AMBIENT_FLOOR=0.016"
+    if not defined LARP_AMBIENT_AIR set "LARP_AMBIENT_AIR=1.5"
+    if not defined LARP_AMBIENT_AIR_ROOM set "LARP_AMBIENT_AIR_ROOM=1"
+    if not defined LARP_AMBIENT_HOLD set "LARP_AMBIENT_HOLD=0.25"
+    if not defined LARP_AMBIENT_CHROMA_SCRUB set "LARP_AMBIENT_CHROMA_SCRUB=1"
+    if not defined LARP_AMBIENT_SPECULAR set "LARP_AMBIENT_SPECULAR=0.8,0.15"
+    if not defined LARP_AMBIENT_SPECULAR_BOUND set "LARP_AMBIENT_SPECULAR_BOUND=1"
+    if not defined LARP_RAYMISS_ESTIMATED set "LARP_RAYMISS_ESTIMATED=1"
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--lite-rt" (
+    set "LARP_RT=gi"
+    if not defined LARP_RT_FAST_TRACE set "LARP_RT_FAST_TRACE=1"
+    if not defined LARP_AMBIENT_SPECULAR set "LARP_AMBIENT_SPECULAR=0.8,0.15"
+    if not defined LARP_AMBIENT_SPECULAR_BOUND set "LARP_AMBIENT_SPECULAR_BOUND=1"
+    if not defined LARP_RAYMISS_ESTIMATED set "LARP_RAYMISS_ESTIMATED=1"
     shift
     goto :parse_args
 )
@@ -81,7 +100,9 @@ if /i "%~1"=="--dred" (
     goto :parse_args
 )
 if /i "%~1"=="--profile" (
+    set "LARP_FRAME_PROF=1"
     set "LARP_CARD_TIMES=1"
+    set "LARP_GPU_PROF=auto"
     shift
     goto :parse_args
 )
@@ -137,6 +158,8 @@ if not exist "%ROOT%\mods"      mkdir "%ROOT%\mods"
 :: --- Intel Arc A580 8 GB (Win10 + Agility SDK 1.620 + DXC 1.9) ---
 :: Keep mip cache bounded on 8 GB cards; disable D3D12 background shader work (prevents IGC stalls/TDR).
 if not defined LARP_KEPT_MIPS_MB         set "LARP_KEPT_MIPS_MB=64"
+if not defined LARP_KEPT_SWEEP           set "LARP_KEPT_SWEEP=1"
+if not defined LARP_CARD_COPIES_MB       set "LARP_CARD_COPIES_MB=0"
 if not defined LARP_D3D12_BACKGROUND     set "LARP_D3D12_BACKGROUND=0"
 if not defined LARP_KEEP_DRAWN_PIPELINES set "LARP_KEEP_DRAWN_PIPELINES=0"
 if not defined LARP_NO_ADVISOR           set "LARP_NO_ADVISOR=1"
@@ -144,6 +167,13 @@ if not defined LARP_SKIP_INTRO           set "LARP_SKIP_INTRO=1"
 if not defined LARP_CONTROLS             set "LARP_CONTROLS=auto"
 if not defined LARP_DISPLAY_MODE         set "LARP_DISPLAY_MODE=windowed"
 if not defined LARP_SKIP_MENU_HOLD       set "LARP_SKIP_MENU_HOLD=1"
+if "%LARP_SKIP_MENU_HOLD%"=="1" if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=2"
+if not defined LARP_PATCH_CLZERO         set "LARP_PATCH_CLZERO=1"
+if not defined LARP_PATCH_WAITS          set "LARP_PATCH_WAITS=1"
+if not defined LARP_PIPELINE_WAIT_MS     set "LARP_PIPELINE_WAIT_MS=16"
+if not defined LARP_MIP_BIAS             set "LARP_MIP_BIAS=auto-soft"
+if not defined LARP_FRAME_PROF           set "LARP_FRAME_PROF=0"
+if not defined LARP_GPU_PROF             set "LARP_GPU_PROF=0"
 :: Optional overrides:
 ::   set LARP_RT=0                  (disable DXR 1.1 RT for A/B)
 ::   set LARP_LANE_PAIRS=1          (re-enable LanePairs rule on Intel; off by default to avoid IGC hang)
@@ -175,7 +205,7 @@ echo   Exe:     %LARP_EXE%
 echo   Game:    %GAME_EXE%
 echo   Replace: %LARP_SHADER_REPLACE%
 echo   Cache:   %LARP_CACHE_DIR%
-echo   MipsCap: %LARP_KEPT_MIPS_MB% MiB ^| RT=%LARP_RT% (unset=ON) ^| SkipHold=%LARP_SKIP_MENU_HOLD%
+echo   MipsCap: %LARP_KEPT_MIPS_MB% MiB ^| RT=%LARP_RT% (unset=ON) ^| Ambient=%LARP_AMBIENT% ^| SkipHold=%LARP_SKIP_MENU_HOLD%
 echo   Keys:    F10=Settings  F9=Overlay  F7=1st-Person  Alt+Enter=Fullscreen
 echo ============================================================================
 echo.

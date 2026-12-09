@@ -114,10 +114,15 @@ enum Kind {
     PresentEnd = 5,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Nvapi,
+    Streamline,
+    Xell,
+}
+
 struct Api {
-    /// Through Streamline (`crate::slfg`, whose frame generation needs its
-    /// Reflex): the NVAPI fields are not used.
-    streamline: bool,
+    backend: Backend,
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
@@ -171,7 +176,14 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    if wanted == Mode::Off as u8
+        && (crate::slfg::live() || crate::xess::fg::live())
+        && crate::dlssfg::asked_count() != 0
+    {
+        Mode::On as u8
+    } else {
+        wanted
+    }
 }
 
 fn api() -> Option<&'static Api> {
@@ -215,10 +227,10 @@ fn give(wanted: u8) {
             // SAFETY: the host device and a structure of the version it
             // names. The mode is the device's: a swap chain made later
             // takes it.
-            let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
-            } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+            let status = match api.backend {
+                Backend::Streamline => crate::slfg::reflex_set(u32::from(on) + u32::from(boost)),
+                Backend::Xell => crate::xess::fg::xell_set_mode(on),
+                Backend::Nvapi => unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) },
             };
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
@@ -253,7 +265,20 @@ fn load() -> Result<Api, String> {
             -1
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api { backend: Backend::Streamline, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+    }
+    if crate::xess::fg::xell_ready() {
+        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
+            -1
+        }
+        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
+            -1
+        }
+        tracing::info!("Reflex: through Intel XeLL (update-thread sleep and latency markers synced with XeSS-FG)");
+        return Ok(Api { backend: Backend::Xell, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
@@ -293,7 +318,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    Ok(Api { backend: Backend::Nvapi, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -347,11 +372,20 @@ static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
-    if api.streamline {
-        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
-            REFUSED.fetch_add(1, Relaxed);
+    match api.backend {
+        Backend::Streamline => {
+            if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+            return;
         }
-        return;
+        Backend::Xell => {
+            if crate::xess::fg::xell_marker(frame, kind as u32) != 0 {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+        Backend::Nvapi => {}
     }
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
@@ -393,11 +427,11 @@ pub fn tick_begin() {
     if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
-        } else {
+        let refused = match api.backend {
+            Backend::Streamline => crate::slfg::reflex_sleep(frame) != 0,
+            Backend::Xell => crate::xess::fg::xell_sleep(frame) != 0,
             // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
+            Backend::Nvapi => unsafe { (api.sleep)(api.device as *mut c_void) != 0 },
         };
         if refused {
             REFUSED.fetch_add(1, Relaxed);

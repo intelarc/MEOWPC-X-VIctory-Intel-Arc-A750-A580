@@ -322,6 +322,8 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -1640,6 +1642,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -1758,6 +1763,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let hdr = ctx.flags & FFX_HDR != 0;
+        let sharpen_src = crate::sharpen::prepare_target(out, hdr);
+        let dlss_out = sharpen_src.as_ref().map_or(out, |(r, _, _)| {
+            list.keep(r);
+            r.as_raw()
+        });
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
@@ -1775,7 +1786,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1803,7 +1814,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if let Some((src, strength, mode)) = sharpen_src {
+                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

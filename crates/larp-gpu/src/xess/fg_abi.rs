@@ -138,6 +138,7 @@ pub const RENDERSUBMIT_START: u32 = 2;
 pub const RENDERSUBMIT_END: u32 = 3;
 pub const PRESENT_START: u32 = 4;
 pub const PRESENT_END: u32 = 5;
+pub const INPUT_SAMPLE: u32 = 6;
 
 pub const LOG_DEBUG: i32 = 0;
 pub const LOG_INFO: i32 = 1;

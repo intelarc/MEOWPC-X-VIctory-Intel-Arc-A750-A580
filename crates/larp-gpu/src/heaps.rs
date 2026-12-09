@@ -66,7 +66,7 @@ const MOST: u64 = 32 << 20;
 fn heap_bytes(kind: Kind) -> u64 {
     if crate::cardmem::small_card() {
         match kind {
-            Kind::Card | Kind::CardTransient => HEAP_SMALL_CARD,
+            Kind::Card | Kind::CardTransient | Kind::CardStreamed => HEAP_SMALL_CARD,
             Kind::Upload | Kind::ReadBack | Kind::Shared => HEAP_PC_SMALL_CARD,
         }
     } else {
@@ -91,12 +91,14 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 4,
+    /// The card's memory for streamed geometry chunks (WDDM NORMAL priority on <=8 GiB).
+    CardStreamed = 5,
 }
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if matches!(self, Kind::Card | Kind::CardTransient) {
+        if matches!(self, Kind::Card | Kind::CardTransient | Kind::CardStreamed) {
             crate::hostmem::Place::Card
         } else {
             crate::hostmem::Place::Pc
@@ -129,7 +131,8 @@ struct Pool {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 5]> = Mutex::new([
+static POOLS: Mutex<[Pool; 6]> = Mutex::new([
+    Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
@@ -141,7 +144,7 @@ static POOLS: Mutex<[Pool; 5]> = Mutex::new([
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 5]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; 6]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -191,7 +194,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card | Kind::CardTransient => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardTransient | Kind::CardStreamed => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -218,15 +221,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     crate::made::at("heap of placed buffers", heap_size);
     crate::hostmem::heap_of_pieces(kind.place(), heap_size);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        match kind {
-            Kind::Card => crate::residency::Priority::Critical,
-            Kind::CardTransient => crate::residency::Priority::Elevated,
-            Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
-        },
-    );
+    if let Some(prio) = match kind {
+        Kind::Card => Some(crate::residency::Priority::Critical),
+        Kind::CardStreamed => (!crate::cardmem::small_card()).then_some(crate::residency::Priority::Critical),
+        Kind::CardTransient => Some(crate::residency::Priority::Elevated),
+        Kind::Upload | Kind::ReadBack | Kind::Shared => Some(crate::residency::Priority::Low),
+    } {
+        crate::residency::set_heap(device, &heap, prio);
+    }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
     if heap_size > len {
@@ -258,9 +260,10 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
-    let is_card = kind == Kind::Card as usize || kind == Kind::CardTransient as usize;
-    let drop_spare = crate::cardmem::over_target()
-        || (kind == Kind::CardTransient as usize && crate::cardmem::small_card());
+    let is_card = kind == Kind::Card as usize
+        || kind == Kind::CardTransient as usize
+        || kind == Kind::CardStreamed as usize;
+    let drop_spare = !crate::cardmem::small_card() && crate::cardmem::over_target();
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];

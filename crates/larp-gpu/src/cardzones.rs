@@ -141,9 +141,12 @@ fn any_sums() -> bool {
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
+/// Per-draw PSO timestamps (`EndQuery(TIMESTAMP)` on every PSO change) are only
+/// emitted when explicitly profiling (`LARP_CARD_TIMES=1`), avoiding 2,000+
+/// `PIPE_CONTROL` drains on sampled `LARP_GPU_PROF=auto` frames on Intel Arc.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    any_sums()
+    times()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By

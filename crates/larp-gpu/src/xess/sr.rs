@@ -555,6 +555,12 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
             super::sanitize::record_color(list, &mut inner.sanitizer, color_tex, render);
         let sanitized_used = sanitized_tex.is_some();
         let effective_color = sanitized_tex.unwrap_or(color_tex);
+        let hdr = ctx.flags & FFX_HDR != 0;
+        let sharpen_src = crate::sharpen::prepare_target(out_tex.as_raw(), hdr);
+        let xess_out = sharpen_src.as_ref().map_or(out_tex.as_raw(), |(r, _, _)| {
+            list.keep(r);
+            r.as_raw()
+        });
 
         let exec_params = XessD3d12ExecuteParams {
             color_texture: effective_color.as_raw(),
@@ -570,7 +576,7 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
             } else {
                 std::ptr::null_mut()
             },
-            output_texture: out_tex.as_raw(),
+            output_texture: xess_out,
             jitter_offset_x: jitter[0],
             jitter_offset_y: jitter[1],
             exposure_scale: if pre_exposure.is_finite() && pre_exposure > 0.0 {
@@ -616,6 +622,12 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         let gen_dispatch = inner.gen_dispatches;
         drop(inner);
 
+        if res == XESS_RESULT_SUCCESS
+            && let Some((src, strength, mode)) = sharpen_src
+        {
+            crate::sharpen::record_from(list, state, &src, out_tex.as_raw(), hdr, strength, mode);
+        }
+
         restore_moved(list);
 
         state.after_foreign(list);
@@ -624,7 +636,6 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         if res == XESS_RESULT_SUCCESS {
             EVALUATED.fetch_add(1, Relaxed);
             code = ffx::OK;
-            crate::sharpen::record(list, state, out_tex.as_raw(), ctx.flags & FFX_HDR != 0);
             crate::dlssfg::dispatched(
                 list,
                 title_list,

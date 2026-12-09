@@ -294,13 +294,55 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == u32::MAX || sub[0] == subresource;
+    }
+    let mip = subresource % mips;
+    let slice = (subresource / mips) % slices;
+    let plane = subresource / (mips * slices);
+    mip >= sub[0]
+        && mip < sub[0].saturating_add(sub[1])
+        && slice >= sub[2]
+        && slice < sub[2].saturating_add(sub[3])
+        && plane >= sub[4]
+        && plane < sub[4].saturating_add(sub[5])
+}
+
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    let mut layout = initial;
+    for (sub, stated) in entries {
+        if subresource_in_range(shape, sub, subresource) {
+            layout = stated;
+        }
+    }
+    Some(layout)
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -332,12 +374,16 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
     use windows::core::Interface;
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
+    // SAFETY: plain query on a live resource.
+    let simultaneous = (unsafe { texture.GetDesc() }.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS).0 != 0;
+    let (layout, to) = if simultaneous { (LAYOUT_COMMON, LAYOUT_COMMON) } else { (layout, to) };
     let resource = texture.as_raw();
     // (UNDEFINED holds no access, and is left and entered with no sync.)
     let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
@@ -802,6 +848,22 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        if copy.simultaneous() {
+            // Simultaneous-access textures have immutable LAYOUT_COMMON and forbid FLAG_DISCARD.
+            let Some((sync, access)) = simultaneous_texture_barrier(before, after) else {
+                return;
+            };
+            self.textures.push(Texture {
+                sync,
+                access,
+                layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+                resource: copy.texture.as_raw(),
+                sub: r.sub,
+                flags: 0,
+            });
+            self.says.push((at, written_layout(r.layout[1])));
+            return;
+        }
         const FLAG_DISCARD: u32 = 1;
         let acquire_undefined = crate::cardmem::share_pool()
             && before.0 == LAYOUT_UNDEFINED
@@ -826,7 +888,21 @@ impl Read {
 
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        self.kept.push(g);
+        if !self.kept.iter().any(|e| e.sync == g.sync && e.access == g.access) {
+            self.kept.push(g);
+        }
+    }
+
+    fn dedup_globals(&mut self) {
+        let mut write = 0;
+        for read in 0..self.kept.len() {
+            let g = self.kept[read];
+            if !self.kept[..write].iter().any(|e| e.sync == g.sync && e.access == g.access) {
+                self.kept[write] = g;
+                write += 1;
+            }
+        }
+        self.kept.truncate(write);
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
@@ -1107,7 +1183,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    list.rest_mesh();
+    list.leave_mesh();
     record(&list.list7, &[wait.global()], &[]);
     if wait.global().orders_unordered(crate::uavsync::graphics_pending(list)) {
         crate::uavsync::ordered(list);
@@ -1166,56 +1242,58 @@ pub(crate) fn between_dispatches(list: &HostList, graphics: bool, wide: bool) {
     record(&list.list7, &[global], &[]);
 }
 
-/// The title's compute program that sums the auto-exposure histograms: 15 groups adding
-/// with atomics into two 1024-byte buffers (256 bins each).
+/// The title's compute program that sums the auto-exposure histograms.
 pub(crate) const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
 
-/// The program dispatched right before [`EXPOSURE_SUMS`] (one group), which writes the same
-/// two buffers: by its size and views, the one that clears the bins the other adds into.
-/// Named for the record; the wait is by [`EXPOSURE_SUMS`] alone, so it also holds where the
-/// two are recorded into different lists.
+/// The program dispatched right before [`EXPOSURE_SUMS`] to clear the bins.
 #[allow(dead_code)]
 pub(crate) const EXPOSURE_CLEARS: &str = "d511f57ab09c0a90";
 
-/// The wait ahead of a dispatch of [`EXPOSURE_SUMS`]: compute work that stores through
-/// unordered access is done before compute work that reads or stores through it starts.
-/// What a UAV barrier of no one resource says, for the compute stage only: nothing of
-/// draws, copies or indirect arguments waits (the title's barriers order those), and no
-/// texture's layout is named.
+/// The title's compute program that meters the exposure from the histograms' sums.
+pub(crate) const EXPOSURE_METERS: &str = "e622b718b6d9b057";
+
 pub(crate) const EXPOSURE_WAIT: Global = Global {
     sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
     access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
 };
 
-/// `LARP_EXPOSURE_WAIT` as asked: `1` on, `0` off, unset by the host ([`exposure_waits`]).
+pub(crate) const EXPOSURE_FLUSH: Global = Global {
+    sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_COMMON, ACCESS_COMMON],
+};
+
 fn exposure_wait_asked() -> Option<bool> {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| larp_core::switch::word("LARP_EXPOSURE_WAIT", &["0", "1"]).map(|w| w == "1"))
 }
 
-/// Whether a dispatch of the compute program `hash` gets [`EXPOSURE_WAIT`] ahead of it:
-/// [`EXPOSURE_SUMS`] only, on an Intel adapter (`intel`: `crate::host::is_intel_vendor`,
-/// under Windows and under Wine alike) unless `LARP_EXPOSURE_WAIT` (`asked`) says
-/// otherwise. On any other host with the variable unset: never.
 fn exposure_waits(asked: Option<bool>, intel: bool, hash: &str) -> bool {
     asked.unwrap_or(intel) && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
 }
 
-/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_WAIT`] where
-/// [`exposure_waits`] says so, nothing otherwise.
-///
-/// The title dispatches [`EXPOSURE_CLEARS`] and then [`EXPOSURE_SUMS`] on the same two
-/// histogram buffers with no barrier and no pipeline sync between them, so the layer
-/// records none either, and on an Intel Arc card the two can run side by side: the
-/// exposure runs away and everything but the HUD turns white, usually from a scene cut on
-/// (#1156; B580 on ANV under vkd3d-proton, and reported alike under Windows). emil-011
-/// found the pair by bisecting a barrier over 781 compute programs in a replayed capture:
-/// a barrier ahead of this one program (313 dispatches) gave the pictures a barrier ahead
-/// of every dispatch gave, and an execution-only one was enough; in play, 429 of 969
-/// sampled frames were white before and 0 of 768 after. That patch recorded a barrier of
-/// everything ([`FULL`]); this one names the compute stage and unordered access only.
-/// About one barrier a frame. Why the console needs none there is not known.
+fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> bool {
+    asked.unwrap_or(intel_windows)
+        && (hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS))
+}
+
+fn exposure_flush(list: &HostList, hash: &str) {
+    if !exposure_flushes(exposure_wait_asked(), crate::host::is_intel() && !crate::host::is_intel_xe_hpg(), hash) {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, before an exposure dispatch): global {}", EXPOSURE_FLUSH.text()));
+        other_barrier(list);
+    }
+    list.leave_mesh();
+    record(&list.list7, &[EXPOSURE_FLUSH], &[]);
+}
+
+/// Ahead of a dispatch of `hash` on `list`: records [`EXPOSURE_FLUSH`] on Intel Windows
+/// and [`EXPOSURE_WAIT`] on any Intel adapter (overridable via `LARP_EXPOSURE_WAIT=0|1`).
 pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
+    exposure_flush(list, hash);
     if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
         return;
     }
@@ -1225,6 +1303,7 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
         list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
         other_barrier(list);
     }
+    list.leave_mesh();
     record(&list.list7, &[EXPOSURE_WAIT], &[]);
 }
 
@@ -1271,6 +1350,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1300,7 +1380,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            list.rest_mesh();
+            list.leave_mesh();
             record(&list.list7, &read.kept, &read.textures);
             if read.kept.iter().any(|g| g.orders_unordered(crate::uavsync::graphics_pending(list))) {
                 crate::uavsync::ordered(list);
@@ -1345,7 +1425,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    list.rest_mesh();
+    list.leave_mesh();
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -1862,6 +1942,36 @@ pub(crate) mod stats {
     }
 }
 
+const ACCESS_SIMULTANEOUS: u32 = 0x8 | 0x10 | 0x80 | 0x400 | 0x800 | 0x1000 | 0x2000;
+
+fn simultaneous_texture_barrier(before: (u32, u32, u32), after: (u32, u32, u32)) -> Option<([u32; 2], [u32; 2])> {
+    let sanitize = |sync: u32, access: u32| -> u32 {
+        if sync == SYNC_NONE {
+            ACCESS_NO_ACCESS
+        } else if access == ACCESS_NO_ACCESS || (access & !ACCESS_SIMULTANEOUS) != 0 {
+            ACCESS_COMMON
+        } else {
+            access
+        }
+    };
+    let acquire = before.0 == LAYOUT_UNDEFINED && after.0 != LAYOUT_UNDEFINED;
+    let mut sb = before.2;
+    let sa = after.2;
+    if acquire && sb == SYNC_NONE && sa != SYNC_NONE {
+        sb = SYNC_ALL;
+    }
+    if sb == SYNC_NONE && sa == SYNC_NONE {
+        return None;
+    }
+    let ab = if acquire && before.1 == ACCESS_NO_ACCESS && sb != SYNC_NONE {
+        ACCESS_COMMON
+    } else {
+        sanitize(sb, before.1)
+    };
+    let aa = sanitize(sa, after.1);
+    Some(([sb, sa], [ab, aa]))
+}
+
 #[cfg(test)]
 mod scoped_copy_barrier_tests {
     use super::*;
@@ -1892,6 +2002,146 @@ mod scoped_copy_barrier_tests {
         );
         assert_ne!(buffer_copy_access(false), ACCESS_COMMON);
         assert_ne!(buffer_copy_access(true), buffer_copy_access(false));
+    }
+
+    #[test]
+    fn simultaneous_texture_barrier_keeps_common_rules_valid() {
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+                (LAYOUT_RENDER_TARGET, 0x8, 0x40),
+            ),
+            Some(([SYNC_ALL, 0x40], [ACCESS_COMMON, 0x8]))
+        );
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_RENDER_TARGET, 0x8, 0x40),
+                (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+            ),
+            Some(([0x40, SYNC_NONE], [0x8, ACCESS_NO_ACCESS]))
+        );
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+                (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE),
+            ),
+            None
+        );
+        assert_eq!(
+            simultaneous_texture_barrier(
+                (LAYOUT_SHADING_RATE_SOURCE, 0x10000, SYNC_ALL_SHADING),
+                (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING),
+            ),
+            Some(([SYNC_ALL_SHADING, SYNC_ALL_SHADING], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE]))
+        );
+    }
+
+    #[test]
+    fn dedup_globals_removes_exact_duplicates_preserving_order() {
+        let mut read = Read::default();
+        let a = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [0x8, 0x4] };
+        let b = Global { sync: [SYNC_COPY, SYNC_ALL_SHADING], access: [ACCESS_COPY_DEST, 0x4] };
+        read.kept = vec![a, b, a, b, FULL, a];
+        read.dedup_globals();
+        assert_eq!(read.kept.len(), 3);
+        assert_eq!((read.kept[0].sync, read.kept[0].access), (a.sync, a.access));
+        assert_eq!((read.kept[1].sync, read.kept[1].access), (b.sync, b.access));
+        assert_eq!((read.kept[2].sync, read.kept[2].access), (FULL.sync, FULL.access));
+    }
+
+    #[test]
+    fn copy_source_subresource_layout_resolution() {
+        let shape = [4, 3, 1];
+        let entries = [
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            ([2, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 2), Some(LAYOUT_RENDER_TARGET));
+        assert!(!holds(LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 9), Some(LAYOUT_UNORDERED_ACCESS));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0), Some(LAYOUT_COPY_SOURCE));
+        assert!(holds(LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE));
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn sync_none_is_kept_only_with_no_access() {
+        let cases = [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
+            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
+        ];
+        for (layout, access, depth_unordered) in cases {
+            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
+            assert_ne!(actual_access, ACCESS_NO_ACCESS);
+            assert_eq!(sync, SYNC_ALL);
+        }
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+        assert_eq!(
+            side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+    }
+
+    #[test]
+    fn sync_all_is_never_combined_with_other_scopes() {
+        let (_, _, sync) = side(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_ALL | SYNC_COPY,
+            false,
+        );
+        assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn exposure_wait_is_for_one_program_on_intel_adapters() {
+        assert!(exposure_waits(None, true, EXPOSURE_SUMS));
+        assert!(exposure_waits(None, true, "214CAE4F6E1EF745"));
+        assert!(!exposure_waits(None, false, EXPOSURE_SUMS));
+        assert!(exposure_waits(Some(true), false, EXPOSURE_SUMS));
+        assert!(!exposure_waits(Some(false), true, EXPOSURE_SUMS));
+        for hash in [EXPOSURE_CLEARS, "6318f669e4f17d65", "", "214cae4f6e1ef74", "214cae4f6e1ef7450"] {
+            for asked in [None, Some(true), Some(false)] {
+                for intel in [false, true] {
+                    assert!(!exposure_waits(asked, intel, hash), "{hash:?} {asked:?} intel={intel}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exposure_wait_is_a_compute_unordered_access_barrier() {
+        assert_eq!(EXPOSURE_WAIT.sync, [SYNC_COMPUTE_SHADING; 2]);
+        assert_eq!(EXPOSURE_WAIT.access, [ACCESS_UNORDERED_ACCESS; 2]);
+        assert!(EXPOSURE_WAIT.global_takes());
+        assert!(EXPOSURE_WAIT.known());
+        assert!(!EXPOSURE_WAIT.orders_indirect());
+        assert_ne!(EXPOSURE_WAIT, FULL);
+    }
+
+    #[test]
+    fn the_exposure_flush_is_for_the_two_programs_on_intel_under_windows() {
+        assert_eq!(EXPOSURE_FLUSH.sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
+        assert_eq!(EXPOSURE_FLUSH.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(EXPOSURE_FLUSH.global_takes());
+        assert!(EXPOSURE_FLUSH.known());
+        for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, "E622B718B6D9B057"] {
+            assert!(exposure_flushes(None, true, hash), "{hash}");
+            assert!(!exposure_flushes(None, false, hash), "{hash}: no other host");
+            assert!(exposure_flushes(Some(true), false, hash), "{hash}: asked for");
+            assert!(!exposure_flushes(Some(false), true, hash), "{hash}: asked off");
+        }
+        for asked in [None, Some(true)] {
+            assert!(!exposure_flushes(asked, true, EXPOSURE_CLEARS));
+            assert!(!exposure_flushes(asked, true, "0000000000000000"));
+        }
     }
 }
 

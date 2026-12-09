@@ -21,6 +21,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ambient;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -35,6 +36,7 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -95,6 +97,7 @@ mod host;
 mod igdext;
 pub mod nvapi;
 mod indirect;
+mod mesh_rest;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -118,6 +121,8 @@ mod sessionwatch;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+mod mip_bias;
+mod cullfirst;
 mod memory;
 mod shadow;
 mod safecopy;

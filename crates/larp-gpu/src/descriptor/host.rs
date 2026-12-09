@@ -88,6 +88,10 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// `LARP_KEPT_SWEEP=1` (`super::keptsweep`): the null kind of the view
+    /// each slot pins a resource for (`null_kind_for`), `NULL_KIND_OTHER`
+    /// for none (under the slot's stripe); empty with the sweep off.
+    sweep_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -544,6 +548,9 @@ impl HostHeap {
                 .collect(),
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .collect(),
+            sweep_kind: (0..if super::keptsweep::on() && !sampler { count as usize } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
@@ -1268,6 +1275,38 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// `LARP_KEPT_SWEEP=1` (`super::keptsweep`): makes stale constant/buffer
+    /// slots null of their exact kind and drops their pinned resource.
+    pub(super) fn sweep_stale_kept(&self, handle_start: u64, step: u64, generations: &[u32]) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut swept = 0;
+        for (index, kind) in self.sweep_kind.iter().enumerate() {
+            let made = self.made[index].load(Relaxed);
+            if !sweepable_null_kind(kind.load(Relaxed)) || !super::keptsweep::stale(made, generations) {
+                continue;
+            }
+            let slot = index as u32;
+            let _made_guard = self.made_locks[self.stripes.at(slot)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let kind = kind.load(Relaxed);
+            let pinned = self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if self.made[index].load(Relaxed) != made || !sweepable_null_kind(kind) || !pinned {
+                continue;
+            }
+            null_of_kind(kind, self.cpu(slot));
+            self.set_shift(slot, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(slot, 0);
+            self.made[index].store(0, Relaxed);
+            self.null_kind[index].store(kind, Relaxed);
+            self.sweep_kind[index].store(NULL_KIND_OTHER, Relaxed);
+            self.keep(slot, None);
+            self.note_buffer(slot, None);
+            crate::texevents::not_shown(handle_start + u64::from(slot) * step);
+            swept += 1;
+        }
+        swept
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1985,6 +2024,10 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            if let Some(k) = self.sweep_kind.get(index as usize) {
+                let pinned = kept.as_ref().is_some_and(Option::is_some);
+                k.store(if pinned { null_kind_for(&view) } else { NULL_KIND_OTHER }, std::sync::atomic::Ordering::Relaxed);
+            }
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
@@ -3707,17 +3750,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = crate::mip_bias::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::mip_bias::adjust_console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -4134,9 +4177,9 @@ fn null_uav_buffer_raw(view: &View) -> bool {
 /// typed null under a raw handle ("UAV Dimension Expected: RawBuffer,
 /// UAV Dimension In Descriptor: TypedBuffer"). A typed one has the channel
 /// class of the view's format ([`null_uav_format`]).
-fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
-    if null_uav_buffer_raw(view) {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+fn null_uav_buffer_desc_for_kind(kind: u8) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
+    match kind {
+        NULL_KIND_BUF_UAV_RAW => Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
@@ -4146,13 +4189,57 @@ fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     ..Default::default()
                 },
             },
-        }
-    } else {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: null_uav_format(unordered_format(view)),
+        }),
+        NULL_KIND_BUF_UAV_FLOAT => Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             ..Default::default()
-        }
+        }),
+        NULL_KIND_BUF_UAV => Some(D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }),
+        _ => None,
+    }
+}
+
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    null_uav_buffer_desc_for_kind(null_kind_buf_uav(view)).expect("buffer UAV null kind")
+}
+
+/// Whether `LARP_KEPT_SWEEP` may replace a slot of null kind `kind` with a null
+/// descriptor: constant and buffer views only (never textures or structures).
+fn sweepable_null_kind(kind: u8) -> bool {
+    matches!(
+        kind,
+        NULL_KIND_CBV | NULL_KIND_BUF_SRV | NULL_KIND_BUF_UAV | NULL_KIND_BUF_UAV_RAW | NULL_KIND_BUF_UAV_FLOAT
+    )
+}
+
+/// Writes at `at` the null descriptor matching a [`sweepable_null_kind`].
+fn null_of_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    if kind == NULL_KIND_CBV {
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // SAFETY: a slot of our heap; a zero location makes a null view.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+        return crate::shows::wrote(at, None, "null");
+    }
+    if kind == NULL_KIND_BUF_SRV {
+        return null_buffer_view(at);
+    }
+    if let Some(desc) = null_uav_buffer_desc_for_kind(kind) {
+        // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+        unsafe {
+            host.device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&desc),
+                at,
+            )
+        };
+        crate::shows::wrote(at, None, "null");
     }
 }
 
@@ -4341,6 +4428,26 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_sweep_takes_constant_and_buffer_kinds_only() {
+        for kind in [
+            NULL_KIND_CBV,
+            NULL_KIND_BUF_SRV,
+            NULL_KIND_BUF_UAV,
+            NULL_KIND_BUF_UAV_RAW,
+            NULL_KIND_BUF_UAV_FLOAT,
+        ] {
+            assert!(sweepable_null_kind(kind), "kind {kind}");
+        }
+        for kind in [NULL_KIND_OTHER, NULL_KIND_DEFAULT_SRV, u8::MAX] {
+            assert!(!sweepable_null_kind(kind), "kind {kind}");
+        }
+        assert_eq!(null_uav_buffer_desc_for_kind(NULL_KIND_BUF_UAV_RAW).map(|d| d.Format), Some(DXGI_FORMAT_R32_TYPELESS));
+        assert_eq!(null_uav_buffer_desc_for_kind(NULL_KIND_BUF_UAV_FLOAT).map(|d| d.Format), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(null_uav_buffer_desc_for_kind(NULL_KIND_BUF_UAV).map(|d| d.Format), Some(DXGI_FORMAT_R32_UINT));
+        assert!(null_uav_buffer_desc_for_kind(NULL_KIND_CBV).is_none());
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {

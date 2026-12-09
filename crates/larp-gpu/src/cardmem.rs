@@ -275,13 +275,15 @@ enum AliasShare {
 }
 
 fn alias_share_mode() -> AliasShare {
-    static ASKED: std::sync::LazyLock<Option<AliasShare>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") | Ok("all") => Some(AliasShare::All),
-            Ok("buffers") => Some(AliasShare::BuffersOnly),
-            Ok("0") | Ok("none") => Some(AliasShare::None),
+    static ASKED: std::sync::LazyLock<Option<AliasShare>> = std::sync::LazyLock::new(|| {
+        let raw = std::env::var("LARP_ALIAS_SHARE").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "all" => Some(AliasShare::All),
+            "buffers" => Some(AliasShare::BuffersOnly),
+            "0" | "none" => Some(AliasShare::None),
             _ => None,
-        });
+        }
+    });
     if let Some(mode) = *ASKED {
         return mode;
     }
@@ -293,14 +295,21 @@ fn alias_share_mode() -> AliasShare {
     if !under {
         return AliasShare::None;
     }
-    // Intel Arc ULC/CCS compression metadata corrupts aliased placed textures
-    // (`poolheap`) on fresh boot (glossy-surface rainbow), whereas raw linear
-    // buffers (`ALLOW_ONLY_BUFFERS`) have no CCS metadata and save ~260–300 MiB.
-    if larp_shader::emit::host_is_intel() {
-        AliasShare::BuffersOnly
-    } else {
-        AliasShare::All
-    }
+    // On Intel Arc (<10 GiB), aliasing textures requires ALLOW_SIMULTANEOUS_ACCESS which disables
+    // hardware CCS compression (+2-5 ms GPU) and leaks texture heaps on frame reset while saving
+    // little over lazy texture creation. Default to buffer-only aliasing on Intel (override via
+    // LARP_ALIAS_SHARE=all|buffers|0).
+    let mode = if larp_shader::emit::host_is_intel() { AliasShare::BuffersOnly } else { AliasShare::All };
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let label = match mode {
+            AliasShare::None => "none",
+            AliasShare::BuffersOnly => "buffers",
+            AliasShare::All => "all",
+        };
+        tracing::info!(mode = label, "alias pool: sharing mode selected");
+    });
+    mode
 }
 
 /// Whether the host copies of the title's alias pool textures share memory
@@ -313,6 +322,30 @@ pub(crate) fn share_pool() -> bool {
 /// (`crate::poolheap`).
 pub(crate) fn share_pool_buffers() -> bool {
     matches!(alias_share_mode(), AliasShare::BuffersOnly | AliasShare::All)
+}
+
+/// Whether the small host copies are packed into heaps they share
+/// (`crate::copyheaps`): on an AMD card whose budget is under
+/// [`SHARE_UNDER`] ([`packs_on`]), where a committed buffer of 64 KiB takes
+/// 256 KiB. `LARP_PACK_COPIES=1` or `0` says it for the run, whatever the card.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
+        }),
+    })
+}
+
+fn packs_on(amd: bool, budget: u64) -> bool {
+    amd && budget < SHARE_UNDER
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -397,4 +430,20 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packs_on;
+
+    #[test]
+    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+        let gb = |n: u64| n << 30;
+        assert!(packs_on(true, gb(6) + (512 << 20)));
+        assert!(packs_on(true, gb(10) - 1));
+        assert!(!packs_on(true, gb(10)));
+        assert!(!packs_on(true, gb(15)));
+        assert!(!packs_on(false, gb(6)));
+        assert!(!packs_on(false, gb(23)));
+    }
 }

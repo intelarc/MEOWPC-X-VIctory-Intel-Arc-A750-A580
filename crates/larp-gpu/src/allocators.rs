@@ -143,7 +143,17 @@ fn free(pooled: Arc<Pooled>) {
     COUNTS[RESET].fetch_add(1, Relaxed);
     crate::profiler::add(crate::profiler::Metric::AllocReset, 1);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut dropped = None;
+    {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = if crate::cardmem::small_card() && crate::cardmem::over_target() { 12 } else { usize::MAX };
+        if free[kind].len() >= cap {
+            dropped = Some(pooled);
+        } else {
+            free[kind].push(pooled);
+        }
+    }
+    drop(dropped);
 }
 
 /// A thread's allocators for the frame, by kind.

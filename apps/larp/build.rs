@@ -211,6 +211,10 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
+/// The define of a replacement's build for an Intel card under Windows (`intel/`).
+const INTEL_DEFINE: &str = "LARP_COMMITTED_GUARD";
+const INTEL_DEFINES: &[&str] = &[INTEL_DEFINE];
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -320,6 +324,12 @@ fn replacements() {
             (path.clone(), BMG_DEFINES)
         };
         let no_defines: &'static [&'static str] = &[];
+        // The intel/ copy (the Intel A-series form): committed-hit reads behind a branch, in
+        // this branch's 16-lane host waves, for a program that names the guard or traces shadows.
+        let needs_intel = source.contains(INTEL_DEFINE)
+            || source.lines().any(|line| {
+                line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
+            });
         let variants: Vec<(PathBuf, PathBuf, Option<u32>, &str, &'static [&'static str])> = [
             (path.clone(), out.clone(), uses_layout.then_some(1_000_000), "-O3", no_defines),
         ]
@@ -336,6 +346,12 @@ fn replacements() {
         }))
         .chain((bmg && uses_layout).then(|| {
             (bmg_from.clone(), out.join("battlemage").join("heap-2097152"), Some(2_097_152), "-O3", bmg_defines)
+        }))
+        .chain(needs_intel.then(|| {
+            (path.clone(), out.join("intel"), uses_layout.then_some(1_000_000), "-O3", INTEL_DEFINES)
+        }))
+        .chain((needs_intel && uses_layout).then(|| {
+            (path.clone(), out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", INTEL_DEFINES)
         }))
         .collect();
         for (src, dir, heap_size, opt_flag, defines) in variants {

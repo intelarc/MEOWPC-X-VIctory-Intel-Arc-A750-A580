@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -26,6 +26,61 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
+
+mod cardwait;
+
+const INTEL: u32 = 0x8086;
+static INTEL_HOST: AtomicBool = AtomicBool::new(false);
+static INTEL_VENDOR: AtomicBool = AtomicBool::new(false);
+static INTEL_XE_HPG: AtomicBool = AtomicBool::new(false);
+
+/// Intel GPU on native Windows (`VendorId == 0x8086 && !on_wine()`).
+pub(crate) fn is_intel() -> bool {
+    INTEL_HOST.load(Ordering::Relaxed)
+}
+
+/// Any Intel GPU adapter (`VendorId == 0x8086`, native Windows or Wine/Proton).
+pub(crate) fn is_intel_vendor() -> bool {
+    INTEL_VENDOR.load(Ordering::Relaxed)
+}
+
+/// Intel Arc Alchemist (Xe-HPG / DG2, `DeviceId 0x56xx`), exempt from Arc B580 (Xe2) driver workarounds.
+pub(crate) fn is_intel_xe_hpg() -> bool {
+    INTEL_XE_HPG.load(Ordering::Relaxed)
+}
+
+fn intel_for(vendor: u32, wine: bool) -> (bool, bool) {
+    (vendor == INTEL && !wine, vendor == INTEL)
+}
+
+fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+    vendor == INTEL && (device_id & 0xff00) == 0x5600
+}
+
+fn driver_version_text(umd: u64) -> String {
+    format!("{}.{}.{}.{}", umd >> 48, (umd >> 32) & 0xffff, (umd >> 16) & 0xffff, umd & 0xffff)
+}
+
+#[cfg(test)]
+#[test]
+fn driver_version_text_is_four_parts_highest_first() {
+    assert_eq!(driver_version_text(32 << 48 | 101 << 16 | 9175), "32.0.101.9175");
+    assert_eq!(driver_version_text(32 << 48 | 21045 << 16 | 29003), "32.0.21045.29003");
+    assert_eq!(driver_version_text(0), "0.0.0.0");
+    assert_eq!(driver_version_text(u64::MAX), "65535.65535.65535.65535");
+}
+
+#[cfg(test)]
+#[test]
+fn intel_host_is_vendor_8086_and_windows_only_for_the_driver_flag() {
+    assert_eq!(intel_for(INTEL, false), (true, true));
+    assert_eq!(intel_for(INTEL, true), (false, true));
+    assert_eq!(intel_for(0x10de, false), (false, false));
+    assert_eq!(intel_for(0x1002, false), (false, false));
+    assert!(is_xe_hpg_device(INTEL, 0x56a2));
+    assert!(!is_xe_hpg_device(INTEL, 0xe20b));
+    assert!(!is_xe_hpg_device(0x10de, 0x56a2));
+}
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -1283,6 +1338,7 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    crate::descriptor::keptsweep::sweep();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -2573,29 +2629,8 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
     initialized(&HOST)
 }
 
-/// Whether the host's adapter is Intel's, by vendor alone (`VendorId == 0x8086`): Intel's
-/// Windows driver and Mesa ANV under vkd3d-proton alike. `false` until the host is made;
-/// asked once it is.
-pub(crate) fn is_intel_vendor() -> bool {
-    static INTEL: OnceLock<bool> = OnceLock::new();
-    match INTEL.get() {
-        Some(&intel) => intel,
-        None => host_if_initialized().is_some_and(|h| *INTEL.get_or_init(|| h.is_intel())),
-    }
-}
-
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
-}
-
-/// Set when the host device is made (before its first list): its adapter is Intel's and this
-/// is not Wine.
-static INTEL_WINDOWS_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// An Intel card under Windows (not Wine), from the moment the host device is made: where the
-/// fixes ported from upstream's Arc line (`release/arc-v1.3.1`) act.
-pub(crate) fn is_intel() -> bool {
-    INTEL_WINDOWS_HOST.load(Ordering::SeqCst)
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
@@ -3394,21 +3429,40 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let is_intel = adapter
+        let (vendor, device_id) = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x8086);
+            .map_or((0, 0), |d| (d.VendorId, d.DeviceId));
         // Before any list of this device is opened: `is_intel()` is read (and kept) by the list
         // and allocator code from the first one on.
-        INTEL_WINDOWS_HOST.store(is_intel && !on_wine(), Ordering::SeqCst);
-        if is_intel {
-            // The translator's workarounds for Intel's Windows compiler (IGC). Under Wine the card's
-            // shaders go through vkd3d-proton and Mesa instead, so they stay as before unless
-            // `LARP_INTEL_IGC=1` asks for them.
+        let (intel_win, intel_vendor) = intel_for(vendor, on_wine());
+        INTEL_HOST.store(intel_win, Ordering::SeqCst);
+        INTEL_VENDOR.store(intel_vendor, Ordering::SeqCst);
+        INTEL_XE_HPG.store(is_xe_hpg_device(vendor, device_id), Ordering::SeqCst);
+        if intel_vendor {
+            // (larp-on-arc) The translator's workarounds for Intel's Windows compiler (IGC). Under
+            // Wine the card's shaders go through vkd3d-proton and Mesa instead, so they stay as
+            // before unless `LARP_INTEL_IGC=1` asks for them.
             let igc = !on_wine()
                 || std::env::var("LARP_INTEL_IGC").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
             larp_shader::emit::set_host_intel(igc);
             tracing::info!(igc, wine = on_wine(), "host device: Intel compiler workarounds in the translation");
+        }
+        let driver = native
+            .then(|| adapter.as_ref().and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok()))
+            .flatten()
+            .map_or_else(|| "unknown".to_owned(), |umd| driver_version_text(umd as u64));
+        tracing::info!(
+            vendor = format_args!("{vendor:#06x}"),
+            device = format_args!("{device_id:#06x}"),
+            is_intel = is_intel(),
+            intel_vendor = is_intel_vendor(),
+            xe_hpg = is_intel_xe_hpg(),
+            wine = !native,
+            driver = %driver,
+            "host device: adapter vendor"
+        );
+        if intel_vendor {
             let bg_on = std::env::var("LARP_D3D12_BACKGROUND")
                 .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
             if !bg_on
@@ -3430,8 +3484,8 @@ fn create() -> windows::core::Result<Host> {
                 tracing::info!("host device: Intel Arc adapter detected (Xe-HPG guards enabled)");
             }
         }
-        let intel_ext = if is_intel {
-            crate::igdext::IntelExtContext::new(&device, 0x8086)
+        let intel_ext = if intel_vendor {
+            crate::igdext::IntelExtContext::new(&device, INTEL)
         } else {
             None
         };
@@ -3732,11 +3786,10 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
-    /// True while a mesh-shader PSO is currently bound on this command list.
-    /// Intel Windows D3D12 drivers hang (`0x887A0005`/`0x887A0006`) if a mesh
-    /// pipeline stays bound across copies, clears, compute dispatches, barriers,
-    /// or `Close()`; [`HostList::rest_mesh`] unbinds it via a trivial vertex PSO.
+    /// A mesh pipeline is currently bound on this host list (`crate::mesh_rest`).
     mesh_bound: std::sync::atomic::AtomicBool,
+    /// Number of times `crate::mesh_rest` replaced a mesh pipeline on this list.
+    mesh_rests: std::sync::atomic::AtomicU64,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3972,92 +4025,6 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 next: AtomicU32::new(0),
                 made: Mutex::default(),
             })
-        }
-    })
-    .as_ref()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MeshRestMode {
-    Off,
-    Bind,
-    Draw,
-}
-
-fn mesh_rest_mode() -> MeshRestMode {
-    static MODE: OnceLock<MeshRestMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_MESH_REST")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("0" | "off" | "false" | "none") => MeshRestMode::Off,
-            Some("draw") => MeshRestMode::Draw,
-            Some("1" | "on" | "true" | "bind") => MeshRestMode::Bind,
-            _ => {
-                if host().is_some_and(|h| h.is_intel()) {
-                    MeshRestMode::Bind
-                } else {
-                    MeshRestMode::Off
-                }
-            }
-        };
-        if mode != MeshRestMode::Off {
-            let label = if mode == MeshRestMode::Draw { "draw" } else { "bind" };
-            tracing::info!(
-                mode = label,
-                "mesh rest: unbinding mesh PSOs before non-mesh work and Close() (LARP_MESH_REST=bind|draw|off)"
-            );
-        }
-        mode
-    })
-}
-
-fn mesh_rest_pipeline() -> Option<&'static (ID3D12RootSignature, ID3D12PipelineState)> {
-    static REST: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
-    REST.get_or_init(|| {
-        let h = host()?;
-        let vs = compile(
-            "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }",
-            windows::core::s!("main"),
-            windows::core::s!("vs_5_0"),
-        )
-        .ok()?;
-        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1::default(),
-            },
-        };
-        // SAFETY: plain empty root signature and trivial vertex-only PSO.
-        unsafe {
-            let mut blob = None;
-            D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, None).ok()?;
-            let blob = blob?;
-            let bytes = std::slice::from_raw_parts(
-                blob.GetBufferPointer().cast::<u8>(),
-                blob.GetBufferSize(),
-            );
-            let root: ID3D12RootSignature = h.device.CreateRootSignature(0, bytes).ok()?;
-            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                VS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: vs.as_ptr().cast(),
-                    BytecodeLength: vs.len(),
-                },
-                SampleMask: u32::MAX,
-                RasterizerState: D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
-                    ..Default::default()
-                },
-                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                ..Default::default()
-            };
-            let pso: ID3D12PipelineState = h.device.CreateGraphicsPipelineState(&desc).ok()?;
-            Some((root, pso))
         }
     })
     .as_ref()
@@ -4560,9 +4527,18 @@ struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
     gpu: u64,
+    size: u64,
     /// In a GPU upload heap ([`SCRATCH_ON_CARD`]): the card may copy into it
     /// ([`fill_late`]); an upload heap's buffer may only be read.
     card: bool,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if self.card {
+            SCRATCH_ON_CARD_ALIVE.fetch_sub(self.size, Ordering::Relaxed);
+        }
+    }
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -4594,6 +4570,8 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST_SMALL_CARD: u64 = 32 << 20;
+const SCRATCH_CARD_MOST_SMALL_CARD: u64 = 64 << 20;
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -4622,15 +4600,21 @@ const SPARE_MOST: u64 = 128 << 20;
 ///
 /// Scratch chunks made in the card's memory, and their bytes.
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static SCRATCH_ON_CARD_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    let small = crate::cardmem::small_card();
+    let allow_card = !small
+        || (crate::cardmem::may_place(size)
+            && SCRATCH_ON_CARD_ALIVE.load(Ordering::Relaxed).saturating_add(size) <= SCRATCH_CARD_MOST_SMALL_CARD);
+    if allow_card && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
+        SCRATCH_ON_CARD_ALIVE.fetch_add(size, Ordering::Relaxed);
         return Some((buffer, data, true));
     }
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
@@ -4689,6 +4673,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         data: data as usize,
         gpu,
+        size,
         card,
     })
 }
@@ -4703,8 +4688,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let spare_most = if crate::cardmem::small_card() { SPARE_MOST_SMALL_CARD } else { SPARE_MOST };
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, spare_most) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -8332,6 +8318,7 @@ impl Host {
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -9078,7 +9065,10 @@ impl Host {
             }
         }
         for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
+        for handle in drained.remakes {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
     }
 
@@ -11844,32 +11834,36 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                        // A submission the card has not finished in 5 s is
-                        // named with what it holds, then waited for as
-                        // before: a title that waits on it gives up
-                        // (the title's watchdog after about 30 s)
-                        // and nothing said which lists were on the card.
-                        #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                        let _noted = crate::stall::doing(crate::stall::Doing::CardWait, this_submission);
+                        let on_slow = || {
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
+                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    }
                                 }
                             }
-                            wait_long(self.event, "a host submission");
-                            tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                        }
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                        };
+                        if cardwait::mode() != cardwait::Mode::Off {
+                            cardwait::wait(self.event, "a synchronous submission", on_slow);
+                        } else {
+                            #[cfg(feature = "diagnostics")]
+                            if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                                on_slow();
+                                wait_long(self.event, "a host submission");
+                                tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+                            }
+                            #[cfg(not(feature = "diagnostics"))]
+                            {
+                                let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                                WaitForSingleObject(self.event, INFINITE);
+                            }
                         }
                         stood(started);
                         working(true);
@@ -12372,7 +12366,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
-        self.rest_mesh();
+        self.leave_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12630,6 +12624,20 @@ impl HostList {
         }
     }
 
+    pub(crate) fn layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
     /// The host layout `copy` is in at this point of the list's recording:
     /// the layouts the lists submitted so far left it in
     /// ([`crate::resource::HostTexture::layouts`]) with this list's own
@@ -12781,6 +12789,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        self.leave_mesh();
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -12800,35 +12809,29 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
-    pub(crate) fn mark_mesh_bound(&self, bound: bool) {
-        self.mesh_bound.store(bound, Ordering::Relaxed);
+    /// A mesh pipeline was just bound on this list (`crate::mesh_rest`).
+    pub(crate) fn mesh_bound(&self) {
+        crate::mesh_rest::note_mesh_bind();
+        if crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off {
+            self.mesh_bound.store(true, Ordering::Relaxed);
+        }
     }
 
-    /// Unbinds an active mesh shader PSO on Intel Arc before non-mesh commands or `Close()`
-    /// (`LARP_MESH_REST=bind|draw|off`, default `bind` on Intel, `off` on other vendors).
-    pub(crate) fn rest_mesh(&self) {
+    /// If a mesh pipeline is bound, replaces it with the plain vertex rest
+    /// pipeline (`crate::mesh_rest`) before other commands are recorded.
+    pub(crate) fn leave_mesh(&self) {
         if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
             return;
         }
-        let mode = mesh_rest_mode();
-        if mode == MeshRestMode::Off {
-            return;
+        if crate::mesh_rest::record(&self.list) {
+            self.mesh_rests.fetch_add(1, Ordering::Relaxed);
         }
-        let Some((root, pso)) = mesh_rest_pipeline() else {
-            return;
-        };
-        // SAFETY: open direct command list; `root` and `pso` live in static `OnceLock`.
-        unsafe {
-            self.list.SetPipelineState(pso);
-            if mode == MeshRestMode::Draw {
-                self.list.SetGraphicsRootSignature(root);
-                self.list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                );
-                self.list.DrawInstanced(0, 0, 0, 0);
-            }
-        }
-        self.pass_state.store(true, Ordering::Relaxed);
+        crate::mesh_rest::fence(&self.list);
+    }
+
+    /// How many times `crate::mesh_rest` replaced a mesh pipeline on this list.
+    pub(crate) fn rests(&self) -> u64 {
+        self.mesh_rests.load(Ordering::Relaxed)
     }
 
     /// At submission: the list that runs just before this one with the
@@ -14622,6 +14625,13 @@ fn wait_long(event: HANDLE, what: &str) {
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    if cardwait::mode() != cardwait::Mode::Off {
+        cardwait::wait(event, what, || {
+            #[cfg(feature = "diagnostics")]
+            unfinished_flights();
+        });
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
@@ -14935,7 +14945,13 @@ const BUFFERS: u32 = 2;
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else if crate::xess::fg::live() || crate::xess::fg::wanted_for_swapchain() {
+        crate::xess::fg::buffers()
+    } else {
+        BUFFERS
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -15613,6 +15629,8 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::mesh_rest::line(line_frames);
+            crate::xess::fg::line(line_frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -17858,7 +17876,7 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             if xess_fg {
-                crate::xess::fg::before_present(copy);
+                crate::xess::fg::before_present(copy, crate::reflex::presenting());
             }
             crate::cardzones::layer_close(list);
             copy.close();
@@ -18702,7 +18720,11 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                // On <=8 GiB cards leave Pool::Copies at WDDM NORMAL so cold title buffers
+                // do not crowd out active RTs/DSVs and streamed textures.
+                if !(crate::cardmem::small_card() && pool == Pool::Copies) {
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                }
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -18755,7 +18777,9 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                        if !crate::cardmem::small_card() {
+                            crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
+                        }
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -18807,6 +18831,38 @@ impl Host {
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
+    }
+
+    /// A heap of `bytes` in the card's memory for buffers only, made zeroed,
+    /// counted in `pool` (`crate::hostmem`) until the host destroys it.
+    #[track_caller]
+    pub(crate) fn buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        crate::made::at("card heap", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: bytes.max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        match made.as_ref().ok().and(heap) {
+            Some(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            None => {
+                tracing::warn!(error = ?made.err(), bytes, "host buffers: no heap in the card's memory for buffers");
+                None
+            }
+        }
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
@@ -20045,6 +20101,7 @@ pub(crate) mod pix_test_support {
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             mesh_bound: std::sync::atomic::AtomicBool::new(false),
+            mesh_rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),

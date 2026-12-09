@@ -191,6 +191,17 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     tag(resource, pool, place_of(heap), bytes);
 }
 
+/// `resource`, made committed in `place` with known `bytes`, is counted
+/// into `pool` until the host destroys it.
+pub(crate) fn committed_sized(pool: Pool, place: Place, resource: &ID3D12Resource, bytes: u64) {
+    tag(resource, pool, place, bytes);
+}
+
+/// Live bytes tracked in `BYTES[pool][place]` (excluding D3D12MA custom pools).
+pub(crate) fn pool_bytes(pool: Pool, place: Place) -> u64 {
+    BYTES[pool as usize][place as usize].load(Ordering::Relaxed)
+}
+
 /// `heap`, made for `pool` and used whole by it, is counted into it until
 /// the host destroys it.
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
