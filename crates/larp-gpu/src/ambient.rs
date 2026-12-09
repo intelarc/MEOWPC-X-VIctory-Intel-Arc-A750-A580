@@ -10,6 +10,7 @@
 //! - `LARP_AMBIENT_RT=<least>,<most>` (optional hybrid band while RT is active)
 //! - `LARP_AMBIENT_SHADE=<strength>,<radius_m>` (default `1.0,0.6`)
 //! - `LARP_AMBIENT_HOLD=<share>` (0..0.9 slow room-mean retention)
+//! - `LARP_AMBIENT_FLOOR=<level>` (dark-scene moonlit ambient floor, preserves daytime)
 //! - `LARP_AMBIENT_ONCE=1` (single-bounce damping to avoid feedback overexposure)
 //! - `LARP_AMBIENT_AIR=<multiple>` & `LARP_AMBIENT_AIR_ROOM=1` (inscattering haze cap)
 //! - `LARP_AMBIENT_ALPHA=<multiple>` (default `1`; transparent/particle volume cap)
@@ -270,8 +271,27 @@ fn aside() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_AMBIENT_ASIDE"))
 }
 
+fn parse_floor(set: &str) -> f32 {
+    set.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 2.0))
+}
+
+fn floor_level() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let level = parse_floor(&std::env::var("LARP_AMBIENT_FLOOR").unwrap_or_default());
+        if level > 0.0 {
+            tracing::info!(level, "ambient stand-in dark-scene floor active (LARP_AMBIENT_FLOOR)");
+        }
+        level
+    })
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -283,6 +303,7 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    float floor_level;
 };
 Texture2D<float> depth : register(t0);
 #define SHARES (2 * CELLS + 1)
@@ -401,6 +422,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 #else
     float cap = air * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
 #endif
+    if (floor_level > 0.0) cap = max(cap, air * floor_level);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -555,6 +577,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+    if (floor_level > 0.0) {
+        // Moonlit night baseline modulated by SSAO (`open`): leaves bright scenes untouched.
+        found = max(found, float3(0.76, 0.86, 1.0) * (floor_level * open));
+    }
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
@@ -582,9 +608,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-const WORDS: usize = 14;
+const WORDS: usize = 15;
 const MOST: usize = 9;
 const LEAST: usize = 13;
+const FLOOR: usize = 14;
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
@@ -896,6 +923,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    words[FLOOR] = if crate::rt::active() { 0.0f32 } else { floor_level() }.to_bits();
     let l = &list.list;
     crate::cardzones::own(list, "layer: ambient stand-in");
     uav_barrier(list, false);
@@ -977,6 +1005,10 @@ mod tests {
         assert_eq!(bounds_of(parse_band("0.7,1.5"), true), (0.7, 1.5));
         assert_eq!(bounds_of(parse_band("0.7,1.5"), false), (1.0, 4.0));
         assert_eq!(alpha_from("0.75"), 0.75);
+        assert_eq!(parse_floor(""), 0.0);
+        assert_eq!(parse_floor("-1"), 0.0);
+        assert_eq!(parse_floor("0.045"), 0.045);
+        assert_eq!(parse_floor("9.0"), 2.0);
         assert!(chroma_scrub_for(Some(std::ffi::OsStr::new("1"))));
         assert!(!chroma_scrub_for(Some(std::ffi::OsStr::new("0"))));
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
@@ -1001,7 +1033,7 @@ mod tests {
             .map(|d| d.rsplit(' ').next().unwrap_or(d))
             .collect();
         assert_eq!(names.len(), WORDS, "{names:?}");
-        assert_eq!((names[MOST], names[LEAST]), ("most", "least"), "{names:?}");
+        assert_eq!((names[MOST], names[LEAST], names[FLOOR]), ("most", "least", "floor_level"), "{names:?}");
     }
 
     #[test]

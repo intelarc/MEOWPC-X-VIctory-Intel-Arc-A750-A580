@@ -69,6 +69,7 @@ if /i "%~1"=="--no-hold" (
 if /i "%~1"=="--no-rt" (
     set "LARP_RT=0"
     if not defined LARP_AMBIENT set "LARP_AMBIENT=0.8"
+    if not defined LARP_AMBIENT_FLOOR set "LARP_AMBIENT_FLOOR=0.045"
     if not defined LARP_AMBIENT_AIR set "LARP_AMBIENT_AIR=1.5"
     if not defined LARP_AMBIENT_AIR_ROOM set "LARP_AMBIENT_AIR_ROOM=1"
     if not defined LARP_AMBIENT_ONCE set "LARP_AMBIENT_ONCE=1"
@@ -159,6 +160,7 @@ if "%LARP_SKIP_MENU_HOLD%"=="1" if not defined LARP_PRELOAD_THREADS set "LARP_PR
 if not defined LARP_PATCH_CLZERO         set "LARP_PATCH_CLZERO=1"
 if not defined LARP_PATCH_WAITS          set "LARP_PATCH_WAITS=1"
 if not defined LARP_PIPELINE_WAIT_MS     set "LARP_PIPELINE_WAIT_MS=16"
+if not defined LARP_MIP_BIAS             set "LARP_MIP_BIAS=auto-soft"
 if not defined LARP_GPU_PROF             set "LARP_GPU_PROF=0"
 :: Optional overrides:
 ::   set LARP_RT=0                  (disable DXR 1.1 RT for A/B)
