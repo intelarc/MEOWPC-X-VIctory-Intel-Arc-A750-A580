@@ -44,12 +44,16 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.pDevice = device;
     desc.pAdapter = adapter;
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
-    desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
+    // MSAA textures always go committed so non-MSAA texture heaps use 64 KiB alignment instead
+    // of D3D12's 4 MiB MSAA alignment (which otherwise rounds 2 MiB 4K-pool blocks up to 4 MiB
+    // and oversized 6 MiB textures up to 8 MiB in Intel Arc VRAM).
+    desc.Flags = D3D12MA_RECOMMENDED_ALLOCATOR_FLAGS;
     Heaps made = {};
     made.block = block;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
+        pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         // Smaller 2 MiB blocks for the 4 KiB small-texture pool on small VRAM cards so empty heaps
@@ -106,13 +110,18 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
-    if (info->SizeInBytes > heaps->block) {
-        D3D12MA::ALLOCATION_DESC own = {};
-        own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-        own.ExtraHeapFlags = holds(target);
-        own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-        hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+    if (info->SizeInBytes > heaps->block || desc->SampleDesc.Count > 1) {
+        // Direct CreateCommittedResource avoids D3D12MA::AllocateMemory(COMMITTED) creating a
+        // 4 MiB MSAA-aligned ID3D12Heap (which pads e.g. 6 MiB 2048^2 BC7 textures to 8 MiB).
+        // Caller accounts these via hostmem::committed_sized when (*how & 3) == 2.
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hr = device->CreateCommittedResource(&hp, D3D12MA_RECOMMENDED_HEAP_FLAGS, desc, state, nullptr, IID_PPV_ARGS(texture));
+        if (FAILED(hr) && D3D12MA_RECOMMENDED_HEAP_FLAGS != D3D12_HEAP_FLAG_NONE) {
+            hr = device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, desc, state, nullptr, IID_PPV_ARGS(texture));
+        }
         *how = 2;
+        return hr;
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];

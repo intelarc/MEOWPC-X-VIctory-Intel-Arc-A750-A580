@@ -101,6 +101,111 @@ mod block_tests {
             assert_eq!(block_for(Some(bad), Some(6 << 30)), BLOCK, "{bad:?}");
         }
     }
+
+    #[test]
+    #[ignore = "requires native Windows D3D12 hardware adapter (verifies 64 KiB heap alignment on Intel Arc)"]
+    fn d3d12ma_pools_avoid_4mb_msaa_heap_rounding_on_non_msaa_textures() {
+        use super::{larp_d3d12ma_bytes, larp_d3d12ma_create, larp_d3d12ma_texture};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Device, ID3D12Resource,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter, IDXGIAdapter3, IDXGIFactory4,
+        };
+        use windows::core::Interface;
+
+        let qvram = |adp: &IDXGIAdapter3| -> u64 {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            unsafe { adp.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).unwrap() };
+            info.CurrentUsage
+        };
+
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).unwrap();
+            let dev = dev.unwrap();
+            let fac: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adp: IDXGIAdapter3 = fac.EnumAdapterByLuid(dev.GetAdapterLuid()).unwrap();
+            let adp0: IDXGIAdapter = adp.cast().unwrap();
+
+            let b0 = qvram(&adp);
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(dev.as_raw(), adp0.as_raw(), 4 << 20, &mut heaps).ok().unwrap();
+            let mut ts: Vec<ID3D12Resource> = Vec::new();
+            let mut own_bytes = 0u64;
+            for &(w, h, mips, n) in &[(1024u64, 1024u32, 11u16, 100usize), (2048, 2048, 12, 30), (64, 64, 1, 1000)] {
+                let td = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Alignment: 0,
+                    Width: w,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: mips,
+                    Format: DXGI_FORMAT(98), // BC7_UNORM
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                };
+                for _ in 0..n {
+                    let mut t = std::ptr::null_mut();
+                    let (mut by, mut hw, mut sv) = (0u64, 0u32, 0u64);
+                    larp_d3d12ma_texture(
+                        heaps,
+                        dev.as_raw(),
+                        &td,
+                        D3D12_RESOURCE_STATE_COPY_DEST.0,
+                        1,
+                        &mut t,
+                        &mut by,
+                        &mut hw,
+                        &mut sv,
+                    )
+                    .ok()
+                    .unwrap();
+                    if hw & 3 == 2 {
+                        own_bytes += by;
+                    }
+                    ts.push(ID3D12Resource::from_raw(t));
+                }
+            }
+            let (mut all, mut taken) = (0u64, 0u64);
+            larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+            let tracked = all + own_bytes;
+            let dx = qvram(&adp).saturating_sub(b0);
+            let uncounted_mib = (dx as i64 - tracked as i64) as f64 / 1048576.0;
+            eprintln!(
+                "[TEXHEAP FIX] {} texs | d3d12ma_all={:.2} MiB + committed={:.2} MiB = {:.2} MiB | dxgi=+{:.2} MiB | UNCOUNTED={:+.2} MiB",
+                ts.len(),
+                all as f64 / 1048576.0,
+                own_bytes as f64 / 1048576.0,
+                tracked as f64 / 1048576.0,
+                dx as f64 / 1048576.0,
+                uncounted_mib
+            );
+            assert!(
+                uncounted_mib.abs() <= 2.0,
+                "expected <=2 MiB uncounted VRAM overhead, got {uncounted_mib:+.2} MiB"
+            );
+            drop(ts);
+            let (mut all2, mut taken2) = (0u64, 0u64);
+            larp_d3d12ma_bytes(heaps, &mut all2, &mut taken2);
+            let dx2 = qvram(&adp).saturating_sub(b0);
+            eprintln!(
+                "[TEXHEAP FIX after drop] d3d12ma_all={:.2} MiB | dxgi=+{:.2} MiB (extra={:+.2} MiB)",
+                all2 as f64 / 1048576.0,
+                dx2 as f64 / 1048576.0,
+                (dx2 as i64 - all2 as i64) as f64 / 1048576.0
+            );
+            assert!(
+                ((dx2 as i64 - all2 as i64).abs() as f64) <= 2.0 * 1048576.0,
+                "expected 2 MiB 4K spare block not rounded up to 4 MiB"
+            );
+        }
+    }
 }
 
 static BLOCK_USED: OnceLock<u64> = OnceLock::new();
@@ -208,7 +313,11 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let res = unsafe { ID3D12Resource::from_raw(texture) };
+    if how & 3 == 2 {
+        crate::hostmem::committed_sized(crate::hostmem::Pool::Streamed, crate::hostmem::Place::Card, &res, bytes);
+    }
+    Some(res)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -236,5 +345,6 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    let own = crate::hostmem::pool_bytes(crate::hostmem::Pool::Streamed, crate::hostmem::Place::Card);
+    Some([count, pooled, all.saturating_add(own)])
 }
