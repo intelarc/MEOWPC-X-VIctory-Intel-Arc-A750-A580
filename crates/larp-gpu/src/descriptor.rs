@@ -331,6 +331,16 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
+        // On an Intel card under Windows the host descriptor heap is let go
+        // only once the submissions running now have finished
+        // (`crate::host::retire`; MaxiMaster3557's cnf-larp-arc-b580
+        // `1474ba18`, one of the changes a B580 no longer hung with, #2246).
+        // On every other host it goes with this heap's fields, as before.
+        if crate::host::is_intel()
+            && let Some(Some(host)) = self.host.take()
+        {
+            crate::host::retire(host);
+        }
     }
 }
 

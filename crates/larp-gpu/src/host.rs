@@ -2557,6 +2557,12 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
 
+/// An Intel card under Windows (not Wine), once the host device is up: where the fixes ported
+/// from upstream's Arc line (`release/arc-v1.3.1`) act.
+pub(crate) fn is_intel() -> bool {
+    !on_wine() && host().is_some_and(Host::is_intel)
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {

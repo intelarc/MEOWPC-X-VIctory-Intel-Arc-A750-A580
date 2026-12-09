@@ -27,7 +27,6 @@
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
 #include "view_heap_layout.hlsli"
-#include "rq_budget.hlsli"
 
 struct BindlessCBV_1_1_1
 {
@@ -651,7 +650,11 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
             q.Abort();
         }
     }
+#ifndef LARP_COMMITTED_GUARD
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* LARP_COMMITTED_GUARD */
+    [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* LARP_COMMITTED_GUARD */
     {
         h.hit = true;
         h.t = q.CommittedRayT();

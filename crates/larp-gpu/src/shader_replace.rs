@@ -166,8 +166,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
-    /// (larp-on-arc) `battlemage/`: the program with its ray queries' candidates bounded
-    /// (`rq_budget.hlsli`), which the Arc B-series runs in place of this one.
+    /// (larp-on-arc) `battlemage/`: the program as upstream's Arc line builds it for the B580
+    /// (32-lane waves, committed-hit reads behind a branch), which the Arc B-series runs in place
+    /// of this one.
     bmg: Option<Box<File>>,
 }
 
@@ -595,14 +596,15 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
     }
 }
 
-/// (larp-on-arc) Whether the B-series copies (`battlemage/`) are used: on an Arc B-series once
-/// the host device is up (before it, nothing is known and the plain copy is used), unless
-/// `LARP_BATTLEMAGE_RQ_BUDGET=0`.
+/// (larp-on-arc) Whether the B-series copies (`battlemage/`: upstream's Arc-line form, 32-lane
+/// waves with committed-hit reads behind a branch) are used: on an Arc B-series once the host
+/// device is up (before it, nothing is known and the plain copy is used), unless
+/// `LARP_BATTLEMAGE_RT_COPIES=0`.
 fn battlemage_copies() -> bool {
     crate::host::initialized(crate::host::host_cell()).is_some()
         && crate::host::intel_family() == Some(crate::host::IntelFamily::Battlemage)
         && !matches!(
-            std::env::var("LARP_BATTLEMAGE_RQ_BUDGET").ok().as_deref().map(str::trim),
+            std::env::var("LARP_BATTLEMAGE_RT_COPIES").ok().as_deref().map(str::trim),
             Some("0" | "off" | "false" | "no")
         )
 }

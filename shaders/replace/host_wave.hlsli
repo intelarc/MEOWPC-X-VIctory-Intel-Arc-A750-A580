@@ -39,8 +39,6 @@
 #ifndef LARP_HOST_WAVE_HLSLI
 #define LARP_HOST_WAVE_HLSLI
 
-#include "rq_budget.hlsli"
-
 #ifndef LARP_HOST_WAVE
 #define LARP_HOST_WAVE 16
 #endif

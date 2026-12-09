@@ -154,12 +154,12 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    define: Option<&str>,
+    defines: &[&str],
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
-    if let Some(define) = define {
+    for define in defines {
         command.arg(format!("-D{define}"));
     }
     if let Some(size) = heap_size {
@@ -234,7 +234,11 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
+    // (larp-on-arc) Upstream's Arc-line sources (`release/arc-v1.3.1`) of the replacements whose
+    // committed-hit reads it guards: the B-series copies of those are built from them.
+    let arc_sources = shaders.join("replace-arc");
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str, &'static [&'static str])> =
+        Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -278,30 +282,44 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        // (larp-on-arc) A program that traces gets a battlemage/ copy whose ray queries stop at a
-        // budget of candidates (rq_budget.hlsli); the B-series loads it in place of the plain one.
-        let budgeted = traces(&source);
-        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&'static str>)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
+        // (larp-on-arc) A program that traces gets a battlemage/ copy built as upstream's Arc line
+        // builds it for the B580: 32-lane waves and its committed-hit reads behind a branch
+        // (LARP_COMMITTED_GUARD), from upstream's source where it has one (`replace-arc`).
+        let bmg = traces(&source);
+        let arc_source = arc_sources.join(format!("{name}.hlsl"));
+        let (bmg_from, bmg_defines): (PathBuf, &'static [&'static str]) = if arc_source.is_file() {
+            (arc_source, BMG_ARC_DEFINES)
+        } else {
+            (path.clone(), BMG_DEFINES)
+        };
+        let no_defines: &'static [&'static str] = &[];
+        let variants: Vec<(PathBuf, PathBuf, Option<u32>, &str, &'static [&'static str])> = [
+            (path.clone(), out.clone(), uses_layout.then_some(1_000_000), "-O3", no_defines),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
-        .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
+        .chain(uses_layout.then(|| (path.clone(), out.join("heap-2097152"), Some(2_097_152), "-O3", no_defines)))
+        .chain(needs_nvidia_od.then(|| {
+            (path.clone(), out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", no_defines)
         }))
-        .chain(budgeted.then(|| (out.join("battlemage"), uses_layout.then_some(1_000_000), "-O3", Some(RQ_BUDGET))))
-        .chain((budgeted && uses_layout).then(|| {
-            (out.join("battlemage").join("heap-2097152"), Some(2_097_152), "-O3", Some(RQ_BUDGET))
+        .chain((needs_nvidia_od && uses_layout).then(|| {
+            (path.clone(), out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", no_defines)
+        }))
+        .chain(bmg.then(|| {
+            (bmg_from.clone(), out.join("battlemage"), uses_layout.then_some(1_000_000), "-O3", bmg_defines)
+        }))
+        .chain((bmg && uses_layout).then(|| {
+            (bmg_from.clone(), out.join("battlemage").join("heap-2097152"), Some(2_097_152), "-O3", bmg_defines)
         }))
         .collect();
-        for (dir, heap_size, opt_flag, define) in variants {
+        for (src, dir, heap_size, opt_flag, defines) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+            let src_made = modified(&src);
+            if modified(&to).is_some_and(|made| Some(made) >= src_made && Some(made) >= from && Some(made) >= include)
+            {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
+            jobs.push((src, to, profile, heap_size, opt_flag, defines));
         }
     }
     if !jobs.is_empty() {
@@ -316,10 +334,11 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
+                        let Some(&(ref from, ref to, profile, heap_size, opt_flag, defines)) = jobs.get(index)
+                        else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, defines) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -343,9 +362,14 @@ fn replacements() {
 /// its first query (Arc B580, A750). `host_wave.hlsli`'s `LARP_HOST_WAVE`.
 const RAY_QUERY_LANES: u32 = 16;
 
-/// (larp-on-arc) The candidates a thread's ray queries may visit in the battlemage/ copies
-/// (`rq_budget.hlsli`): the B580 runs the plain ones' candidate loops past Windows' 2 s timeout.
-const RQ_BUDGET: &str = "LARP_RQ_BUDGET=512u";
+/// (larp-on-arc) The B-series copies (battlemage/): what upstream's Arc line runs on a B580 under
+/// Windows. Its committed-hit reads behind a branch (where the other form hung the device, upstream
+/// #2246), in 32-lane waves: the 16-lane form of `host_wave.hlsli` hung the B580 too (ver6, ver7).
+const BMG_DEFINES: &[&str] = &["LARP_HOST_WAVE=32", "LARP_COMMITTED_GUARD"];
+/// The same for a source of upstream's (`replace-arc`), which declares 32 lanes itself.
+const BMG_ARC_DEFINES: &[&str] = &["LARP_COMMITTED_GUARD"];
+/// The lanes the battlemage/ copies are compiled to.
+const BMG_LANES: u32 = 32;
 
 /// Whether `source` (a replacement) traces: a ray query of its own, or the shared trace.
 fn traces(source: &str) -> bool {
@@ -419,12 +443,11 @@ fn compiled_ray_query_waves(files: &[PathBuf], out: &Path) -> Vec<String> {
         for dir in &dirs {
             let dxil = dir.join(format!("{name}.dxil"));
             let Ok(bytes) = std::fs::read(&dxil) else { continue };
-            match psv_max_lanes(&bytes) {
-                Some(RAY_QUERY_LANES) => {}
-                lanes => failed.push(format!(
-                    "{}: it traces, and its host wave is {lanes:?} lanes, not {RAY_QUERY_LANES}",
-                    dxil.display()
-                )),
+            // The B-series copies run 32 wide (`BMG_DEFINES`); every other folder 16.
+            let want = if dir.starts_with(out.join("battlemage")) { BMG_LANES } else { RAY_QUERY_LANES };
+            let lanes = psv_max_lanes(&bytes);
+            if lanes != Some(want) {
+                failed.push(format!("{}: it traces, and its host wave is {lanes:?} lanes, not {want}", dxil.display()));
             }
         }
     }
