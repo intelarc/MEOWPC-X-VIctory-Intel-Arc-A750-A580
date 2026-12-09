@@ -2727,6 +2727,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            ambient: None,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

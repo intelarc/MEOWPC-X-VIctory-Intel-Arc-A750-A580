@@ -220,6 +220,11 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether host ray tracing is active (false when disabled via `LARP_RT=0`, unhooked, or <Tier 1.1).
+pub(crate) fn active() -> bool {
+    ready().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     if std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
         tracing::info!("host ray tracing: disabled via LARP_RT=0");

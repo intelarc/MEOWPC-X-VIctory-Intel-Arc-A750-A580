@@ -68,6 +68,14 @@ if /i "%~1"=="--no-hold" (
 )
 if /i "%~1"=="--no-rt" (
     set "LARP_RT=0"
+    if not defined LARP_AMBIENT set "LARP_AMBIENT=0.8"
+    if not defined LARP_AMBIENT_AIR set "LARP_AMBIENT_AIR=1.5"
+    if not defined LARP_AMBIENT_AIR_ROOM set "LARP_AMBIENT_AIR_ROOM=1"
+    if not defined LARP_AMBIENT_ONCE set "LARP_AMBIENT_ONCE=1"
+    if not defined LARP_AMBIENT_HOLD set "LARP_AMBIENT_HOLD=0.35"
+    if not defined LARP_AMBIENT_CHROMA_SCRUB set "LARP_AMBIENT_CHROMA_SCRUB=1"
+    if not defined LARP_AMBIENT_SPECULAR set "LARP_AMBIENT_SPECULAR=0.8,0.15"
+    if not defined LARP_AMBIENT_SPECULAR_FILL set "LARP_AMBIENT_SPECULAR_FILL=1"
     shift
     goto :parse_args
 )
@@ -183,7 +191,7 @@ echo   Exe:     %LARP_EXE%
 echo   Game:    %GAME_EXE%
 echo   Replace: %LARP_SHADER_REPLACE%
 echo   Cache:   %LARP_CACHE_DIR%
-echo   MipsCap: %LARP_KEPT_MIPS_MB% MiB ^| RT=%LARP_RT% (unset=ON) ^| SkipHold=%LARP_SKIP_MENU_HOLD%
+echo   MipsCap: %LARP_KEPT_MIPS_MB% MiB ^| RT=%LARP_RT% (unset=ON) ^| Ambient=%LARP_AMBIENT% ^| SkipHold=%LARP_SKIP_MENU_HOLD%
 echo   Keys:    F10=Settings  F9=Overlay  F7=1st-Person  Alt+Enter=Fullscreen
 echo ============================================================================
 echo.

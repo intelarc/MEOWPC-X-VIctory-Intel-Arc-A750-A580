@@ -479,8 +479,26 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2N (2026-12-09) — Screen-Space Ambient Lighting Stand-In (`ambient.rs`) for `--no-rt` (`Cache: NONE`)
+
+- **Motivation (`080126.log` + `073000.log`):**
+  - Live non-`--profile` run `080126.log` (after Phases 2L+2M) reached **`16.0 FPS`** (~32 FPS with XeSS-FG 2x) in the first third of gameplay, but over a 12-minute session `DXGI Dedicated` grew to **`7,985 -> 8,971 / 7,308 MiB` (`122.8%`)** (`no_pool` `2.23 -> 3.53 GiB` + `336–443 MiB` RT pool + `512 MiB` positions pool), dragging FPS down `16.0 -> 13.8 -> 12.8` with `600 ms` WDDM eviction spikes.
+  - Meanwhile, RT passes in `073000.log` cost `1.2–1.9 ms` for BVH builds + `3–5 ms` across `RayQuery` tracers + `7.6–13.6 ms` in top-32 RT shading/resolve passes alone (`10× CS_RaytracingResolve_*` 350 KB `WaveSize=32` shaders + `CS_Primary_Shade` + `CS_IrradianceCache_IntegrateIrradianceSH` + `CS_ScreenProbes_TemporalResolve`), ~`12–20 ms/frame` total plus `~1.2–2.0 GiB` VRAM.
+- **Changes (`Cache: NONE`, 0 PSO invalidations, merge-safe):**
+  - Added isolated [`crates/larp-gpu/src/ambient.rs`](../crates/larp-gpu/src/ambient.rs) ported from `Darner`'s screen-space indirect-light stand-in and adapted to `larp-gpu`'s D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier` global UAV sync) and `Pool::Bind` UAV buffers:
+    - Samples `CS_CacheScreenSpaceRadiance` into `64×36` cells, gathers directional 1st-order SH at `160×90` points, and upsamples with depth-bilateral filtering + SSAO crease shading into `CS_ScreenProbes_TemporalResolve` (`LARP_AMBIENT=0.8`, `LARP_AMBIENT_HOLD=0.35`, `LARP_AMBIENT_ONCE=1`, `LARP_AMBIENT_CHROMA_SCRUB=1`).
+    - Caps volumetric haze in `CS_AccumulateLocalLightInscatteringVolume` (`LARP_AMBIENT_AIR=1.5`, `LARP_AMBIENT_AIR_ROOM=1`) and transparent volume in `CS_SpatialFilterAlpha` (`LARP_AMBIENT_ALPHA=1`).
+    - Replaces missed sky-cube reflections after `CS_RayMiss_*` (`LARP_AMBIENT_SPECULAR=0.8,0.15`, `LARP_AMBIENT_SPECULAR_FILL=1`) while preserving SSR hits and skipping opaque `CS_RayMiss` when specular stand-in is off (`LARP_RAYMISS_KEEP`).
+  - Added minimal hooks in [`crates/larp-gpu/src/lib.rs`](../crates/larp-gpu/src/lib.rs), [`crates/larp-gpu/src/rt.rs`](../crates/larp-gpu/src/rt.rs) (`rt::active()`), [`crates/larp-gpu/src/pipeline.rs`](../crates/larp-gpu/src/pipeline.rs) (`Shader::ambient`), [`crates/larp-gpu/src/pipeline/make.rs`](../crates/larp-gpu/src/pipeline/make.rs), and [`crates/larp-gpu/src/draw.rs`](../crates/larp-gpu/src/draw.rs) (resolving descriptors directly from `larp-gpu`'s `Built` table lists with dynamic-slot fallback and `barriers::bracket` for fallback table-0 depth).
+  - Updated `--no-rt` in [`launch_larp_arc_a580.cmd`](../launch_larp_arc_a580.cmd) to enable the full `LARP_AMBIENT*` preset alongside `LARP_RT=0` (normal RT ON launch remains completely unchanged).
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1`: **`408 passed; 0 failed`** (including 4 new `ambient::tests` compiling all 9 HLSL compute passes via FXC `cs_5_1`).
+  - `cargo build --release --locked -p larp`: clean, 0 warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `0` graphics blobs invalidated**, `unwritten_blobs=0`, `8.6 s`, `exit=0`.
+
+---
+
 ## Upcoming Backlog
 
-1. Live non-`--profile` frame-time check after Phase 2L + 2M (`19` newly unpinned / replaced compute pipelines).
-2. Optional `shaders/replace/` evaluation for `55679a0547649d0b` (`1.18 ms`, 6 barr), `89d08e561897d4e5` (`0.79 ms`, 6 barr), and `0a5d4f9047b3dce4` (`0.77–1.68 ms`, 24 barr, `CS_IrradianceCache_IntegrateIrradianceSH`) if still top-ranked in a fresh `--profile` capture.
-3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
+1. Live A/B test of `launch_larp_arc_a580.cmd --no-rt` (FPS, frame-time stability, DXGI VRAM headroom, interior/exterior lighting & reflections).
+2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
