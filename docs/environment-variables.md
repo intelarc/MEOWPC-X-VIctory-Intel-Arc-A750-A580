@@ -166,3 +166,4 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_PACK_COPIES` | `0`, `1` | `1` on AMD `<10 GB`, `0` elsewhere | Packs `<=192 KiB` host buffer copies into shared 256 KiB heaps (`copyheaps.rs`) instead of committed buffers. |
 | `LARP_OWNED_SLAB` | `0`/`off` to disable | on | Disables shared owned-copy slab packing (`ownedslab.rs`) for A/B testing. |
 | `LARP_COMPILER_GUARD` | `0` to disable | on | Catches first-page AVs inside driver shader compilation on pipeline workers (`#208`), replaces the worker, and records the pipeline key in `warm-bad.txt` (`LARP_WARM_BAD=0` ignores the list). |
+| `LARP_COMMITTED_GUARD` | `0`, `1` | `1` on native Windows Intel, `0` elsewhere | Loads `shader-replace/intel/` builds with `[branch] if (hit)` guards around inline ray-query `Committed*()` getters on the 22 RT compute replacement shaders (#2246). |

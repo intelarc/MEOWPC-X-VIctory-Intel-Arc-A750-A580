@@ -1067,6 +1067,7 @@ void comp_main()
                             if (_2315)
                             {
                                 uint _2343 = _2284.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                 float _2345 = _2284.CommittedRayT();
                                 bool _2346 = _2284.CommittedTriangleFrontFace();
                                 float2 _2347 = _2284.CommittedTriangleBarycentrics();
@@ -1075,6 +1076,27 @@ void comp_main()
                                 uint _2352 = _2284.CommittedInstanceIndex();
                                 uint _2353 = _2284.CommittedGeometryIndex();
                                 uint _2355 = _2284.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                float _2345 = 0.0f;
+                                bool _2346 = false;
+                                float2 _2347 = float2(0.0f, 0.0f);
+                                float2 _2349 = float2(0.0f, 0.0f);
+                                uint _2351 = 0u;
+                                uint _2352 = 0u;
+                                uint _2353 = 0u;
+                                uint _2355 = 0u;
+                                [branch] if (_2343 == 1u)
+                                {
+                                    _2345 = _2284.CommittedRayT();
+                                    _2346 = _2284.CommittedTriangleFrontFace();
+                                    _2347 = _2284.CommittedTriangleBarycentrics();
+                                    _2349 = _2284.CommittedTriangleBarycentrics();
+                                    _2351 = _2284.CommittedInstanceContributionToHitGroupIndex();
+                                    _2352 = _2284.CommittedInstanceIndex();
+                                    _2353 = _2284.CommittedGeometryIndex();
+                                    _2355 = _2284.CommittedPrimitiveIndex();
+                                }
+#endif /* LARP_COMMITTED_GUARD */
                                 _2356 = _2343 == 1u;
                                 _2357 = _2345;
                                 _2358 = _2346;
@@ -2088,6 +2110,7 @@ void comp_main()
                                 if (_1876)
                                 {
                                     uint _1894 = _1845.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                     float _1896 = _1845.CommittedRayT();
                                     bool _1897 = _1845.CommittedTriangleFrontFace();
                                     float2 _1898 = _1845.CommittedTriangleBarycentrics();
@@ -2096,6 +2119,27 @@ void comp_main()
                                     uint _1903 = _1845.CommittedInstanceIndex();
                                     uint _1904 = _1845.CommittedGeometryIndex();
                                     uint _1906 = _1845.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                    float _1896 = 0.0f;
+                                    bool _1897 = false;
+                                    float2 _1898 = float2(0.0f, 0.0f);
+                                    float2 _1900 = float2(0.0f, 0.0f);
+                                    uint _1902 = 0u;
+                                    uint _1903 = 0u;
+                                    uint _1904 = 0u;
+                                    uint _1906 = 0u;
+                                    [branch] if (_1894 == 1u)
+                                    {
+                                        _1896 = _1845.CommittedRayT();
+                                        _1897 = _1845.CommittedTriangleFrontFace();
+                                        _1898 = _1845.CommittedTriangleBarycentrics();
+                                        _1900 = _1845.CommittedTriangleBarycentrics();
+                                        _1902 = _1845.CommittedInstanceContributionToHitGroupIndex();
+                                        _1903 = _1845.CommittedInstanceIndex();
+                                        _1904 = _1845.CommittedGeometryIndex();
+                                        _1906 = _1845.CommittedPrimitiveIndex();
+                                    }
+#endif /* LARP_COMMITTED_GUARD */
                                     _1907 = _1894 == 1u;
                                     _1908 = _1896;
                                     _1909 = _1897;
@@ -3154,6 +3198,7 @@ void comp_main()
                                 if (_1089)
                                 {
                                     uint _1118 = _1058.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                     float _1120 = _1058.CommittedRayT();
                                     bool _1121 = _1058.CommittedTriangleFrontFace();
                                     float2 _1122 = _1058.CommittedTriangleBarycentrics();
@@ -3162,6 +3207,27 @@ void comp_main()
                                     uint _1127 = _1058.CommittedInstanceIndex();
                                     uint _1128 = _1058.CommittedGeometryIndex();
                                     uint _1130 = _1058.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                    float _1120 = 0.0f;
+                                    bool _1121 = false;
+                                    float2 _1122 = float2(0.0f, 0.0f);
+                                    float2 _1124 = float2(0.0f, 0.0f);
+                                    uint _1126 = 0u;
+                                    uint _1127 = 0u;
+                                    uint _1128 = 0u;
+                                    uint _1130 = 0u;
+                                    [branch] if (_1118 == 1u)
+                                    {
+                                        _1120 = _1058.CommittedRayT();
+                                        _1121 = _1058.CommittedTriangleFrontFace();
+                                        _1122 = _1058.CommittedTriangleBarycentrics();
+                                        _1124 = _1058.CommittedTriangleBarycentrics();
+                                        _1126 = _1058.CommittedInstanceContributionToHitGroupIndex();
+                                        _1127 = _1058.CommittedInstanceIndex();
+                                        _1128 = _1058.CommittedGeometryIndex();
+                                        _1130 = _1058.CommittedPrimitiveIndex();
+                                    }
+#endif /* LARP_COMMITTED_GUARD */
                                     _1131 = _1118 == 1u;
                                     _1132 = _1120;
                                     _1133 = _1121;
@@ -3465,6 +3531,7 @@ void comp_main()
                                             if (_1217)
                                             {
                                                 uint _1236 = _1198.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                                 float _1238 = _1198.CommittedRayT();
                                                 bool _1239 = _1198.CommittedTriangleFrontFace();
                                                 float2 _1240 = _1198.CommittedTriangleBarycentrics();
@@ -3473,6 +3540,27 @@ void comp_main()
                                                 uint _1245 = _1198.CommittedInstanceIndex();
                                                 uint _1246 = _1198.CommittedGeometryIndex();
                                                 uint _1248 = _1198.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                                float _1238 = 0.0f;
+                                                bool _1239 = false;
+                                                float2 _1240 = float2(0.0f, 0.0f);
+                                                float2 _1242 = float2(0.0f, 0.0f);
+                                                uint _1244 = 0u;
+                                                uint _1245 = 0u;
+                                                uint _1246 = 0u;
+                                                uint _1248 = 0u;
+                                                [branch] if (_1236 == 1u)
+                                                {
+                                                    _1238 = _1198.CommittedRayT();
+                                                    _1239 = _1198.CommittedTriangleFrontFace();
+                                                    _1240 = _1198.CommittedTriangleBarycentrics();
+                                                    _1242 = _1198.CommittedTriangleBarycentrics();
+                                                    _1244 = _1198.CommittedInstanceContributionToHitGroupIndex();
+                                                    _1245 = _1198.CommittedInstanceIndex();
+                                                    _1246 = _1198.CommittedGeometryIndex();
+                                                    _1248 = _1198.CommittedPrimitiveIndex();
+                                                }
+#endif /* LARP_COMMITTED_GUARD */
                                                 _1249 = _1236 == 1u;
                                                 _1250 = _1238;
                                                 _1251 = _1239;
@@ -4682,6 +4770,7 @@ void comp_main()
                                     if (_2943)
                                     {
                                         uint _2959 = _2912.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                         float _2961 = _2912.CommittedRayT();
                                         bool _2962 = _2912.CommittedTriangleFrontFace();
                                         float2 _2963 = _2912.CommittedTriangleBarycentrics();
@@ -4690,6 +4779,27 @@ void comp_main()
                                         uint _2968 = _2912.CommittedInstanceIndex();
                                         uint _2969 = _2912.CommittedGeometryIndex();
                                         uint _2971 = _2912.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                        float _2961 = 0.0f;
+                                        bool _2962 = false;
+                                        float2 _2963 = float2(0.0f, 0.0f);
+                                        float2 _2965 = float2(0.0f, 0.0f);
+                                        uint _2967 = 0u;
+                                        uint _2968 = 0u;
+                                        uint _2969 = 0u;
+                                        uint _2971 = 0u;
+                                        [branch] if (_2959 == 1u)
+                                        {
+                                            _2961 = _2912.CommittedRayT();
+                                            _2962 = _2912.CommittedTriangleFrontFace();
+                                            _2963 = _2912.CommittedTriangleBarycentrics();
+                                            _2965 = _2912.CommittedTriangleBarycentrics();
+                                            _2967 = _2912.CommittedInstanceContributionToHitGroupIndex();
+                                            _2968 = _2912.CommittedInstanceIndex();
+                                            _2969 = _2912.CommittedGeometryIndex();
+                                            _2971 = _2912.CommittedPrimitiveIndex();
+                                        }
+#endif /* LARP_COMMITTED_GUARD */
                                         _2972 = _2959 == 1u;
                                         _2973 = _2961;
                                         _2974 = _2962;
@@ -5609,6 +5719,7 @@ void comp_main()
                                         if (_3462)
                                         {
                                             uint _3489 = _3431.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                             float _3491 = _3431.CommittedRayT();
                                             bool _3492 = _3431.CommittedTriangleFrontFace();
                                             float2 _3493 = _3431.CommittedTriangleBarycentrics();
@@ -5617,6 +5728,27 @@ void comp_main()
                                             uint _3498 = _3431.CommittedInstanceIndex();
                                             uint _3499 = _3431.CommittedGeometryIndex();
                                             uint _3501 = _3431.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                            float _3491 = 0.0f;
+                                            bool _3492 = false;
+                                            float2 _3493 = float2(0.0f, 0.0f);
+                                            float2 _3495 = float2(0.0f, 0.0f);
+                                            uint _3497 = 0u;
+                                            uint _3498 = 0u;
+                                            uint _3499 = 0u;
+                                            uint _3501 = 0u;
+                                            [branch] if (_3489 == 1u)
+                                            {
+                                                _3491 = _3431.CommittedRayT();
+                                                _3492 = _3431.CommittedTriangleFrontFace();
+                                                _3493 = _3431.CommittedTriangleBarycentrics();
+                                                _3495 = _3431.CommittedTriangleBarycentrics();
+                                                _3497 = _3431.CommittedInstanceContributionToHitGroupIndex();
+                                                _3498 = _3431.CommittedInstanceIndex();
+                                                _3499 = _3431.CommittedGeometryIndex();
+                                                _3501 = _3431.CommittedPrimitiveIndex();
+                                            }
+#endif /* LARP_COMMITTED_GUARD */
                                             _3502 = _3489 == 1u;
                                             _3503 = _3491;
                                             _3504 = _3492;
@@ -5901,6 +6033,7 @@ void comp_main()
                                                     if (_3588)
                                                     {
                                                         uint _3605 = _3569.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                                         float _3607 = _3569.CommittedRayT();
                                                         bool _3608 = _3569.CommittedTriangleFrontFace();
                                                         float2 _3609 = _3569.CommittedTriangleBarycentrics();
@@ -5909,6 +6042,27 @@ void comp_main()
                                                         uint _3614 = _3569.CommittedInstanceIndex();
                                                         uint _3615 = _3569.CommittedGeometryIndex();
                                                         uint _3617 = _3569.CommittedPrimitiveIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                                        float _3607 = 0.0f;
+                                                        bool _3608 = false;
+                                                        float2 _3609 = float2(0.0f, 0.0f);
+                                                        float2 _3611 = float2(0.0f, 0.0f);
+                                                        uint _3613 = 0u;
+                                                        uint _3614 = 0u;
+                                                        uint _3615 = 0u;
+                                                        uint _3617 = 0u;
+                                                        [branch] if (_3605 == 1u)
+                                                        {
+                                                            _3607 = _3569.CommittedRayT();
+                                                            _3608 = _3569.CommittedTriangleFrontFace();
+                                                            _3609 = _3569.CommittedTriangleBarycentrics();
+                                                            _3611 = _3569.CommittedTriangleBarycentrics();
+                                                            _3613 = _3569.CommittedInstanceContributionToHitGroupIndex();
+                                                            _3614 = _3569.CommittedInstanceIndex();
+                                                            _3615 = _3569.CommittedGeometryIndex();
+                                                            _3617 = _3569.CommittedPrimitiveIndex();
+                                                        }
+#endif /* LARP_COMMITTED_GUARD */
                                                         _3618 = _3605 == 1u;
                                                         _3619 = _3607;
                                                         _3620 = _3608;
@@ -7467,7 +7621,15 @@ void comp_main()
                             if (_5736)
                             {
                                 uint _5747 = _5707.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                 float _5749 = _5707.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                float _5749 = 0.0f;
+                                [branch] if (_5747 == 1u)
+                                {
+                                    _5749 = _5707.CommittedRayT();
+                                }
+#endif /* LARP_COMMITTED_GUARD */
                                 _5750 = _5747 == 1u;
                                 _5751 = _5749;
                             }

@@ -771,7 +771,14 @@ void comp_main()
                                         }
                                     }
                                     rq2_hit = rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                     rq2_t = rq2.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                    [branch] if (rq2_hit)
+                                    {
+                                        rq2_t = rq2.CommittedRayT();
+                                    }
+#endif /* LARP_COMMITTED_GUARD */
                                 }
                                 _7816 = rq2_hit ? asuint(rq2_t) : _4637;
                                 _7817 = rq2_hit ? 1u : 0u;

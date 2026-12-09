@@ -513,7 +513,14 @@ void comp_main()
                             {
                             }
                             rq1_hit = rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                             rq1_t = rq1.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                            [branch] if (rq1_hit)
+                            {
+                                rq1_t = rq1.CommittedRayT();
+                            }
+#endif /* LARP_COMMITTED_GUARD */
                         }
                         _3898 = rq1_hit ? 1u : 0u;
                         _3899 = 0u;
@@ -1001,7 +1008,14 @@ void comp_main()
                                             }
                                         }
                                         rq3_hit = rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                         rq3_t = rq3.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                        [branch] if (rq3_hit)
+                                        {
+                                            rq3_t = rq3.CommittedRayT();
+                                        }
+#endif /* LARP_COMMITTED_GUARD */
                                     }
                                     _10666 = rq3_hit ? asuint(rq3_t) : _7493;
                                     _10667 = rq3_hit ? 1u : 0u;

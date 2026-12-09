@@ -625,7 +625,30 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2U (2026-12-09) — 14 `Wave=NONE` VODKA Graphics Shaders & `b69ac24` Intel `LARP_COMMITTED_GUARD` RT Branch Guards (`Cache: PARTIAL`)
+
+- **Motivation:** Phase 2S live telemetry (`103414.log`, `15.7–22.9 FPS`) showed heavy scenes (`6.5k+ draws/frame`) were raster/mesh-bound, while upstream `release/arc-v1.3.1` (`b69ac24`) proved Intel Windows D3D12 drivers require `[branch] if (hit)` around inline ray-query `Committed*()` getters to avoid `0x887A0006` device hangs in RT dispatches.
+- **Changes (`Cache: PARTIAL` — `0` changes to `crates/larp-shader/`, `0` full-cache invalidations):**
+  - **14 standalone `Wave=NONE` graphics shader replacements ported from `skuza-oss/vodka` ([`shaders/replace/`](../shaders/replace/)):** Adapted all 14 shaders + 3 shared headers (`foliage_mesh_common.hlsli`, `ped_mesh_common.hlsli`, `prop_foliage_gbuffer.hlsli`) to `#include "view_heap_layout.hlsli"` (`TITLE_LIMIT`, `HEAP_VIEW_SLOT`, `NULL_SLOT`) for both 1M and 2M descriptor heaps with zero `[WaveSize(32)]` pinning:
+    - World PBR pair: `b7a81f5b96f4ca93.mesh.hlsl` (`9,412 B`), `43e24028d4a1faef.pixel.hlsl` (`13,144 B`)
+    - Terrain: `43fc2af1f70920f1.pixel.hlsl` (`7,856 B`)
+    - Foliage & ground cover: `a6a6702e5c2a8ba9.mesh.hlsl` (`24,500 B`), `adc5c689b0552cc2.mesh.hlsl` (`32,732 B`), `89a622617919c92a.mesh.hlsl` (`37,456 B`), `64ea0f3428db6a24.pixel.hlsl` (`11,980 B`), `6539386abadf88c7.pixel.hlsl` (`11,984 B`)
+    - Peds & hair: `5bd95fdec765c0d6.mesh.hlsl` (`17,216 B`), `f841ad74ec6e7367.mesh.hlsl` (`16,952 B`), `2d0cace65bc05bb2.pixel.hlsl` (`3,576 B`, **Intel Arc A580 fix:** stripped unused `SV_Barycentrics` input semantic from `PSIn`, eliminating `0x80070057` `CreatePipelineState` refusals on Xe-HPG without hardware barycentrics)
+    - Post-process & DoF: `7c649c422f6208e4.pixel.hlsl` (`16,944 B`, replaces legacy 67 KB file), `456f02b52910aabc.pixel.hlsl` (`6,804 B`), `e732a8b4bea4c0dd.vertex.hlsl` (`3,068 B`)
+  - **Intel `LARP_COMMITTED_GUARD` RT compute branch guards ([`apps/larp/build.rs`](../apps/larp/build.rs), [`crates/larp-gpu/src/shader_replace.rs`](../crates/larp-gpu/src/shader_replace.rs), [`shaders/replace/`](../shaders/replace/)):**
+    - Ported `b69ac24` `#ifdef LARP_COMMITTED_GUARD` `[branch] if (hit)` guards into all 17 RT `.compute.hlsl` replacements + `trace_shadow_rays.hlsli` (22 total guarded compute shaders), preserving our local `GroupMemoryBarrier()` guards in `559d9f0184e15fe3.compute.hlsl`.
+    - Updated `apps/larp/build.rs` to compile the 22 guarded shaders into `target/shader-replace/intel/` and `intel/heap-2097152/` with `-DLARP_COMMITTED_GUARD` (keeping non-Intel base builds byte-identical) and updated `shader_replace.rs` (`File::intel`, `folder_identity`, `committed_guard()` defaulting to `host::is_intel()` / `LARP_HOST_INTEL=1`, overridable via `LARP_COMMITTED_GUARD=0|1`) with unit test `committed_guard_defaults_to_intel_and_honors_override`.
+- **Verification:**
+  - `dxc.exe -dumpbin` across all 14 VODKA graphics `.dxil` (1M + 2M): confirmed **`Wave=NONE`** on 14/14; verified all **22/22** `intel/` + `intel/heap-2097152/` `.dxil` builds differ from base.
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1 -q`: **`463 passed; 0 failed`**.
+  - `cargo build --release --locked -p larp`: clean, `0` warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`usable=116, refused=0`**, **`compiled 22, cached 2,657, unwritten_blobs 0` (`23 s`, `exit=0`)** — exact 22 `intel/` guarded RT compute blobs warmed with zero unrelated cache invalidation.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-fast`: all **14/14** VODKA graphics shaders live-replaced and compiled on Arc A580 (`driver=32.0.101.9175`, `compiled 33`, `0` refusals on any replaced shader, `unwritten_blobs=0`, `exit=0`).
+
+---
+
 ## Upcoming Backlog
 
-1. Phase 2U (`Cache: PARTIAL`): Port 14 standalone `Wave=NONE` VODKA graphics shaders (`mesh`/`pixel`/`vertex` + 3 `.hlsli`) and `b69ac24` HLSL `LARP_COMMITTED_GUARD` ray-query branch guards.
-2. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
+1. Live gameplay test of Phases 2T + 2U on `launch_larp_arc_a580_lite_rt.cmd` and `launch_larp_arc_a580_no_rt.cmd` (measure FPS uplift from the 14 `Wave=NONE` graphics shaders + NVMe DirectStorage load speedup + verify hair rendering with `2d0cace65bc05bb2` and zero exposure/RT hangs).
+2. Optional `--prebuild` incremental warm (warms any remaining late-world PSO variants of the 14 graphics shaders; existing ~80k untouched blobs stay cached).
+3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
