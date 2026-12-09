@@ -188,6 +188,11 @@ pub fn run(
     if let Ok(v) = std::env::var("LARP_HOST_INTEL") {
         larp_shader::emit::set_host_intel(matches!(v.trim(), "1" | "true" | "on"));
     }
+    let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    });
+    larp_shader::emit::set_host_nvidia(nvidia);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
