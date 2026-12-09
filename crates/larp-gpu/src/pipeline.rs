@@ -188,6 +188,18 @@ impl Shader {
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
+                        // (larp-on-arc) Ray queries in waves wider than an Intel card's ray-tracing
+                        // units take: left out, the replacement's or the translation's alike.
+                        if let Ok(t) = &done {
+                            let traces = t.host.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                                || crate::shader_replace::heap_structures(&self.hash);
+                            if let Some(why) =
+                                crate::shader_replace::intel_wide_ray_queries(self.stage, traces, &t.host.dxil)
+                            {
+                                tracing::error!(hash = %self.hash, stage = self.stage, replaced = t.replaced, "pipeline: left out: {why}");
+                                done = Err(why);
+                            }
+                        }
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }

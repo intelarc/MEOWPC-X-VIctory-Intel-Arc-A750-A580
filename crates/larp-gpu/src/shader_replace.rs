@@ -796,6 +796,52 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     Ok(((hash, stage), file))
 }
 
+/// The wave lanes a DXIL container declares, as `PSV0`'s runtime info has them
+/// (minimum and maximum expected wave lane count, bytes 16..24 of the info):
+/// both the `[WaveSize]` of a compute program that declares one, `(0, 0)` for
+/// one that declares none. `None` for a container without that info.
+pub(crate) fn wave_lanes(dxil: &[u8]) -> Option<(u32, u32)> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    let word = |at: usize| psv.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let info = word(0)? as usize;
+    if info < 24 {
+        return None;
+    }
+    Some((word(4 + 16)?, word(4 + 20)?))
+}
+
+/// The most lanes a host wave of a program with ray queries may have on an Intel card:
+/// Intel's ray-tracing units take SIMD8 and SIMD16, and a program compiled 32 wide does not
+/// come back from its first query (B580 under Windows and under Mesa ANV, A750 under
+/// Windows: device removed). `host_wave.hlsli` declares 16 for the replacements that trace.
+pub(crate) const INTEL_RAY_QUERY_LANES: u32 = 16;
+
+/// (larp-on-arc) Why a program that traces (`traces`) must not run on this host: on an
+/// Intel card, a compute program whose DXIL declares host waves wider than
+/// [`INTEL_RAY_QUERY_LANES`]. `None` everywhere else, and with
+/// `LARP_INTEL_RT_WIDE=1`, which lets such a program run (to test a driver).
+pub(crate) fn intel_wide_ray_queries(stage: &str, traces: bool, dxil: &[u8]) -> Option<String> {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    if !traces || stage != "compute" {
+        return None;
+    }
+    if *ALLOWED.get_or_init(|| std::env::var("LARP_INTEL_RT_WIDE").is_ok_and(|v| v.trim() == "1")) {
+        return None;
+    }
+    if !crate::host::host_if_initialized().is_some_and(crate::host::Host::is_intel) {
+        return None;
+    }
+    let (_, max) = wave_lanes(dxil)?;
+    (max > INTEL_RAY_QUERY_LANES).then(|| {
+        format!(
+            "it has ray queries and declares host waves of {max} lanes, which hang an Intel card's ray-tracing \
+             units (at most {INTEL_RAY_QUERY_LANES}; the replacements' host_wave.hlsli declares 16; \
+             LARP_INTEL_RT_WIDE=1 runs it anyway)"
+        )
+    })
+}
+
 /// The resources a container binds by register (`PSV0`: the runtime
 /// info's size and the info, the resource count, the record size, the
 /// records, each starting type, space, lower and upper register, from
@@ -1125,6 +1171,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
+        wave_lanes = ?wave_lanes(&file.bytes),
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"

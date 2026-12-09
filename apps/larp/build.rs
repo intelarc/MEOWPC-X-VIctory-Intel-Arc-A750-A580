@@ -266,6 +266,10 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if let Some(why) = ray_query_wave(&source) {
+            failed.push(format!("{}: {why}", path.display()));
+            continue;
+        }
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
@@ -315,5 +319,97 @@ fn replacements() {
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
+    // (larp-on-arc) What the replacements that trace were compiled to: host waves of 16 lanes,
+    // in every variant folder.
+    if failed.is_empty() {
+        failed.extend(compiled_ray_query_waves(&files, &out));
+    }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// The host wave the replacements that trace declare on this branch: Intel's ray-tracing units
+/// take SIMD8 and SIMD16, and a program with ray queries compiled 32 wide removes the device at
+/// its first query (Arc B580, A750). `host_wave.hlsli`'s `LARP_HOST_WAVE`.
+const RAY_QUERY_LANES: u32 = 16;
+
+/// Whether `source` (a replacement) traces: a ray query of its own, or the shared trace.
+fn traces(source: &str) -> bool {
+    source.contains("RayQuery<") || source.contains("TraceRayInline") || source.contains("trace_shadow_rays.hlsli")
+}
+
+/// Why a replacement that traces would not run in host waves of [`RAY_QUERY_LANES`]: it does not
+/// include `host_wave.hlsli`, or a `[WaveSize]` of its code names a width of its own.
+fn ray_query_wave(source: &str) -> Option<String> {
+    if !traces(source) {
+        return None;
+    }
+    let code = || source.lines().map(str::trim_start).filter(|l| !l.starts_with("//"));
+    if !code().any(|l| l.starts_with("#include") && l.contains("\"host_wave.hlsli\"")) {
+        return Some("it traces, and does not include host_wave.hlsli (tools/intel/wave16.py converts it)".into());
+    }
+    let mut sized = false;
+    for l in code() {
+        if let Some(at) = l.find("[WaveSize(") {
+            let arg = l[at + 10..].split(')').next().unwrap_or("").trim();
+            if arg != "LARP_HOST_WAVE" {
+                return Some(format!("it traces, and declares [WaveSize({arg})]: it must be [WaveSize(LARP_HOST_WAVE)]"));
+            }
+            sized = true;
+        }
+    }
+    (!sized).then(|| "it traces, and declares no [WaveSize(LARP_HOST_WAVE)]".into())
+}
+
+/// The lanes a DXIL container's `PSV0` declares (maximum expected wave lane count).
+fn psv_max_lanes(dxil: &[u8]) -> Option<u32> {
+    let word = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let parts = word(dxil, 28)? as usize;
+    (0..parts).find_map(|i| {
+        let off = word(dxil, 32 + 4 * i)? as usize;
+        (dxil.get(off..off + 4)? == b"PSV0").then_some(())?;
+        let psv = dxil.get(off + 8..)?;
+        (word(psv, 0)? >= 24).then_some(())?;
+        word(psv, 4 + 20)
+    })
+}
+
+/// The compiled replacements that trace whose `PSV0` does not declare [`RAY_QUERY_LANES`], in
+/// `out` and each variant folder under it; and `host_wave.hlsli` not defaulting to it.
+fn compiled_ray_query_waves(files: &[PathBuf], out: &Path) -> Vec<String> {
+    let mut failed = Vec::new();
+    let mut dirs = vec![out.to_path_buf()];
+    let mut i = 0;
+    while i < dirs.len() {
+        if let Ok(entries) = std::fs::read_dir(&dirs[i]) {
+            dirs.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+        i += 1;
+    }
+    for path in files {
+        if path.file_name().and_then(|n| n.to_str()) == Some("host_wave.hlsli") {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if !text.contains(&format!("#define LARP_HOST_WAVE {RAY_QUERY_LANES}\n")) {
+                failed.push(format!("{}: LARP_HOST_WAVE must default to {RAY_QUERY_LANES}", path.display()));
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("hlsl")
+            || !std::fs::read_to_string(path).is_ok_and(|s| traces(&s))
+        {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        for dir in &dirs {
+            let dxil = dir.join(format!("{name}.dxil"));
+            let Ok(bytes) = std::fs::read(&dxil) else { continue };
+            match psv_max_lanes(&bytes) {
+                Some(RAY_QUERY_LANES) => {}
+                lanes => failed.push(format!(
+                    "{}: it traces, and its host wave is {lanes:?} lanes, not {RAY_QUERY_LANES}",
+                    dxil.display()
+                )),
+            }
+        }
+    }
+    failed
 }

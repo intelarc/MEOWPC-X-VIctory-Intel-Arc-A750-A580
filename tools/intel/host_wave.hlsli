@@ -40,7 +40,7 @@
 #define LARP_HOST_WAVE_HLSLI
 
 #ifndef LARP_HOST_WAVE
-#define LARP_HOST_WAVE 32
+#define LARP_HOST_WAVE 16
 #endif
 
 #if LARP_HOST_WAVE == 32
