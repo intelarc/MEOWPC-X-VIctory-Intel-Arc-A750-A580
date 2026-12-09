@@ -1615,8 +1615,8 @@ fn table_constants(
 #[cfg(feature = "diagnostics")]
 fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
     crate::pipeline::host_pipeline(pipeline as This)
-        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
-        .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)).map(|s| s.shader.hash.to_string()))
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 /// Draws recorded on the host GPU since the last frame line.
@@ -2579,7 +2579,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+        let out = matches!(self.quad_class(&p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
         if out {
@@ -2594,12 +2594,12 @@ impl State {
     /// sample mask leaves out pixels of the quad, with their bits for its
     /// pixel stage; `p` itself otherwise, and while the variant is being made
     /// or when it cannot be (drawn whole, as without the mask).
-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
+    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if self.quad_mask.is_some() {
             self.quad_used();
         }
-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
             return p;
         };
         #[cfg(feature = "diagnostics")]
@@ -3130,7 +3130,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
+        if !self.bind(list, &p, false) {
             return false;
         }
         if !self.input_buffers(list, p.slots, indexed) {
@@ -4318,11 +4318,11 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if self.sky_miss_left_out(p) {
+        if self.sky_miss_left_out(&p) {
             once!("reflections' miss program skipped for opaque surfaces (LARP_RT=0; LARP_RAYMISS_KEEP=1 runs it)");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !self.bind(list, &p, true) {
             {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 crate::profiler::add(crate::profiler::Metric::DroppedDraws, 1);
@@ -4330,7 +4330,7 @@ impl State {
             return;
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -4345,7 +4345,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        match group_base(&p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -4372,7 +4372,7 @@ impl State {
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
-            && self.ambient(list, p, role)
+            && self.ambient(list, &p, role)
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
@@ -4391,7 +4391,7 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
         let (targets, depth): (&[usize], _) =
             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
+        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
     }
 
     /// The views the tables of `p`'s stages name, as the title's records
@@ -6554,7 +6554,7 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        crate::hudless::before_target_draw(list, target as This, &p, triangle);
     }
 
     pub(crate) fn draw(
@@ -6978,7 +6978,7 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
-        if kind == DISPATCH && self.sky_miss_left_out(p) {
+        if kind == DISPATCH && self.sky_miss_left_out(&p) {
             once!("reflections' miss program skipped for opaque surfaces (LARP_RT=0; LARP_RAYMISS_KEEP=1 runs it)");
             return false;
         }
@@ -7040,7 +7040,7 @@ impl State {
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+            group_base(&p)
         } else {
             None
         };
@@ -7079,7 +7079,7 @@ impl State {
                 return false;
             };
             #[cfg(feature = "diagnostics")]
-            note_based(exempt, parts.is_some().then_some(p));
+            note_based(exempt, parts.is_some().then_some(&*p));
             // Diagnostics: whether a record executed as made by its count's
             // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
@@ -7101,7 +7101,7 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => self.bind(list, &p, true),
             _ => false,
         };
         if !ran {
@@ -7177,7 +7177,7 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             if let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on(role)
-                && self.ambient(list, p, role)
+                && self.ambient(list, &p, role)
             {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;

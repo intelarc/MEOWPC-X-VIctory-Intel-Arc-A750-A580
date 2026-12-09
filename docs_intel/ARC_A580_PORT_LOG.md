@@ -686,8 +686,27 @@ Ported 4 Intel Arc features from `Darner-XeSS-B580-rel14b-src` onto our synced `
 
 ---
 
+## Phase 2X (2026-12-09) — Cold Graphics PSO LRU Eviction (`no_pool` VRAM Reclaim) & `LARP_KEPT_SWEEP=1` Default (`Cache: NONE`)
+
+- **Root cause diagnosed in live runs `230416.log` (720p) & `232235.log` (`1664×936`):**
+  - At `1664×936`, `DXGI Dedicated` reached `7,794–7,870 / 7,140 MiB` (`109–111%` budget), causing `15×` ~600 ms WDDM paging spikes (`busy=100%`, `0` pipeline compiles).
+  - Timeline correlation showed `no_pool` (unpooled Dedicated VRAM outside `larp-gpu` pools) grew linearly with live `ID3D12PipelineState` count (`pipes=`): `696 MiB` at `19` pipes → `1,777 MiB` at `1,542` pipes (`+0.71 MiB/PSO` on world load) → `2,689–2,696 MiB` at `2,608–3,154` pipes (`+0.85 MiB/PSO` while driving). Intel `igd12umd64.dll` holds `~0.70–0.80 MiB` of Dedicated VRAM per resident graphics PSO.
+- **Changes (`Cache: NONE`, zero new env vars, zero shader/blob key changes):**
+  1. **Cold graphics PSO LRU eviction ([`crates/larp-gpu/src/pipeline/make.rs`](../crates/larp-gpu/src/pipeline/make.rs), [`pipeline.rs`](../crates/larp-gpu/src/pipeline.rs), [`draw.rs`](../crates/larp-gpu/src/draw.rs), [`host.rs`](../crates/larp-gpu/src/host.rs)):**
+     - Replaced `Pending::made: OnceLock<Option<HostPipeline>>` with `RwLock<Made>` (`Pending | Ready(Arc<HostPipeline>) | Failed`) and tracked `last_used` frame, confirmed `blob_name`, and deduplicated `RESIDENT_GRAPHICS` map (`HashMap<usize, Weak<Pending>>`) registered both on `Pending::make()` (covering world-load / pre-warmed PSOs) and `ready()`.
+     - Wired `pipeline::sweep_cold_graphics()` into the 1-second `host::sweep()` loop, enabled automatically when `host::is_intel() && cardmem::small_card() && !keep_graphics_pipelines()`.
+     - Evicts at most `64` cold non-compute, non-lasting, non-cull graphics PSOs/sec above target cap (`900` live PSOs; idle window `600` frames normal, `240` frames when `live >= 1350` or `cardmem` is over target), strictly requiring `blobs::on_disk(name)` (guaranteeing ~0.3 ms cached blob reload, never IGC recompile) and `Arc::strong_count == 1`, deferring D3D12 release via `host::retire()`.
+  2. **Enabled `LARP_KEPT_SWEEP=1` by default in [`launch_larp_arc_a580.cmd`](../launch_larp_arc_a580.cmd)** so stale view-heap slots holding freed buffers are reclaimed alongside cold graphics PSOs.
+- **Verification:**
+  - `cargo test --locked -p larp-gpu --lib -- --test-threads=1 -q`: **`469 passed; 0 failed`** (+1 new unit test: `eviction_idle_frames_scales_with_pressure_and_respects_cap`).
+  - `cargo check --locked -p larp-gpu --features diagnostics`: clean, `0` warnings.
+  - `cargo build --release --locked -p larp`: clean, `0` warnings.
+  - `cmd /c launch_larp_arc_a580.cmd --prebuild-compute`: **`compiled 0`, `cached 2,679`, `unwritten_blobs 0`, `8.8 s`, `exit=0`** (`Cache: NONE` verified on live Arc A580).
+
+---
+
 ## Upcoming Backlog
 
-1. Live gameplay test of Phase 2W (verify `LARP_RT_SANITIZE=1` active in `--lite-rt`, weather transitions, `WM_CLOSE` clean exit, and optional A/B of `LARP_KEPT_SWEEP=1` during long driving sessions).
+1. Live gameplay test of Phase 2X (at `1664×936` and `1280×720`): verify `pipelines: evicted cold graphics PSOs` + `LARP_KEPT_SWEEP=1` keep `no_pool` and `DXGI Dedicated` below the `7,140 MiB` WDDM paging cliff without reload hitches.
 2. If any heavy-mesh GPU delta remains, isolate with `LARP_COMMITTED_GUARD=0` and `--profile` (`LARP_CARD_TIMES=1`) on the 6 VODKA `128`-thread `.mesh.hlsl` replacements.
 3. Clean up minor `XeLL: Sleep() called for frame X expected Y` frame-ID monotonicity log noise in `reflex.rs` / `xess/fg.rs`.
