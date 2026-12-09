@@ -10,8 +10,9 @@ or the include of trace_shadow_rays.hlsli):
   - main hands the thread's SV_GroupIndex to LARP_WAVE_ENTER;
   - the group-shared counter that numbers a group's host waves goes through LARP_WAVE_BASE;
   - a host wave's ballot or sum left in group-shared memory goes through LARP_STORE_OR / LARP_STORE_ADD.
-host_wave.hlsli is written beside them with LARP_HOST_WAVE's default as --wave says (32: the build is
-what it was; 16: for Intel Xe2). A file already converted is left alone. --check changes nothing and
+host_wave.hlsli is written beside them with LARP_HOST_WAVE's default as --wave says (16, the default
+on this branch: Intel's ray-tracing units take SIMD8/16, and 32 removes the device; 32: the build is what
+it was upstream, which apps/larp/build.rs refuses on larp-on-arc). A file already converted is left alone. --check changes nothing and
 says what would be done. Nothing outside shaders/replace is touched.
 """
 import re
@@ -130,7 +131,7 @@ def convert(name: str, text: str):
 
 def main():
     argv = sys.argv[1:]
-    wave = "32"
+    wave = "16"
     if "--wave" in argv:
         at = argv.index("--wave")
         if at + 1 >= len(argv):
@@ -164,7 +165,7 @@ def main():
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(new.replace("\n", "\r\n") if crlf else new)
     header = HEADER.read_text(encoding="utf-8")
-    header = header.replace("#define LARP_HOST_WAVE 32\n#endif", f"#define LARP_HOST_WAVE {wave}\n#endif", 1)
+    header = re.sub(r"#define LARP_HOST_WAVE \d+\n#endif", f"#define LARP_HOST_WAVE {wave}\n#endif", header, count=1)
     if not check:
         with open(replace / "host_wave.hlsli", "w", encoding="utf-8", newline="") as f:
             f.write(header)

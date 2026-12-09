@@ -932,7 +932,7 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
-    pub(crate) fn float_k(&self, v: V) -> Option<f32> {
+    pub(crate) fn opt_float_k(&self, v: V) -> Option<f32> {
         let (v, cast) = match v {
             V::Inst(i) => match self.insts[i as usize].op {
                 Op::Cast(Cast::Bitcast, x) => (x, true),
@@ -956,7 +956,7 @@ impl Module {
     }
 
     fn bounded_inner(&self, v: V, depth: u32, seen_phis: &[u32]) -> Option<f32> {
-        if let Some(k) = self.float_k(v) {
+        if let Some(k) = self.opt_float_k(v) {
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
@@ -975,11 +975,11 @@ impl Module {
             }
             Op::Cast(Cast::Bitcast, x) => self.bounded_i32_bits_inner(*x, depth, seen_phis),
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
-            Op::Bin(Bin::Sub, a, b) if self.float_k(*a) == Some(0.0) => of_ne(*b),
+            Op::Bin(Bin::Sub, a, b) if self.opt_float_k(*a) == Some(0.0) => of_ne(*b),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
             Op::Bin(Bin::SDiv, a, b) => {
                 let ba = of(*a)?;
-                if let Some(k) = self.float_k(*b).filter(|k| k.is_normal()) {
+                if let Some(k) = self.opt_float_k(*b).filter(|k| k.is_normal()) {
                     return held(ba - k.abs().log2().floor());
                 }
                 if let Some(lb) = self.pos_normal_lower_bound(*b, depth) {
@@ -1052,7 +1052,7 @@ impl Module {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
-                            let (inner, k) = if self.float_k(*b).is_some() {
+                            let (inner, k) = if self.opt_float_k(*b).is_some() {
                                 (*a, *b)
                             } else {
                                 (*b, *a)
@@ -1077,7 +1077,7 @@ impl Module {
                             }
                             let low = inner_args[1..]
                                 .iter()
-                                .find(|x| self.float_k(**x).is_some())?;
+                                .find(|x| self.opt_float_k(**x).is_some())?;
                             Some(kb.max(of_ne(*low)?))
                         }
                     },
@@ -1103,7 +1103,7 @@ impl Module {
     }
 
     fn non_neg_not_nan(&self, v: V, depth: u32) -> bool {
-        if let Some(k) = self.float_k(v) {
+        if let Some(k) = self.opt_float_k(v) {
             return !k.is_nan() && k >= 0.0;
         }
         if self.non_neg_bounded(v, depth).is_some()
@@ -1120,14 +1120,14 @@ impl Module {
             }
             Op::Call(f, args) if args.len() == 3 && self.funcs[*f as usize].name == "dx.op.binary.f32" => {
                 self.int_k(args[0]).map(|k| k.1) == Some(35)
-                    && args[1..].iter().any(|&a| self.float_k(a).is_some_and(|k| !k.is_nan() && k >= 0.0))
+                    && args[1..].iter().any(|&a| self.opt_float_k(a).is_some_and(|k| !k.is_nan() && k >= 0.0))
             }
             _ => false,
         }
     }
 
     fn pos_normal_lower_bound(&self, v: V, depth: u32) -> Option<f32> {
-        if let Some(k) = self.float_k(v) {
+        if let Some(k) = self.opt_float_k(v) {
             return (k.is_normal() && k > 0.0).then_some(k);
         }
         let V::Inst(i) = v else { return None };
@@ -1265,7 +1265,7 @@ impl Module {
     }
 
     fn finite_normal_nonzero_inner(&self, v: V, depth: u32, seen_phis: &[u32]) -> bool {
-        if let Some(k) = self.float_k(v) {
+        if let Some(k) = self.opt_float_k(v) {
             return k.is_normal();
         }
         let V::Inst(i) = v else { return false };
@@ -1304,7 +1304,7 @@ impl Module {
                 }
                 saw_non_self
             }
-            Op::Bin(Bin::Sub, a, b) if self.float_k(*a) == Some(0.0) => {
+            Op::Bin(Bin::Sub, a, b) if self.opt_float_k(*a) == Some(0.0) => {
                 self.finite_normal_nonzero_inner(*b, depth, seen_phis)
             }
             Op::Call(func, args) => {
@@ -1453,7 +1453,7 @@ impl Module {
             }
             Op::Call(f, args) if args.len() == 3 && self.funcs[*f as usize].name == "dx.op.binary.f32" => {
                 self.int_k(args[0]).map(|k| k.1) == Some(35)
-                    && args[1..].iter().any(|&a| self.float_k(a).is_some_and(|k| k.is_finite() && k >= 0.0))
+                    && args[1..].iter().any(|&a| self.opt_float_k(a).is_some_and(|k| k.is_finite() && k >= 0.0))
             }
             _ => false,
         }
@@ -1464,7 +1464,7 @@ impl Module {
             return false;
         };
         match self.insts[i as usize].op {
-            Op::Bin(Bin::Sub, a, b) if self.float_k(a) == Some(0.0) => {
+            Op::Bin(Bin::Sub, a, b) if self.opt_float_k(a) == Some(0.0) => {
                 self.non_neg_bounded(b, depth).is_some()
             }
             _ => false,
@@ -1476,7 +1476,7 @@ impl Module {
     }
 
     fn non_neg_bounded_inner(&self, v: V, depth: u32, seen_phis: &[u32]) -> Option<f32> {
-        if let Some(k) = self.float_k(v) {
+        if let Some(k) = self.opt_float_k(v) {
             return (k.is_finite() && k >= 0.0).then(|| k.max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
@@ -1575,12 +1575,12 @@ impl Module {
                         ) {
                             Some(ba.min(bb))
                         } else if let Some(k) =
-                            self.float_k(*b).filter(|k| k.is_finite() && *k >= 0.0)
+                            self.opt_float_k(*b).filter(|k| k.is_finite() && *k >= 0.0)
                             && self.is_fabs_or_non_neg_unbounded(*a)
                         {
                             Some(k.max(1e-30).log2().ceil())
                         } else if let Some(k) =
-                            self.float_k(*a).filter(|k| k.is_finite() && *k >= 0.0)
+                            self.opt_float_k(*a).filter(|k| k.is_finite() && *k >= 0.0)
                             && self.is_fabs_or_non_neg_unbounded(*b)
                         {
                             Some(k.max(1e-30).log2().ceil())
@@ -1896,7 +1896,7 @@ impl Module {
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
-                if let (Some(x), Some(y)) = (self.float_k(a), self.float_k(b)) {
+                if let (Some(x), Some(y)) = (self.opt_float_k(a), self.opt_float_k(b)) {
                     let unordered = x.is_nan() || y.is_nan();
                     let holds = if unordered {
                         p & 8 != 0
@@ -1906,7 +1906,7 @@ impl Module {
                     return Some(self.bool(holds));
                 }
                 if self.is_saturate(a)
-                    && let Some(k) = self.float_k(b).filter(|k| k.is_finite())
+                    && let Some(k) = self.opt_float_k(b).filter(|k| k.is_finite())
                 {
                     if k < 0.0 {
                         return Some(self.bool(p & 2 != 0));
@@ -1916,7 +1916,7 @@ impl Module {
                     }
                 }
                 if self.is_saturate(b)
-                    && let Some(k) = self.float_k(a).filter(|k| k.is_finite())
+                    && let Some(k) = self.opt_float_k(a).filter(|k| k.is_finite())
                 {
                     if k < 0.0 {
                         return Some(self.bool(p & 4 != 0));
@@ -1926,18 +1926,18 @@ impl Module {
                     }
                 }
                 if self.pos_normal_lower_bound(a, 8).is_some()
-                    && self.float_k(b).is_some_and(|k| k.is_finite() && k <= 0.0)
+                    && self.opt_float_k(b).is_some_and(|k| k.is_finite() && k <= 0.0)
                 {
                     return Some(self.bool(p & 2 != 0));
                 }
                 if self.pos_normal_lower_bound(b, 8).is_some()
-                    && self.float_k(a).is_some_and(|k| k.is_finite() && k <= 0.0)
+                    && self.opt_float_k(a).is_some_and(|k| k.is_finite() && k <= 0.0)
                 {
                     return Some(self.bool(p & 4 != 0));
                 }
                 if (p == pred::OEQ || p == pred::UNE)
-                    && ((self.float_k(b) == Some(0.0) && self.finite_normal_nonzero(a, 8))
-                        || (self.float_k(a) == Some(0.0) && self.finite_normal_nonzero(b, 8)))
+                    && ((self.opt_float_k(b) == Some(0.0) && self.finite_normal_nonzero(a, 8))
+                        || (self.opt_float_k(a) == Some(0.0) && self.finite_normal_nonzero(b, 8)))
                 {
                     return Some(self.bool(p == pred::UNE));
                 }
@@ -2030,15 +2030,15 @@ impl Module {
                     }
                 }
                 if self.types[ty.0 as usize] == TypeDef::Float
-                    && self.float_k(t).is_some_and(|k| k.to_bits() == 0)
+                    && self.opt_float_k(t).is_some_and(|k| k.to_bits() == 0)
                     && let V::Inst(m_id) = f
                     && let Op::Bin(Bin::Mul, a, b) = self.insts[m_id as usize].op
                     && let V::Inst(cmp_id) = c
                     && let Op::Cmp(pred::OEQ, lhs, rhs) = self.insts[cmp_id as usize].op
                 {
-                    let asked = if self.float_k(rhs) == Some(0.0) {
+                    let asked = if self.opt_float_k(rhs) == Some(0.0) {
                         Some(lhs)
-                    } else if self.float_k(lhs) == Some(0.0) {
+                    } else if self.opt_float_k(lhs) == Some(0.0) {
                         Some(rhs)
                     } else {
                         None
@@ -2046,8 +2046,8 @@ impl Module {
                     if let Some(asked) = asked {
                         let tested = self.legacy_mul_zero_test_mask(asked, a, b);
                         if tested != 0 {
-                            if (self.float_k(a) == Some(0.0) && (tested & 1 != 0))
-                                || (self.float_k(b) == Some(0.0) && (tested & 2 != 0))
+                            if (self.opt_float_k(a) == Some(0.0) && (tested & 1 != 0))
+                                || (self.opt_float_k(b) == Some(0.0) && (tested & 2 != 0))
                             {
                                 return Some(t);
                             }
@@ -2387,7 +2387,7 @@ impl Module {
         {
             let non_neg = |u: V| {
                 self.is_fabs_or_non_neg_unbounded(u)
-                    || self.float_k(u).is_some_and(|k| k >= 0.0)
+                    || self.opt_float_k(u).is_some_and(|k| k >= 0.0)
             };
             if non_neg(args[1]) && non_neg(args[2]) {
                 let x = self.strip_fabs(args[1]);

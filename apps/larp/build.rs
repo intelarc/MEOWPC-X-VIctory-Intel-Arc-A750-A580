@@ -5,10 +5,11 @@
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
-//! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! that is missing or older than the source, any include (`*.hlsli`, `*.h`
+//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
+//! beside a source of the same name is copied beside the output. A file that fails,
+//! is misnamed, or names no source, and a subdirectory under
+//! `shaders/replace`, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -19,11 +20,11 @@
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
 //! outputs byte-for-byte identical).
 //!
-//! The script runs again when anything under `shaders/` changes, and when
-//! the output folder does: a compiled file taken out of it (to see a fault
-//! go with a replacement) is put back by the next build. A build that
-//! wrote into that folder is therefore followed by one more run of the
-//! script, which writes nothing.
+//! The script runs again when anything under `shaders/` changes, when the
+//! resolved dxc.exe does, and when the output folder does: a compiled file
+//! taken out of it (to see a fault go with a replacement) is put back by the
+//! next build. A build that wrote into that folder is therefore followed by
+//! one more run of the script, which writes nothing.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,12 +32,41 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+/// The commit the program is built from, for the first line of its log
+/// (`src/header.rs`): `LARP_COMMIT` where the build sets it (a source
+/// archive has no repository), else what git says of the checkout, with
+/// `-dirty` when tracked files differ from it. "unknown" without either.
+fn source_commit() {
+    println!("cargo:rerun-if-env-changed=LARP_COMMIT");
+    println!("cargo:rerun-if-env-changed=LARP_BUILD");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    };
+    // A commit or a checkout moves HEAD's log (a linked worktree has its own).
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let commit = std::env::var("LARP_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
+        let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
+        let dirty = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().is_ok_and(|s| !s.success());
+        Some(if dirty { format!("{commit}-dirty") } else { commit })
+    });
+    let commit = commit.unwrap_or_else(|| "unknown".to_owned());
+    let commit: String = commit.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
+    println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
+}
+
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
 use shader_sources::source_files;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -69,13 +99,25 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest include under `dir`, by modification time.
-fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
+/// Walks `dir` for the shaders' inputs: a rerun line for every file the
+/// compile reads (sources, includes, and the `.views`/`.interface` copies),
+/// and the newest include's modification time, since every `.hlsl` output
+/// depends on any include.
+fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.is_dir() {
-            newest_include(&path, newest);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            shader_inputs(&path, newest);
+            continue;
+        }
+        let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+            continue;
+        }
+        println!("cargo:rerun-if-changed={}", path.display());
+        if matches!(kind, "hlsli" | "h") {
             *newest = (*newest).max(modified(&path));
         }
     }
@@ -155,15 +197,38 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    // The compiler is an input too: a newer dxc can emit different DXIL, and
+    // an output kept from the old one would never be rebuilt. A resolved
+    // compiler file is watched; `DXC` itself is watched above, and a bare
+    // `dxc` from PATH cannot be watched by cargo.
+    let compiler = dxc();
+    if compiler.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler.display());
+    }
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
         )
     });
+    // `source_files` lists one directory: a subdirectory under it would be
+    // skipped without a word, so refuse it instead of building a smaller set.
+    for path in &files {
+        if path.is_dir() {
+            panic!(
+                "{}: subdirectories under shaders/replace are not compiled; move its files up",
+                path.display()
+            );
+        }
+    }
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    shader_inputs(&shaders, &mut include);
+    // The compiler is an input like an include: an output older than the
+    // compiler is rebuilt, so a dxc update does not keep stale DXIL.
+    if compiler.is_file() {
+        include = include.max(modified(&compiler));
+    }
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
@@ -181,6 +246,17 @@ fn replacements() {
         };
         let from = modified(path);
         if kind != "hlsl" {
+            // A `.views`/`.interface` is data for the `.hlsl` of the same
+            // name (the stem): one without it would be copied for nothing.
+            let source = sources.join(format!("{name}.hlsl"));
+            if !source.is_file() {
+                failed.push(format!(
+                    "{}: no source named {}",
+                    path.display(),
+                    source.display()
+                ));
+                continue;
+            }
             let to = out.join(format!("{name}.{kind}"));
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -190,7 +266,13 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
+        if let Some(why) = ray_query_wave(&source) {
+            failed.push(format!("{}: {why}", path.display()));
+            continue;
+        }
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
@@ -212,7 +294,6 @@ fn replacements() {
         }
     }
     if !jobs.is_empty() {
-        let compiler = dxc();
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
         jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
@@ -238,5 +319,97 @@ fn replacements() {
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
+    // (larp-on-arc) What the replacements that trace were compiled to: host waves of 16 lanes,
+    // in every variant folder.
+    if failed.is_empty() {
+        failed.extend(compiled_ray_query_waves(&files, &out));
+    }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// The host wave the replacements that trace declare on this branch: Intel's ray-tracing units
+/// take SIMD8 and SIMD16, and a program with ray queries compiled 32 wide removes the device at
+/// its first query (Arc B580, A750). `host_wave.hlsli`'s `LARP_HOST_WAVE`.
+const RAY_QUERY_LANES: u32 = 16;
+
+/// Whether `source` (a replacement) traces: a ray query of its own, or the shared trace.
+fn traces(source: &str) -> bool {
+    source.contains("RayQuery<") || source.contains("TraceRayInline") || source.contains("trace_shadow_rays.hlsli")
+}
+
+/// Why a replacement that traces would not run in host waves of [`RAY_QUERY_LANES`]: it does not
+/// include `host_wave.hlsli`, or a `[WaveSize]` of its code names a width of its own.
+fn ray_query_wave(source: &str) -> Option<String> {
+    if !traces(source) {
+        return None;
+    }
+    let code = || source.lines().map(str::trim_start).filter(|l| !l.starts_with("//"));
+    if !code().any(|l| l.starts_with("#include") && l.contains("\"host_wave.hlsli\"")) {
+        return Some("it traces, and does not include host_wave.hlsli (tools/intel/wave16.py converts it)".into());
+    }
+    let mut sized = false;
+    for l in code() {
+        if let Some(at) = l.find("[WaveSize(") {
+            let arg = l[at + 10..].split(')').next().unwrap_or("").trim();
+            if arg != "LARP_HOST_WAVE" {
+                return Some(format!("it traces, and declares [WaveSize({arg})]: it must be [WaveSize(LARP_HOST_WAVE)]"));
+            }
+            sized = true;
+        }
+    }
+    (!sized).then(|| "it traces, and declares no [WaveSize(LARP_HOST_WAVE)]".into())
+}
+
+/// The lanes a DXIL container's `PSV0` declares (maximum expected wave lane count).
+fn psv_max_lanes(dxil: &[u8]) -> Option<u32> {
+    let word = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let parts = word(dxil, 28)? as usize;
+    (0..parts).find_map(|i| {
+        let off = word(dxil, 32 + 4 * i)? as usize;
+        (dxil.get(off..off + 4)? == b"PSV0").then_some(())?;
+        let psv = dxil.get(off + 8..)?;
+        (word(psv, 0)? >= 24).then_some(())?;
+        word(psv, 4 + 20)
+    })
+}
+
+/// The compiled replacements that trace whose `PSV0` does not declare [`RAY_QUERY_LANES`], in
+/// `out` and each variant folder under it; and `host_wave.hlsli` not defaulting to it.
+fn compiled_ray_query_waves(files: &[PathBuf], out: &Path) -> Vec<String> {
+    let mut failed = Vec::new();
+    let mut dirs = vec![out.to_path_buf()];
+    let mut i = 0;
+    while i < dirs.len() {
+        if let Ok(entries) = std::fs::read_dir(&dirs[i]) {
+            dirs.extend(entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        }
+        i += 1;
+    }
+    for path in files {
+        if path.file_name().and_then(|n| n.to_str()) == Some("host_wave.hlsli") {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if !text.contains(&format!("#define LARP_HOST_WAVE {RAY_QUERY_LANES}\n")) {
+                failed.push(format!("{}: LARP_HOST_WAVE must default to {RAY_QUERY_LANES}", path.display()));
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("hlsl")
+            || !std::fs::read_to_string(path).is_ok_and(|s| traces(&s))
+        {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        for dir in &dirs {
+            let dxil = dir.join(format!("{name}.dxil"));
+            let Ok(bytes) = std::fs::read(&dxil) else { continue };
+            match psv_max_lanes(&bytes) {
+                Some(RAY_QUERY_LANES) => {}
+                lanes => failed.push(format!(
+                    "{}: it traces, and its host wave is {lanes:?} lanes, not {RAY_QUERY_LANES}",
+                    dxil.display()
+                )),
+            }
+        }
+    }
+    failed
 }

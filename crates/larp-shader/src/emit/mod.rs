@@ -125,9 +125,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_barycentrics, host_doubles, host_is_intel, host_min_wave, host_uses_wave32,
+    host_barycentrics, host_doubles, host_float_bits, host_is_intel, host_min_wave, host_uses_wave32,
     intel_barrier_group_on, intel_size_uniform_on, nan_guard_on, set_host_barycentrics,
-    set_host_doubles, set_host_intel, set_host_max_wave, set_host_min_wave, wave_unpin_on,
+    set_host_doubles, set_host_intel, set_host_max_wave, set_host_min_wave, set_host_nvidia, wave_unpin_on,
 };
 pub use lower::{BARY_CLIP, BARY_CLIP_ROWS, BARY_TRI, BARY_TRI_ROW, set_bary_approx, set_bary_emulate, triangle_mode, with_mesh_triangles, with_triangle_mode, without_triangle};
 pub use bary::{bary_gs, gives_triangle, wants_triangle};
