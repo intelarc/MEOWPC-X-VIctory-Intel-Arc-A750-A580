@@ -729,8 +729,9 @@ fn intel_left_out_mesh(hash: &str) -> bool {
 }
 
 /// The ray-query passes (larp's replacements, `shaders/replace`) the Intel Arc B-series driver
-/// (32.0.101.9175) removes the device in, at the first frames of play with host ray tracing on:
-/// DRED stopped the list among them. The rest of the ray tracing runs.
+/// (32.0.101.9175) removed the device in when they ran in 32-lane waves: DRED stopped the list
+/// among them. eed5bc3f4 makes every ray-query shader 16 lanes on Intel, so they run by default;
+/// `LARP_BATTLEMAGE_RT_SKIP=1` still leaves them out (the rest of the ray tracing runs).
 const BATTLEMAGE_LEFT_OUT_RT: &[&str] = &[
     "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
     "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
@@ -738,12 +739,12 @@ const BATTLEMAGE_LEFT_OUT_RT: &[&str] = &[
 ];
 
 /// Whether the compute shader `hash` is left out ([`BATTLEMAGE_LEFT_OUT_RT`]): on Intel Arc
-/// B-series ([`crate::host::intel_family`]), unless `LARP_BATTLEMAGE_RT_SKIP=0`.
+/// B-series ([`crate::host::intel_family`]) with `LARP_BATTLEMAGE_RT_SKIP=1`.
 fn battlemage_left_out_rt(hash: &str) -> bool {
     BATTLEMAGE_LEFT_OUT_RT.contains(&hash) && {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            std::env::var_os("LARP_BATTLEMAGE_RT_SKIP").is_none_or(|v| v != "0")
+            std::env::var_os("LARP_BATTLEMAGE_RT_SKIP").is_some_and(|v| v == "1")
                 && crate::host::intel_family() == Some(crate::host::IntelFamily::Battlemage)
         })
     }
@@ -817,7 +818,7 @@ impl HostPipeline {
         if let Some(cs) = compute
             && battlemage_left_out_rt(&cs.hash)
         {
-            return refuse("a ray-query pass that loses the B-series device (LARP_BATTLEMAGE_RT_SKIP=0 makes it)", shaders);
+            return refuse("a ray-query pass left out on the B-series (LARP_BATTLEMAGE_RT_SKIP=1)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }

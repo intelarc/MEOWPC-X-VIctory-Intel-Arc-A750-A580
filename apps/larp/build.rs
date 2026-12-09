@@ -388,7 +388,9 @@ fn compiled_ray_query_waves(files: &[PathBuf], out: &Path) -> Vec<String> {
     for path in files {
         if path.file_name().and_then(|n| n.to_str()) == Some("host_wave.hlsli") {
             let text = std::fs::read_to_string(path).unwrap_or_default();
-            if !text.contains(&format!("#define LARP_HOST_WAVE {RAY_QUERY_LANES}\n")) {
+            // By line, so a Windows checkout's CRLF endings read the same.
+            let want = format!("#define LARP_HOST_WAVE {RAY_QUERY_LANES}");
+            if !text.lines().any(|l| l.trim() == want) {
                 failed.push(format!("{}: LARP_HOST_WAVE must default to {RAY_QUERY_LANES}", path.display()));
             }
             continue;
