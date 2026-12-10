@@ -30,6 +30,7 @@
 //! next build. A build that wrote into that folder is therefore followed by
 //! one more run of the script, which writes nothing.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -270,6 +271,9 @@ fn replacements() {
     let arc_sources = shaders.join("replace-arc");
     let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str, &'static [&'static str])> =
         Vec::new();
+    // Every output the current sources make, built now or kept: what is left
+    // under `out` besides these is swept after the compile.
+    let mut expected: HashSet<PathBuf> = HashSet::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -297,6 +301,7 @@ fn replacements() {
                 continue;
             }
             let to = out.join(format!("{name}.{kind}"));
+            expected.insert(to.clone());
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -357,6 +362,7 @@ fn replacements() {
         for (src, dir, heap_size, opt_flag, defines) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            expected.insert(to.clone());
             let src_made = modified(&src);
             if modified(&to).is_some_and(|made| Some(made) >= src_made && Some(made) >= from && Some(made) >= include)
             {
@@ -392,12 +398,58 @@ fn replacements() {
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
+    // Outputs of sources that are gone (deleted, renamed, or no longer needing a
+    // variant): the layer loads every file in these folders, and a release copies
+    // them, so a replacement removed from `shaders/replace` would still run.
+    if failed.is_empty() {
+        for stale in stale_outputs(&out, &expected) {
+            if let Err(e) = std::fs::remove_file(&stale) {
+                failed.push(format!("{}: left from a source that is gone, not removed: {e}", stale.display()));
+            } else {
+                println!("cargo:warning=removed {} (its source is gone)", stale.display());
+            }
+        }
+    }
     // (larp-on-arc) What the replacements that trace were compiled to: host waves of 16 lanes,
     // in every variant folder.
     if failed.is_empty() {
         failed.extend(compiled_ray_query_waves(&files, &out));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+}
+
+/// Files under `out` (every folder below it) named as a replacement's output,
+/// `<16 hex>.<compute|pixel|vertex|mesh>.<dxil|views|interface>`, that are not
+/// in `expected`. Anything else there is left alone.
+fn stale_outputs(out: &Path, expected: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut stale = Vec::new();
+    let mut dirs = vec![out.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()).is_some_and(is_replacement_output)
+                && !expected.contains(&path)
+            {
+                stale.push(path);
+            }
+        }
+    }
+    stale.sort();
+    stale
+}
+
+/// Whether `name` is a replacement's output file name.
+fn is_replacement_output(name: &str) -> bool {
+    let mut parts = name.split('.');
+    let (Some(hash), Some(stage), Some(ext), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!(stage, "compute" | "pixel" | "vertex" | "mesh")
+        && matches!(ext, "dxil" | "views" | "interface")
 }
 
 /// The host wave the replacements that trace declare on this branch: Intel's ray-tracing units
