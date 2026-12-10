@@ -944,21 +944,77 @@ fn igc_concurrency_limit() -> usize {
         // at once, 1,976 with three and 3,551 with six, no watchdog hang and
         // 2.0 GB private at most in each. The A580's compiler abort came with
         // 17 at once (9 workers and 8 title threads, no gate).
+        // (larp-on-arc) Each compile can take up to ~2 GB of private memory, so six at once on a
+        // 16 GB PC (the game itself ~6 GB more, then the debug layer) paged the system to a
+        // standstill on a B580 under Windows (ver13). Scaled by the PC's memory
+        // ([`intel_igc_limit_for`]); the queue also waits while little is free
+        // ([`igc_free_floor`]).
         if crate::host::host().is_some_and(|h| h.is_intel()) {
+            let ram_gib = installed_ram_gib();
+            let limit = intel_igc_limit_for(ram_gib);
             tracing::info!(
-                limit = INTEL_IGC_LIMIT,
-                bg_limit = INTEL_IGC_LIMIT - 1,
-                "pipeline blobs: capping concurrent runtime Intel IGC compiles (LARP_IGC_CONCURRENCY to override); all of them for the queue while the title is held"
+                limit,
+                bg_limit = limit.saturating_sub(1).max(1),
+                ram_gib = ?ram_gib,
+                min_free_mb = igc_free_floor() >> 20,
+                "pipeline blobs: capping concurrent runtime Intel IGC compiles by the PC's memory (LARP_IGC_CONCURRENCY to override); all of them for the queue while the title is held; the queue waits while less than min_free_mb is free (LARP_IGC_MIN_FREE_MB)"
             );
-            INTEL_IGC_LIMIT
+            limit
         } else {
             0
         }
     })
 }
 
-/// Runtime Intel compiles at once ([`igc_concurrency_limit`]).
+/// Runtime Intel compiles at once on a PC with enough memory ([`igc_concurrency_limit`]).
 const INTEL_IGC_LIMIT: usize = 6;
+
+/// Runtime Intel compiles at once for a PC with `ram_gib` of memory (rounded to the nearest GiB):
+/// 3 up to 16 (the limit before `c2524798`), 4 up to 24, [`INTEL_IGC_LIMIT`] past that and when
+/// the memory is not known.
+fn intel_igc_limit_for(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(g) if g <= 16 => 3,
+        Some(g) if g <= 24 => 4,
+        _ => INTEL_IGC_LIMIT,
+    }
+}
+
+/// The PC's installed memory in GiB, rounded to the nearest (a "16 GB" PC reports a little less).
+fn installed_ram_gib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys > 0 {
+            return Some((m.ullTotalPhys + (1 << 29)) >> 30);
+        }
+    }
+    None
+}
+
+/// Free physical memory under which the queue's workers start no further compile while one runs
+/// (`LARP_IGC_MIN_FREE_MB`, default 2560; `0` turns the wait off). A pipeline the title waits for
+/// is never held by it.
+fn igc_free_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("LARP_IGC_MIN_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2560)
+            << 20
+    })
+}
+
+/// Whether free physical memory is under [`igc_free_floor`] (unknown: not).
+fn igc_memory_short() -> bool {
+    let floor = igc_free_floor();
+    floor != 0 && crate::host::available_physical_ram().is_some_and(|free| free < floor)
+}
 
 /// How many of the `limit` compiles the queue's workers may have at once:
 /// all but one, which stays free for a pipeline the title waits for (the
@@ -968,6 +1024,20 @@ const INTEL_IGC_LIMIT: usize = 6;
 /// loading screen made about two pipelines a second whatever the workers.
 fn background_limit(limit: usize, holding: bool) -> usize {
     if limit <= 1 || holding { limit.max(1) } else { limit - 1 }
+}
+
+#[cfg(test)]
+mod intel_igc_limit_tests {
+    use super::{INTEL_IGC_LIMIT, intel_igc_limit_for};
+
+    #[test]
+    fn the_limit_follows_the_pcs_memory() {
+        assert_eq!(intel_igc_limit_for(Some(8)), 3);
+        assert_eq!(intel_igc_limit_for(Some(16)), 3);
+        assert_eq!(intel_igc_limit_for(Some(24)), 4);
+        assert_eq!(intel_igc_limit_for(Some(32)), INTEL_IGC_LIMIT);
+        assert_eq!(intel_igc_limit_for(None), INTEL_IGC_LIMIT);
+    }
 }
 
 #[cfg(test)]
@@ -981,6 +1051,27 @@ mod background_limit_tests {
         assert_eq!(background_limit(2, false), 1);
         assert_eq!(background_limit(1, false), 1);
         assert_eq!(background_limit(1, true), 1);
+    }
+}
+
+/// Says, at most once in 10 s, that the queue waited for memory.
+fn note_igc_memory_wait(active: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WAITS: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let waits = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let last = LAST.load(Ordering::Relaxed);
+    if now >= last + 10 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            waits,
+            running = active,
+            free_mb = crate::host::available_physical_ram().map(|b| b >> 20),
+            min_free_mb = igc_free_floor() >> 20,
+            "pipeline blobs: little memory free, the queue waits for a running Intel compile to end (LARP_IGC_MIN_FREE_MB)"
+        );
     }
 }
 
@@ -1005,8 +1096,23 @@ fn acquire_igc_gate() -> IgcGateGuard {
         state.active += 1;
         IgcGateGuard { gated: true, background: false }
     } else {
-        while state.fg_waiters > 0 || state.bg_active >= bg_limit || state.active >= limit {
-            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        // A compile that ends wakes the waiters (`IgcGateGuard::drop`); with none running the
+        // queue goes on whatever is free, so it never waits for nothing.
+        let mut short_logged = false;
+        loop {
+            if state.fg_waiters > 0 || state.bg_active >= bg_limit || state.active >= limit {
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if state.active > 0 && igc_memory_short() {
+                if !short_logged {
+                    short_logged = true;
+                    note_igc_memory_wait(state.active);
+                }
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            break;
         }
         state.active += 1;
         state.bg_active += 1;
