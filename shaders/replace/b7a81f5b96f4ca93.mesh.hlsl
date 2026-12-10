@@ -88,6 +88,41 @@ struct VertexOut
     float4 tc10 : TEXCOORD10;
 };
 
+// SV_Position must be bit-identical to the depth pre-pass, which runs the title's own (translated)
+// program: the G-buffer pass tests depth EQUAL against it. Written as `a * b + c * d + ...`, the
+// compiler may fuse and reorder the terms, the last bit differs, and pixels fail the depth test in
+// stripes (dark, dithered smears on props where LODs cross-fade). These keep the translation's order:
+// a legacy multiply (a zero factor gives +0) of the first term, then FMad, inner to outer:
+//   world.c = M3.c + mad(M2.c, p.z, mad(M1.c, p.y, mul_legacy(M0.c, p.x)))
+//   clip.c  = mad(VP3.c, w.w, mad(VP2.c, w.z, mad(VP1.c, w.y, mul_legacy(VP0.c, w.x))))
+float4 mul_legacy4(float4 a, float b)
+{
+    precise float4 p = a * b;
+    return float4(
+        (a.x == 0.0f || b == 0.0f) ? 0.0f : p.x,
+        (a.y == 0.0f || b == 0.0f) ? 0.0f : p.y,
+        (a.z == 0.0f || b == 0.0f) ? 0.0f : p.z,
+        (a.w == 0.0f || b == 0.0f) ? 0.0f : p.w);
+}
+
+float4 console_world(float4 m0, float4 m1, float4 m2, float4 m3, float3 p)
+{
+    precise float4 t0 = mul_legacy4(m0, p.x);
+    precise float4 t1 = mad(m1, p.y, t0);
+    precise float4 t2 = mad(m2, p.z, t1);
+    precise float4 w  = m3 + t2;
+    return w;
+}
+
+float4 console_clip(float4 v0, float4 v1, float4 v2, float4 v3, float4 w)
+{
+    precise float4 t0 = mul_legacy4(v0, w.x);
+    precise float4 t1 = mad(v1, w.y, t0);
+    precise float4 t2 = mad(v2, w.z, t1);
+    precise float4 c  = mad(v3, w.w, t2);
+    return c;
+}
+
 [OutputTopology("triangle")]
 [numthreads(128, 1, 1)]
 void main(
@@ -161,9 +196,9 @@ void main(
     uint posStride = (vbDesc.x >> 3u) & 60u;
     uint posBase   = (vbDesc.x >> 7u) & 33554428u;
     uint2 posRaw   = t_vb.Load2(posStride * vIdx + posBase);
-    float decX = mad(float(posRaw.x >> 8u),                                 quantScl.x, quantMin.x);
-    float decY = mad(float((posRaw.x & 255u) | ((posRaw.y & 65535u) << 8u)), quantScl.y, quantMin.y);
-    float decZ = mad(float(posRaw.y >> 16u),                                quantScl.z, quantMin.z);
+    precise float decX = mad(float(posRaw.x >> 8u),                                 quantScl.x, quantMin.x);
+    precise float decY = mad(float((posRaw.x & 255u) | ((posRaw.y & 65535u) << 8u)), quantScl.y, quantMin.y);
+    precise float decZ = mad(float(posRaw.y >> 16u),                                quantScl.z, quantMin.z);
 
     float3 localP;
     if (swizMode == 0u)
@@ -309,7 +344,7 @@ void main(
 
     float scaleLen = length(curM0.xyz);
 
-    float4 worldPos = curM0 * localP.x + curM1 * localP.y + curM2 * localP.z + curM3;
+    float4 worldPos = console_world(curM0, curM1, curM2, curM3, localP);
     float3 worldN   = normalize(curM0.xyz * safeN.x + curM1.xyz * safeN.y + curM2.xyz * safeN.z);
     float3 worldT   = curM0.xyz * localT.x + curM1.xyz * localT.y + curM2.xyz * localT.z;
     float4 prevWPos = prevM0 * localP.x + prevM1 * localP.y + prevM2 * localP.z + prevM3;
@@ -326,7 +361,7 @@ void main(
     float4 pvp2 = asfloat(camBuf.Load4(camBase + 448u));
     float4 pvp3 = asfloat(camBuf.Load4(camBase + 464u));
 
-    float4 clipPos  = vp0 * worldPos.x + vp1 * worldPos.y + vp2 * worldPos.z + vp3 * worldPos.w;
+    float4 clipPos  = console_clip(vp0, vp1, vp2, vp3, worldPos);
     float4 prevClip = pvp0 * prevWPos.x + pvp1 * prevWPos.y + pvp2 * prevWPos.z + pvp3 * prevWPos.w;
 
     // Screen-space velocity scale (tab1 + 96, +68).
