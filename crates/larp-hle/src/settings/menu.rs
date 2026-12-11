@@ -267,7 +267,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         _ => return Vec::new(),
     };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| s.opts[i].def.page == target && super::shown(s.opts[i].def))
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.

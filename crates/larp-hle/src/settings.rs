@@ -246,6 +246,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
             .find_map(|name| std::env::var(name).ok())?
+    } else if s.target == Target::Weather && std::env::var_os(var).is_none() {
+        // The weather fix's own variable from before it joined this option:
+        // on is `fixed`, off the game's.
+        let fix = std::env::var("LARP_WEATHER_FIX").ok()?;
+        match switch_value(&fix) {
+            Some(v) if v >= 0.5 => "fixed".to_owned(),
+            Some(_) => "game".to_owned(),
+            None => {
+                tracing::warn!("settings: LARP_WEATHER_FIX={fix} is not a value this option takes, not used");
+                return None;
+            }
+        }
     } else {
         std::env::var(var).ok()?
     };
@@ -313,41 +325,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::FirstPersonFov => {
-            let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("title")
-                || trimmed.eq_ignore_ascii_case("default")
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed == "0"
-            {
-                Some(0.0)
-            } else {
-                trimmed
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
-            }
-        }
-        Target::FirstPersonVehicleFov => {
-            let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("default")
-                || trimmed.eq_ignore_ascii_case("same")
-                || trimmed.eq_ignore_ascii_case("follow")
-            {
-                Some(-1.0)
-            } else if trimmed.eq_ignore_ascii_case("title")
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed == "0"
-            {
-                Some(0.0)
-            } else {
-                trimmed
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
-            }
-        }
-        Target::NvapiCvv | Target::NoAimVignette | Target::FpViewCycle | Target::FpPerContext => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::FpViewCycle | Target::FpPerContext => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -355,13 +333,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Weather => match text.trim().to_ascii_lowercase().as_str() {
             "" | "game" | "off" | "0" => Some(0.0),
             "classic" => Some(1.0),
+            "fixed" | "fix" => Some(2.0),
             _ => None,
         },
         Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
-        | Target::LensFlares
-        | Target::WeatherFix => switch_value(&text),
+        | Target::LensFlares => switch_value(&text),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -427,22 +405,16 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        Target::Weather => crate::titlefix::set_weather(value == Some(1.0)),
-        Target::NoAimVignette => crate::titlefix::set_no_aim_vignette(value == Some(1.0)),
+        Target::Weather => {
+            crate::titlefix::set_weather(value == Some(1.0));
+            crate::weather::set(Some(value == Some(2.0)));
+        }
         Target::FpViewCycle => crate::firstperson::set_view_cycle(value != Some(0.0)),
         Target::FpPerContext => crate::firstperson::set_per_context(value != Some(0.0)),
-        Target::FirstPersonFov => crate::firstperson::set_fov(value.filter(|v| *v >= 70.0).map(|v| v as f32)),
-        Target::FirstPersonVehicleFov => crate::firstperson::set_vehicle_fov(match value {
-            None => crate::firstperson::VehicleFov::Follow,
-            Some(v) if v < 0.0 => crate::firstperson::VehicleFov::Follow,
-            Some(v) if v < 70.0 => crate::firstperson::VehicleFov::Title,
-            Some(v) => crate::firstperson::VehicleFov::Fixed(v as f32),
-        }),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
-        Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -496,13 +468,10 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::Weather if crate::weather::on() => crate::weather::status(),
         Target::Weather => crate::titlefix::weather_status(),
-        Target::NoAimVignette => crate::titlefix::vignette_status(),
-        Target::WeatherFix => crate::weather::status(),
         Target::Language
         | Target::FirstPerson
-        | Target::FirstPersonFov
-        | Target::FirstPersonVehicleFov
         | Target::FpViewCycle
         | Target::FpPerContext
         | Target::Vignette
@@ -701,6 +670,41 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Whether the menu shows an option on this PC's card: an option only one
+/// maker's cards can use is left out on another's (still read from and
+/// saved to `settings.ini`). With the maker not known, every option shows.
+pub(super) fn shown(def: &larp_game::settings::Setting) -> bool {
+    shown_on(def, recommend::hardware().vendor)
+}
+
+fn shown_on(def: &larp_game::settings::Setting, vendor: larp_gpu::hwinfo::Vendor) -> bool {
+    use larp_gpu::hwinfo::Vendor;
+    match def.target {
+        // NVAPI is NVIDIA's driver interface.
+        Target::NvapiCvv => matches!(vendor, Vendor::Nvidia | Vendor::Other),
+        _ => true,
+    }
+}
+
+/// Variables of options that are menu rows no more (`file::migrate` for
+/// their `settings.ini` keys). `LARP_NO_AIM_VIGNETTE` still puts in its
+/// rewrite of the title's code, the aiming and fast-movement vignette alone,
+/// which the `vignette` row cannot single out; the first-person FOV
+/// variables would stack on the `fov_first_*` rows, so they are left unused.
+fn retired_variables() {
+    if let Ok(v) = std::env::var("LARP_NO_AIM_VIGNETTE") {
+        match switch_value(&v) {
+            Some(on) => crate::titlefix::set_no_aim_vignette(on >= 0.5),
+            None => tracing::warn!("settings: LARP_NO_AIM_VIGNETTE={v} is not a value this option takes, not used"),
+        }
+    }
+    for (var, row) in [("LARP_FIRST_PERSON_FOV", "fov_first_on_foot"), ("LARP_FIRST_PERSON_VEHICLE_FOV", "fov_first_vehicle")] {
+        if std::env::var_os(var).is_some() {
+            tracing::warn!("settings: {var} is retired and not used; set {row} in settings.ini or the menu (Display > Field of view)");
+        }
+    }
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -788,6 +792,7 @@ pub fn load(path: PathBuf) {
             ours(o.def.target, o.written());
         }
     }
+    retired_variables();
     let set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
@@ -1085,15 +1090,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::Weather
-            | Target::NoAimVignette
             | Target::FpViewCycle
             | Target::FpPerContext
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::FirstPersonVehicleFov
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -1145,15 +1146,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::Weather
-            | Target::NoAimVignette
             | Target::FpViewCycle
             | Target::FpPerContext
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::FirstPersonVehicleFov
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
@@ -1555,6 +1552,26 @@ mod tests {
             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
         }
+    }
+
+    #[test]
+    fn an_nvidia_only_row_shows_on_nvidia_and_an_unknown_card_only() {
+        use larp_gpu::hwinfo::Vendor;
+        let cvv = SETTINGS.iter().find(|s| s.target == Target::NvapiCvv).unwrap();
+        let reflex = SETTINGS.iter().find(|s| s.target == Target::Reflex).unwrap();
+        for (vendor, cvv_shown) in [(Vendor::Nvidia, true), (Vendor::Other, true), (Vendor::Intel, false), (Vendor::Amd, false)] {
+            assert_eq!(super::shown_on(cvv, vendor), cvv_shown, "{vendor:?}");
+            // Low latency also drives Intel's XeLL: shown on every card.
+            assert!(super::shown_on(reflex, vendor), "{vendor:?}");
+        }
+    }
+
+    #[test]
+    fn the_weather_takes_fixed_and_the_old_weather_fix_variable() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather").unwrap();
+        assert_eq!(parse(s, "fixed"), Some(Some(1)));
+        assert_eq!(parse(s, "classic"), Some(Some(2)));
+        assert_eq!(parse(s, "2"), Some(Some(1)));
     }
 
     #[test]

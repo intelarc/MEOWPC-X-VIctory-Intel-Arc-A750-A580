@@ -82,12 +82,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
-            ("look.section.title_fixes", &["weather", "no_aim_vignette"]),
+            ("look.section.title_fixes", &["weather"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
-            ("look.section.weather", &["weather_fix"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
         ],
@@ -98,7 +97,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             (
                 "look.section.camera",
-                &["first_person", "fp_view_cycle", "fp_per_context", "first_person_fov", "first_person_vehicle_fov", "+vehicle_auto_center"],
+                &["first_person", "fp_view_cycle", "fp_per_context", "+vehicle_auto_center"],
             ),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
@@ -208,6 +207,10 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Console);
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                            if !super::shown(s.opts[o].def) {
+                                placed[o] = true;
+                                return None;
+                            }
                             placed[o] = true;
                             Some(Item::Opt(o))
                         })
@@ -218,13 +221,13 @@ fn tabs(s: &State) -> Vec<Tab> {
         .collect();
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && super::shown(s.opts[o].def))
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
+        if opt.def.page == Page::Untested && super::shown(opt.def) {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
@@ -1799,13 +1802,16 @@ mod tests {
     }
 
     #[test]
-    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+    fn the_display_tab_has_one_weather_row_and_no_retired_row() {
         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
-        let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
-        assert_eq!(section, Some(&["weather_fix"][..]));
-        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        let section = display.1.iter().find(|(title, _)| *title == "look.section.title_fixes").map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["weather"][..]));
+        let named: Vec<&str> = LAYOUT.iter().flat_map(|(_, sections)| sections.iter().flat_map(|(_, keys)| keys.iter().copied())).collect();
+        for gone in ["weather_fix", "no_aim_vignette", "first_person_fov", "first_person_vehicle_fov"] {
+            assert!(!named.contains(&gone), "{gone} is in the layout");
+        }
         // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
-        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+        for key in ["look.section.title_fixes", "setting.weather.label", "setting.weather.about"] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
     }

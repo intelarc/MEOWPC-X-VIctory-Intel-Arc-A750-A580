@@ -58,6 +58,76 @@ impl File {
                 })
                 .collect(),
         }
+        .migrated()
+    }
+
+    /// The options folded into others, read as the option that took each
+    /// over: `weather_fix = on` as `weather = fixed`, `no_aim_vignette = on`
+    /// as `vignette = off`, and the exact first-person fields of view as the
+    /// `fov_first_*` choices that come out nearest (`crate::fov`), the
+    /// vehicle's following the one on foot as it did. The old lines become
+    /// comments that say where they went. An option already set on a line of
+    /// its own keeps that value; its `default` lines give way.
+    fn migrated(mut self) -> File {
+        const OLD: [&str; 4] = ["weather_fix", "no_aim_vignette", "first_person_fov", "first_person_vehicle_fov"];
+        let last = |lines: &[String], key: &str| {
+            lines.iter().filter_map(|l| entry(l)).filter(|(k, _)| *k == key).map(|(_, v)| v.to_owned()).last()
+        };
+        if !self.lines.iter().any(|l| entry(l).is_some_and(|(k, _)| OLD.contains(&k))) {
+            return self;
+        }
+        let on = |v: Option<String>| v.as_deref().and_then(super::switch_value).is_some_and(|v| v >= 0.5);
+        let degrees = |v: Option<String>| v.and_then(|v| v.parse::<f32>().ok()).filter(|v| (70.0..=120.0).contains(v));
+        let rows = |key: &str| -> Vec<f32> {
+            SETTINGS.iter().find(|s| s.key == key).map(|s| s.choices.iter().map(|c| c.value as f32).collect()).unwrap_or_default()
+        };
+        let foot = degrees(last(&self.lines, "first_person_fov"));
+        let vehicle_text = last(&self.lines, "first_person_vehicle_fov");
+        // The vehicle's: a number of its own, `title` (or 0, off) the
+        // title's, anything else (default, follow) the one on foot.
+        let vehicle = match vehicle_text.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("title" | "off" | "0") => None,
+            Some(t) => t.parse::<f32>().ok().filter(|v| (70.0..=120.0).contains(v)).or(foot),
+            None => foot,
+        };
+        let mut moved: Vec<(&str, String)> = Vec::new();
+        if on(last(&self.lines, "weather_fix")) {
+            moved.push(("weather", "fixed".to_owned()));
+        }
+        if on(last(&self.lines, "no_aim_vignette")) {
+            moved.push(("vignette", "off".to_owned()));
+        }
+        let first = [("fov_first_on_foot", foot, false), ("fov_first_vehicle", vehicle, true)];
+        for (key, exact, in_vehicle) in first {
+            if let Some(c) = exact.and_then(|h| crate::fov::choice_for_exact_first_person(h, in_vehicle, rows(key))) {
+                moved.push((key, format!("{c}")));
+            }
+        }
+        // An option set on a line of its own keeps its value.
+        moved.retain(|(key, _)| last(&self.lines, key).is_none_or(|v| v.eq_ignore_ascii_case("default")));
+        let mut at = None;
+        for (i, l) in self.lines.iter_mut().enumerate() {
+            let Some((k, v)) = entry(l) else { continue };
+            if OLD.contains(&k) {
+                let note = match k {
+                    "weather_fix" => "now weather = fixed",
+                    "no_aim_vignette" => "now vignette = off",
+                    "first_person_fov" => "now fov_first_on_foot",
+                    _ => "now fov_first_vehicle",
+                };
+                *l = format!("; {k} = {v} (retired, {note})");
+                at.get_or_insert(i + 1);
+            } else if moved.iter().any(|(key, _)| *key == k) {
+                // A `default` line of an option set from an old one.
+                *l = format!("; {k} = {v} (replaced: set from a retired option)");
+            }
+        }
+        let at = at.unwrap_or(self.lines.len());
+        for (n, (key, value)) in moved.into_iter().enumerate() {
+            tracing::info!("settings: {key} = {value}, from an option that is no longer in the menu");
+            self.lines.insert(at + n, format!("{key} = {value}"));
+        }
+        self
     }
 
     /// Lines that are not entries, comments, blank or a section header.
@@ -264,6 +334,44 @@ mod tests {
             file.text(),
             "[untested]\ntexture_distance_buildings = 1 ; mine\nobject_detail_distance = 2\n"
         );
+    }
+
+    fn values(file: &File) -> Vec<(String, String)> {
+        file.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect()
+    }
+
+    #[test]
+    fn retired_options_are_read_as_the_ones_that_took_them_over() {
+        let file = File::parse(
+            "[picture]\nweather = default\nweather_fix = on\nno_aim_vignette = on\nvignette = default\nfirst_person_fov = 90\nfirst_person_vehicle_fov = default\n",
+        );
+        let got = values(&file);
+        let get = |k: &str| got.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("weather"), Some("fixed"));
+        assert_eq!(get("vignette"), Some("off"));
+        // Each row is measured from its own view, so the exact 90 stays 90;
+        // the vehicle's follows the one on foot, as it did.
+        assert_eq!(get("fov_first_on_foot"), Some("90"));
+        assert_eq!(get("fov_first_vehicle"), Some("90"));
+        for old in ["weather_fix", "no_aim_vignette", "first_person_fov", "first_person_vehicle_fov"] {
+            assert!(get(old).is_none(), "{old} still an entry");
+            assert!(file.text().contains(&format!("; {old} = ")), "{old} left no note");
+        }
+        // Each option once: its `default` line made a comment.
+        assert_eq!(got.iter().filter(|(k, _)| k == "weather").count(), 1);
+        assert_eq!(file.strays().count(), 0);
+    }
+
+    #[test]
+    fn a_retired_option_leaves_alone_what_is_set_on_its_own_line_or_off() {
+        let file = File::parse("weather = classic\nweather_fix = on\nno_aim_vignette = off\nfirst_person_fov = 120\nfirst_person_vehicle_fov = title\n");
+        let got = values(&file);
+        assert_eq!(got.iter().find(|(k, _)| k == "weather").map(|(_, v)| v.as_str()), Some("classic"));
+        assert!(got.iter().all(|(k, _)| k != "vignette" && k != "fov_first_vehicle"), "{got:?}");
+        assert!(got.iter().any(|(k, _)| k == "fov_first_on_foot"));
+        // A file without them is left as it was.
+        let plain = "[picture]\nreflex = on\n";
+        assert_eq!(File::parse(plain).text(), plain);
     }
 
     #[test]

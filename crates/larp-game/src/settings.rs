@@ -65,17 +65,12 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// Horizontal first-person FOV in 16:9-equivalent degrees (`larp_hle::firstperson`), 70 to 120.
-    FirstPersonFov,
-    /// Horizontal first-person vehicle FOV in 16:9-equivalent degrees (`larp_hle::firstperson`),
-    /// following `FirstPersonFov` at default, keeping title FOV at 0, or 70 to 120.
-    FirstPersonVehicleFov,
-    /// The weather fix "Classic" (`larp_hle::titlefix`, applied at load by
-    /// `apps/larp` `hooks.rs` `weather`): 0 the game's weather, 1 classic.
+    /// The weather, one of three, each put in once at start: 0 the game's
+    /// own; 1 "classic" (`larp_hle::titlefix`, applied at load by `apps/larp`
+    /// `hooks.rs` `weather`), every weather type on the game clock; 2
+    /// "fixed" (`larp_hle::weather`), the game's own schedule with its stuck
+    /// weather put right.
     Weather,
-    /// The aim and fast-movement vignette removed (`larp_hle::titlefix`,
-    /// applied at load by `apps/larp` `hooks.rs` `aim_vignette`): 0 off, 1 on.
-    NoAimVignette,
     /// larp-on-arc: the View button steps into first person past the farthest
     /// distance (`larp_hle::firstperson::set_view_cycle`): 0 off, 1 or unset on.
     FpViewCycle,
@@ -94,9 +89,6 @@ pub enum Target {
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
-    /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
-    /// 1 on.
-    WeatherFix,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -129,15 +121,11 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::FirstPersonFov => Some("title"),
-            Target::FirstPersonVehicleFov => Some("same as 1P FOV"),
             Target::Weather => Some("game"),
-            Target::NoAimVignette => Some("off"),
             Target::FpViewCycle => Some("on"),
             Target::FpPerContext => Some("on"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
-            Target::WeatherFix => Some("off"),
         }
     }
 
@@ -159,13 +147,9 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::FirstPersonFov
-            | Target::FirstPersonVehicleFov
             | Target::Weather
-            | Target::NoAimVignette
             | Target::FpViewCycle
             | Target::FpPerContext
             | Target::Vignette
@@ -415,7 +399,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels. With Upscaler off, Render scale (title's) sets the render size instead.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -565,8 +549,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "reflex",
         page: Page::Picture,
-        label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        label: "Low latency (Reflex / XeLL)",
+        about: "Each frame's game tick starts as late as the card can take the frame, so what the pad does shows sooner. NVIDIA cards: Reflex; boost also holds the card at its highest clock. Intel Arc: XeLL, only while XeSS frame generation runs; boost is the same as on.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
@@ -637,61 +621,6 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
-        key: "weather_fix",
-        page: Page::Picture,
-        label: "Weather fix",
-        about: "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
-        target: Target::WeatherFix,
-        choices: SWITCH,
-        when: When::Start("the hook is placed once, before the title starts"),
-        env: Some("LARP_WEATHER_FIX"),
-    },
-    Setting {
-        key: "first_person_fov",
-        page: Page::Picture,
-        label: "First-person FOV",
-        about: "Horizontal first-person field of view (16:9 equivalent, 70 to 120 in steps of 5). Preserves ADS zoom ratios proportionally. Game build 1.0.2.1 only.",
-        target: Target::FirstPersonFov,
-        choices: &[
-            c("70", 70.0),
-            c("75", 75.0),
-            c("80", 80.0),
-            c("85", 85.0),
-            c("90", 90.0),
-            c("95", 95.0),
-            c("100", 100.0),
-            c("105", 105.0),
-            c("110", 110.0),
-            c("115", 115.0),
-            c("120", 120.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_FIRST_PERSON_FOV"),
-    },
-    Setting {
-        key: "first_person_vehicle_fov",
-        page: Page::Picture,
-        label: "First-person vehicle FOV",
-        about: "Horizontal first-person field of view inside vehicles (16:9 equivalent, 70 to 120 in steps of 5, or title default). Follows First-person FOV when left at default. Game build 1.0.2.1 only.",
-        target: Target::FirstPersonVehicleFov,
-        choices: &[
-            c("title", 0.0),
-            c("70", 70.0),
-            c("75", 75.0),
-            c("80", 80.0),
-            c("85", 85.0),
-            c("90", 90.0),
-            c("95", 95.0),
-            c("100", 100.0),
-            c("105", 105.0),
-            c("110", 110.0),
-            c("115", 115.0),
-            c("120", 120.0),
-        ],
-        when: When::Now,
-        env: Some("LARP_FIRST_PERSON_VEHICLE_FOV"),
-    },
-    Setting {
         key: "fp_view_cycle",
         page: Page::Picture,
         label: "View button reaches first person",
@@ -715,27 +644,17 @@ pub const SETTINGS: &[Setting] = &[
         key: "weather",
         page: Page::Picture,
         label: "Weather",
-        about: "classic: the weather no longer stays on the same sunny day; it goes through every weather type (rain, storms, fog) on the game clock, without following seasons or story chapters. game: the game's own. Takes effect on next start. Game build 1.0.2.1 only.",
+        about: "game: the game's own. fixed (experimental): the game's own schedule and seasons, with its stuck weather put right (expired weather holds, weather locks that scripts leave behind, the season of the story chapter reached). classic: every weather type in turn (rain, storms, fog) on the game clock, without seasons or story chapters. Takes effect on next start. Game build 1.0.2.1 only.",
         target: Target::Weather,
-        choices: &[c("game", 0.0), c("classic", 1.0)],
+        choices: &[c("game", 0.0), c("fixed", 2.0), c("classic", 1.0)],
         when: When::Start("the title's code is patched once, while it loads"),
         env: Some("LARP_WEATHER"),
-    },
-    Setting {
-        key: "no_aim_vignette",
-        page: Page::Picture,
-        label: "No aim vignette",
-        about: "Removes the dark vignette when aiming or moving fast. Takes effect on next start. Game build 1.0.2.1 only.",
-        target: Target::NoAimVignette,
-        choices: SWITCH,
-        when: When::Start("the title's code is patched once, while it loads"),
-        env: Some("LARP_NO_AIM_VIGNETTE"),
     },
     Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
-        about: "The title's own render size as a part of the output size; while DLSS or FSR upscales its size is used instead.",
+        about: "The title's own render size as a part of the output size. Used only with Upscaler off; with DLSS, FSR, DittoSR or XeSS, Upscaler mode sets the render size and this does nothing.",
         // advancedGraphics.scalingMode: frame_render_ratio_by_mode_q.
         target: field(0x594, Kind::I32),
         choices: &[
@@ -821,7 +740,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "sync_interval",
         page: Page::Picture,
         label: "Sync interval",
-        about: "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
+        about: "Display refreshes a frame. Used only while no frame-rate cap is in effect (Frame-rate cap at default and the game's own cap 0); with a cap of 30, 40 or 60 it does nothing.",
         // video.vSync: frame_settings_target_fps.
         target: field(0x664, Kind::U32),
         choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
@@ -885,7 +804,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
     untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
-    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
+    untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength the title keeps; nothing was found that reads it, so it is not known to change anything. Upscaler sharpening is the one that works.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
     untested("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.", 0x5c4, Kind::Bool, SWITCH, When::Now),
     untested("tree_quality", "Tree quality", "Quality of trees.", 0x5c8, Kind::I32, QUALITY, When::Now),
@@ -967,19 +886,25 @@ mod picture_effect_tests {
 }
 
 #[cfg(test)]
-mod weather_fix_tests {
+mod weather_tests {
     use super::{SETTINGS, Target, When};
 
     #[test]
-    fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
-        let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
-        assert_eq!((s.target, s.env), (Target::WeatherFix, Some("LARP_WEATHER_FIX")));
-        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
-        // The hook is placed before the title runs, or not at all.
+    fn the_weather_is_one_option_of_three_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather").expect("weather is no option");
+        assert_eq!((s.target, s.env), (Target::Weather, Some("LARP_WEATHER")));
+        // classic keeps the number it had before `fixed` joined it.
+        assert_eq!(
+            s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
+            [("game", 0.0), ("fixed", 2.0), ("classic", 1.0)]
+        );
+        // Both hooks are placed before the title runs, or not at all.
         assert!(matches!(s.when, When::Start(_)));
-        // The layer's own: nothing of it goes into the title's settings block.
         assert!(!s.target.in_block());
         assert!(s.target.layer_default().is_some());
+        for gone in ["weather_fix", "no_aim_vignette", "first_person_fov", "first_person_vehicle_fov"] {
+            assert!(SETTINGS.iter().all(|s| s.key != gone), "{gone} is an option again");
+        }
     }
 }
 

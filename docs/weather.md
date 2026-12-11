@@ -2,13 +2,17 @@
 
 The title's weather can stay on one preset (usually clear and sunny), and its season on the first chapter's
 winter, for a whole playthrough. It is the title's own behaviour, on the consoles as here, and the layer does not
-cause it. The `weather_fix` option puts three things right. It is **off by default** and experimental.
+cause it. The Weather option's `fixed` choice puts three things right. It is **off by default** and experimental.
 
 ## Turning it on
 
-- `F10` → *Weather fix* → on (Classic: the Picture page; New Look: Display → Weather), then restart the game, or
-- `weather_fix = on` in `data\7952987A\settings.ini`, or
-- `LARP_WEATHER_FIX=1` (`LARP_WEATHER_FIX=0` forces it off, whatever the file says).
+- `F10` → *Weather* → fixed (Classic: the Picture page; New Look: Display → Game fixes), then restart the game, or
+- `weather = fixed` in `data\7952987A\settings.ini`, or
+- `LARP_WEATHER=fixed` (`LARP_WEATHER=game` forces it off, whatever the file says; the older `LARP_WEATHER_FIX=1`
+  still works while `LARP_WEATHER` is not set).
+
+The same option's `classic` choice is the other weather fix: every weather type in turn, without seasons. Only one
+of the two runs. A `weather_fix = on` line from an older `settings.ini` is read once as `weather = fixed`.
 
 It is read once at start. `play.log` then has one line: `weather fix: on for build 1.0.2.1 ...`, or why it was left
 out. On any other game build nothing is read or changed.

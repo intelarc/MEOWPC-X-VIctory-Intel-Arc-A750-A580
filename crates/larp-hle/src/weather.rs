@@ -1140,8 +1140,9 @@ mod tests {
 
     #[test]
     fn the_default_is_the_one_the_settings_name() {
-        let named = larp_game::settings::Target::WeatherFix.layer_default();
-        assert_eq!(named, Some(if DEFAULT_ON { "on" } else { "off" }));
+        // The fix is the Weather option's `fixed`; its default is the game's.
+        let named = larp_game::settings::Target::Weather.layer_default();
+        assert_eq!(named, Some(if DEFAULT_ON { "fixed" } else { "game" }));
     }
 
     #[test]
