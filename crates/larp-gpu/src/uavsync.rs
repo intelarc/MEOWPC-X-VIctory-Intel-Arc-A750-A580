@@ -31,9 +31,14 @@
 //! > UNORDERED_ACCESS | SHADER_RESOURCE` (`crate::barriers::between_dispatches`).
 //!
 //! Switches:
-//! - `LARP_UAV_SYNC`: unset, `Narrow` on an Intel adapter and off on others; `0` / `off`: off;
-//!   `all` / `every`: a barrier ahead of every dispatch, as before; anything else: `Narrow` on
-//!   any card.
+//! - `LARP_UAV_SYNC`: unset, off under Windows and `Narrow` on an Intel adapter under Wine;
+//!   `0` / `off`: off; `all` / `every`: a barrier ahead of every dispatch, as before; anything
+//!   else (`narrow`): `Narrow` on any card.
+//!
+//! Off by default under Windows since 12 December 2026: the barriers kept most of the card idle
+//! (A750, Series S, ray tracing on: 12.7 to 24.8 fps outdoors, 11.3-11.9 to 19.3-20.3 in a
+//! house), and the exposure's histogram, what they were made for, has waits of its own on Intel
+//! (`crate::barriers::exposure_wait`). Not measured on a B580 or under Wine.
 //! - `LARP_UAV_SYNC_ATOMICS=1`: order atomics after atomics.
 //! - `LARP_UAV_SYNC_SAME=1`: order a program's stores after its own (the billboards).
 //! - `LARP_UAV_SYNC_WIDE=1`: the barrier over all shading on both sides (the first fix's
@@ -65,6 +70,11 @@ struct Knobs {
     wide: bool,
 }
 
+/// The mode with `LARP_UAV_SYNC` unset.
+fn unset(intel: bool, wine: bool) -> Mode {
+    if intel && wine { Mode::Narrow } else { Mode::Off }
+}
+
 fn knobs() -> &'static Knobs {
     static KNOBS: OnceLock<Knobs> = OnceLock::new();
     KNOBS.get_or_init(|| {
@@ -73,8 +83,7 @@ fn knobs() -> &'static Knobs {
             Some("0" | "off") => Mode::Off,
             Some("all" | "every") => Mode::Every,
             Some(_) => Mode::Narrow,
-            None if crate::host::host().is_some_and(|h| h.is_intel()) => Mode::Narrow,
-            None => Mode::Off,
+            None => unset(crate::host::host().is_some_and(|h| h.is_intel()), crate::host::on_wine()),
         };
         let k = Knobs { mode, atomics: flag("LARP_UAV_SYNC_ATOMICS"), same: flag("LARP_UAV_SYNC_SAME"), wide: flag("LARP_UAV_SYNC_WIDE") };
         tracing::info!(
@@ -440,6 +449,14 @@ mod tests {
 
     fn uses(keys: &[(Key, Use)]) -> Uses {
         Uses { keys: keys.to_vec(), ..Uses::default() }
+    }
+
+    #[test]
+    fn off_unless_intel_under_wine() {
+        assert_eq!(unset(true, false), Mode::Off);
+        assert_eq!(unset(false, false), Mode::Off);
+        assert_eq!(unset(false, true), Mode::Off);
+        assert_eq!(unset(true, true), Mode::Narrow);
     }
 
     #[test]
