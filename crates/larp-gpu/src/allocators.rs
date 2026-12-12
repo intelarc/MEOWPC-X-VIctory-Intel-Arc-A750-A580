@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 /// Whether each opened host list takes its own dedicated allocator instead of
 /// sharing one per thread/frame (`LARP_ALLOCATOR_PER_LIST`; on by default on an Intel
-/// card under Windows, `crate::host::is_intel`, off on every other host, whose lists
+/// card under Windows other than Alchemist, off on every other host, whose lists
 /// take their allocators as before). From MaxiMaster3557's cnf-larp-arc-b580
 /// (`ed0a635e`, #2246).
 ///
@@ -37,14 +37,20 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// triggering `DXGI_ERROR_DEVICE_HUNG` GPU page faults; paired with
 /// `LARP_LIST_CUT`, one allocator per list keeps every allocator within its
 /// first piece and `FREE` keeps all allocators alive for reuse.
+///
+/// Alchemist (Xe-HPG) shares them: its lists are not cut either, and on an A750 (same
+/// driver, 12 Dec 2026) opening ~190 lists a frame on an allocator each took half of the
+/// title's render and recording threads' running time, in the driver's `Reset` making and
+/// freeing memory. Shared: 96 -> 83 ms a frame with ray tracing, 80 -> 55 ms without (two runs each, same
+/// view), no device loss.
 fn per_list() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref().map(str::trim) {
-            Some("0" | "off" | "false") => false,
-            Some("1" | "on" | "true") => true,
-            _ => crate::host::is_intel(),
-        };
+        let on = per_list_for(
+            std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref(),
+            crate::host::is_intel(),
+            crate::host::is_intel_xe_hpg(),
+        );
         if on {
             tracing::info!(
                 "command allocators: one allocator per host list (LARP_ALLOCATOR_PER_LIST=0: share per thread/frame)"
@@ -52,6 +58,16 @@ fn per_list() -> bool {
         }
         on
     })
+}
+
+/// [`per_list`] from `LARP_ALLOCATOR_PER_LIST` and the host: a set value wins; else on on
+/// a native-Windows Intel card that is not Alchemist.
+fn per_list_for(env: Option<&str>, intel: bool, xe_hpg: bool) -> bool {
+    match env.map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => intel && !xe_hpg,
+    }
 }
 
 /// The kinds of allocator: for direct lists (both host queues run them,
@@ -170,7 +186,16 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{drain_preserving_capacity, per_list_for};
+
+    #[test]
+    fn alchemist_shares_allocators_battlemage_does_not_and_the_switch_wins() {
+        assert!(!per_list_for(None, true, true), "Alchemist: shared");
+        assert!(per_list_for(None, true, false), "other Intel (Battlemage): one a list");
+        assert!(!per_list_for(None, false, false), "not Intel: shared");
+        assert!(per_list_for(Some("1"), true, true));
+        assert!(!per_list_for(Some(" 0 "), true, false));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {

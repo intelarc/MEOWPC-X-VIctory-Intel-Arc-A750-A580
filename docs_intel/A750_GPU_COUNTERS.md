@@ -4,6 +4,17 @@ Larp On Arc runs at about 9-14 fps on an Arc A750 while the card draws only ~105
 
 **Setup unless said otherwise:** A750 8 GB, driver 32.0.101.9175, Windows 11, i7-13700K, Series S profile, 1920x1080 output, XeSS Ultra Performance (renders at 640x368), frame generation off, code of `4e7dad0e9` plus diagnostics that were switched off. The test save loads indoors. Words used below: *measured*, *inferred* (fits the data, not proven), *open*.
 
+## Update, 12 Dec: command allocators, and corrected RT figures
+- **Opening command lists held the frame back.** One allocator per host list (`LARP_ALLOCATOR_PER_LIST`, a Battlemage workaround) kept the driver making and freeing memory in `Reset`: 50-60% of the title's render and recording threads' running time. Shared allocators, two runs each on the same turning view: RT on 10.5 / 10.3 -> 11.8 / 12.3 fps, RT off 11.9 / 13.1 -> 17.9 / 18.2 fps (*measured*). Now the default on Alchemist; Battlemage is unchanged.
+- **The RT-on figures further down were taken with three lighting shaders missing** (wrongly listed in `warm-bad.txt` by a test build). With them back and allocators shared, one run each:
+
+| Run (A750, Series S, 1080p, XeSS Ultra Performance) | fps median | GpuBusy | XveActive | XveStall | empty |
+|---|---|---|---|---|---|
+| RT on | 10.6 | 99.6% | 4.6% | 24.6% | ~71% |
+| RT off | 16.8 | 99.9% | 7.2% | 29.6% | ~63% |
+
+- With RT off the card is now the limit. Skipping `915ed81e` + `87df9971` gives 17.9 / 17.7 -> 19.3 / 19.5 fps but breaks the picture (black blocks), so ~1.6 fps is the most a faster version could gain.
+
 ## Short answer
 
 About **70% of the card's shader units hold no thread at all** on average, with ray tracing on or off (*measured*). The driver's "97% busy" only says that the queue is not empty. The card runs at full clock (2.39 GHz) the whole time.
