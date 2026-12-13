@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $root = $PSScriptRoot
-$tmp = Join-Path $env:TEMP ("victory-runtime-" + [guid]::NewGuid())
+$tmp = Join-Path $env:TEMP ("meowpc-runtime-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Force $tmp, "$root\D3D12", "$root\xess" | Out-Null
 
 $packages = @(
@@ -45,7 +45,7 @@ try {
         Remove-Item $zip, $out -Recurse -Force
     }
     Write-Host ""
-    Write-Host "Runtime files are ready. Next: run PREBUILD.cmd once, then PLAY.cmd."
+    Write-Host "Runtime files are ready. Next: drag your game_scarlett_master.exe onto PREBUILD.cmd, then run PLAY.cmd."
 } finally {
     Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

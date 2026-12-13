@@ -1,21 +1,15 @@
 param(
-    [Parameter(Mandatory = $true)][string]$VictoryExe,
-    [Parameter(Mandatory = $true)][string]$ShadersTarget,
+    [Parameter(Mandatory = $true)][string]$LarpExe,
     [Parameter(Mandatory = $true)][string]$LogBase,
     [int]$Shards = 4,
     [int]$JobsPerShard = 3,
-    [int]$EarlyOnly = 1,
-    [int]$MaxAttempts = 10
+    [int]$EarlyOnly = 0,
+    [int]$ComputeOnly = 0,
+    [int]$TimeoutSec = 90,
+    [int]$MaxAttempts = 15
 )
 
 $ErrorActionPreference = 'Stop'
-
-function Quote-Arg([string]$s) {
-    if ($s -match '[\s"]') {
-        return '"' + ($s -replace '"', '\"') + '"'
-    }
-    return $s
-}
 
 function Launch-Shard([int]$idx, [int]$attempt) {
     $suffix = if ($attempt -eq 1) { "s$idx" } else { "s${idx}_a${attempt}" }
@@ -23,21 +17,26 @@ function Launch-Shard([int]$idx, [int]$attempt) {
     $errLog = "${LogBase}_${suffix}.err.log"
 
     $cliArgs = @(
-        'translate', '--cache', '--pipelines',
+        'prebuild',
         '--jobs', "$JobsPerShard",
-        '--shard', "${idx}/${Shards}"
+        '--shard', "${idx}/${Shards}",
+        '--igc-timeout', "$TimeoutSec"
     )
     if ($EarlyOnly -ne 0) {
         $cliArgs += '--early-only'
     }
-    $cliArgs += (Quote-Arg $ShadersTarget)
+    if ($ComputeOnly -ne 0) {
+        $cliArgs += '--compute-only'
+    }
 
-    $proc = Start-Process -FilePath $VictoryExe `
+    $proc = Start-Process -FilePath $LarpExe `
         -ArgumentList $cliArgs `
         -NoNewWindow `
         -PassThru `
         -RedirectStandardOutput $outLog `
         -RedirectStandardError $errLog
+    # Touch .Handle once so PowerShell 5.1 caches the native handle and always populates .ExitCode.
+    $null = $proc.Handle
 
     return [PSCustomObject]@{
         Index   = $idx
@@ -57,7 +56,7 @@ function Read-LastProgress([string]$errPath, [string]$outPath) {
         try {
             $tail = Get-Content -Path $errPath -Tail 8 -ErrorAction SilentlyContinue
             foreach ($l in $tail) {
-                if ($l -match 'pipelines|WATCHDOG|shader pack') { $line = $l.Trim() }
+                if ($l -match 'pipelines|WATCHDOG|done|crashes') { $line = $l.Trim() }
             }
         } catch {}
     }
@@ -65,7 +64,7 @@ function Read-LastProgress([string]$errPath, [string]$outPath) {
         try {
             $tail = Get-Content -Path $outPath -Tail 5 -ErrorAction SilentlyContinue
             foreach ($l in $tail) {
-                if ($l -match 'pipelines|early-only|crashes') { $line = $l.Trim() }
+                if ($l -match 'summary|cache') { $line = $l.Trim() }
             }
         } catch {}
     }
@@ -78,7 +77,7 @@ for ($i = 0; $i -lt $Shards; $i++) {
     $states += Launch-Shard -idx $i -attempt 1
 }
 
-Write-Host ("[Arc A580 SHARDS] Launched {0} isolated victory.exe workers (jobs/shard={1}, early_only={2}, max_retries={3})" -f $Shards, $JobsPerShard, $EarlyOnly, $MaxAttempts)
+Write-Host ("[Arc A580 SHARDS] Launched {0} isolated larp.exe prebuild workers (jobs/shard={1}, early_only={2}, compute_only={3}, timeout={4}s, max_retries={5})" -f $Shards, $JobsPerShard, $EarlyOnly, $ComputeOnly, $TimeoutSec, $MaxAttempts)
 Write-Host ("[Arc A580 SHARDS] Per-shard logs: {0}_s0..s{1}.out.log / .err.log" -f $LogBase, ($Shards - 1))
 
 $overallCode = 0
@@ -94,9 +93,11 @@ try {
             $s.Proc.Refresh()
             if ($s.Proc.HasExited) {
                 $code = $s.Proc.ExitCode
-                if ($code -eq 3 -and $s.Attempt -lt $MaxAttempts) {
+                $isRetryable = ($code -eq 3) -or ($code -lt 0) -or ($code -gt 255)
+                if ($isRetryable -and $s.Attempt -lt $MaxAttempts) {
                     $nextAttempt = $s.Attempt + 1
-                    Write-Host ("[Arc A580 SHARDS] Shard {0}/{1} hit IGC watchdog (exit 3) -> recorded in warm-bad.txt; restarting attempt {2}/{3}..." -f $s.Index, $Shards, $nextAttempt, $MaxAttempts)
+                    $why = if ($code -eq 3) { "IGC watchdog (exit 3) -> warm-bad.txt" } else { "driver crash/abort (exit $code) -> isolating inflight" }
+                    Write-Host ("[Arc A580 SHARDS] Shard {0}/{1} hit {2}; restarting attempt {3}/{4}..." -f $s.Index, $Shards, $why, $nextAttempt, $MaxAttempts)
                     $newState = Launch-Shard -idx $s.Index -attempt $nextAttempt
                     $s.Attempt = $newState.Attempt
                     $s.Proc    = $newState.Proc
@@ -150,10 +151,10 @@ try {
 
 $totalSecs = [math]::Round(((Get-Date) - $started).TotalSeconds, 1)
 Write-Host ""
-Write-Host ("============================================================================")
+Write-Host "============================================================================"
 Write-Host ("[Arc A580 SHARDS] All {0} shards completed in {1}s (exit={2})" -f $Shards, $totalSecs, $overallCode)
 foreach ($s in $states) {
-    Write-Host ("  s{0}: exit={1}, attempts={2}, log={3}" -f $s.Index, $s.Code, $s.Attempt, $s.OutLog)
+    Write-Host ("  s{0}: exit={1}, attempts={2}, err={3}" -f $s.Index, $s.Code, $s.Attempt, $s.ErrLog)
 }
-Write-Host ("============================================================================")
+Write-Host "============================================================================"
 exit $overallCode

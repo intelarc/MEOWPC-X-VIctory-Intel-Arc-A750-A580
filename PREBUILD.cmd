@@ -1,7 +1,6 @@
 @echo off
-rem Step 2 (once, about 20 minutes): builds every shader ahead of time so the game does not stutter or
-rem stop to compile them. Run it again after updating. It resumes where it stopped.
+rem Run once before playing (about 25 minutes on a Ryzen 7 5700X): builds the shaders that otherwise leave
+rem you on a black screen. It carries on where it stopped. Run it again after an update.
 call "%~dp0find-game.cmd" %1 || exit /b 1
-set "VICTORY_NO_PAUSE=1"
-call "%~dp0launch_arc_a750.cmd" --prebuild-all "%GAME%"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0prebuild.ps1" -Game "%GAME%"
 pause
